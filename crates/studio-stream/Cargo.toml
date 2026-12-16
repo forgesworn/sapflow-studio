@@ -1,0 +1,12 @@
+[package]
+name = "studio-stream"
+version = "0.5.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sapflow-hls = { git = "https://github.com/forgesworn/sapflow.git", rev = "78d0aed48222683b307f68cde2b0b0da9e5f77bf" }
+sapflow-rtmp = { git = "https://github.com/forgesworn/sapflow.git", rev = "78d0aed48222683b307f68cde2b0b0da9e5f77bf" }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+socket2 = "0.6"

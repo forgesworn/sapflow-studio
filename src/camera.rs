@@ -1,0 +1,1374 @@
+//! Single-camera desk. A movie is deliberately isolated from rehearsal
+//! cards, the independent WAV recorder and the OBS control connection.
+use super::*;
+use studio_video::{Device, Input, MasterStatus, PREVIEW_BYTES, PREVIEW_SIZE, Session, Status};
+mod gig;
+mod output;
+mod soundcheck;
+use output::ServerForm;
+use studio_video::{LocalServer, Stream, StreamStatus};
+
+pub const VIDEO_LABEL: &str = "Video & stream…";
+pub const VIDEO_HINT: &str =
+    "Record video or rehearse a stream with Sapflow. Finish any WAV first.";
+
+pub struct Camera {
+    cameras: Vec<Device>,
+    mics: Vec<Device>,
+    video: Option<usize>,
+    sound: Option<usize>,
+    session: Option<Session>,
+    backup: backup::Backup,
+    status: Status,
+    health: soundcheck::Monitor,
+    frame: Option<TextureHandle>,
+    pixels: Vec<u8>,
+    cue: String,
+    marks: Vec<(u64, String)>,
+    recovery: Option<std::thread::JoinHandle<Result<u64, &'static str>>>,
+    recovered_ms: Option<u64>,
+    message: Option<&'static str>,
+    confirm: bool,
+    gig: Option<gig::Gig>,
+    server: Option<ServerForm>,
+    destination: Option<String>,
+    #[cfg(target_os = "macos")]
+    playback: Option<std::thread::JoinHandle<Result<studio_video::Playback, &'static str>>>,
+    #[cfg(target_os = "macos")]
+    playback_note: Option<(&'static str, Color32)>,
+    last_image: Instant,
+}
+
+impl Camera {
+    pub fn new(demo: bool) -> Self {
+        let (mics, cameras): (Vec<_>, Vec<_>) = if demo {
+            (vec![], vec![])
+        } else {
+            studio_video::devices().into_iter().partition(|d| d.audio)
+        };
+        let mut desk = Self {
+            video: (!cameras.is_empty()).then_some(0),
+            cameras,
+            mics,
+            sound: None,
+            session: None,
+            backup: Default::default(),
+            status: Status::default(),
+            health: soundcheck::Monitor::default(),
+            frame: None,
+            pixels: vec![0; PREVIEW_BYTES],
+            cue: String::new(),
+            marks: vec![],
+            recovery: None,
+            recovered_ms: None,
+            message: None,
+            confirm: false,
+            gig: None,
+            server: None,
+            destination: None,
+            #[cfg(target_os = "macos")]
+            playback: None,
+            #[cfg(target_os = "macos")]
+            playback_note: None,
+            last_image: Instant::now(),
+        };
+        if demo {
+            desk.start();
+            if std::env::var_os("STUDIO_DEMO_GIG").is_some() {
+                desk.gig = Some(gig::Gig::default());
+            } else if std::env::var_os("STUDIO_DEMO_OUTPUT").is_some() {
+                desk.server = Some(ServerForm::default());
+            }
+        }
+        desk
+    }
+
+    fn start(&mut self) {
+        let source = match self.video {
+            None => Input::Pattern { tone: true },
+            Some(i) => Input::Camera {
+                camera: &self.cameras[i],
+                microphone: self.sound.map(|j| &self.mics[j]),
+            },
+        };
+        self.message = None;
+        self.recovered_ms = None;
+        match Session::open(source) {
+            Ok(s) => self.session = Some(s),
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.backup = Default::default();
+        self.health.next(self.status, self.session.as_ref());
+        self.session = None;
+        self.status = Status::default();
+        self.frame = None;
+        self.pixels.fill(0);
+        self.cue.clear();
+        self.marks.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.playback = None;
+            self.playback_note = None;
+        }
+        self.gig = None;
+        self.server = None;
+        self.destination = None;
+        self.confirm = false;
+        self.message = None;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn recover(&mut self) {
+        let Some(source) = rfd::FileDialog::new()
+            .set_title("Choose an interrupted Studio recording")
+            .add_filter("Studio video", &["mp4"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(destination) = rfd::FileDialog::new()
+            .set_title("Save recovered video as a new MP4")
+            .set_file_name("Recovered.mp4")
+            .add_filter("MP4", &["mp4"])
+            .save_file()
+        else {
+            return;
+        };
+        self.message = None;
+        self.recovered_ms = None;
+        self.recovery = Some(std::thread::spawn(move || {
+            studio_video::recover(&source, &destination)
+        }));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_stream_copy(&mut self, ctx: &Context) {
+        let Some(worker) = self.playback.as_ref() else {
+            return;
+        };
+        if !worker.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        self.playback_note = Some(match self.playback.take().unwrap().join() {
+            Ok(Ok(sample)) => {
+                let image = ColorImage::from_rgba_unmultiplied(PREVIEW_SIZE, &sample.rgba);
+                self.frame = Some(ctx.load_texture("Stream copy", image, TextureOptions::LINEAR));
+                match sample.peak {
+                    Some(value) if value < 33 => {
+                        ("Opening sound is very quiet. Check your mixer.", GOLD)
+                    }
+                    Some(_) => ("Picture and sound found at the start.", TEAL),
+                    None => ("Opening picture checked · no audio selected", DIM),
+                }
+            }
+            _ => ("Could not check the stream copy. Try playing it.", GOLD),
+        });
+    }
+
+    fn refresh(&mut self, ctx: &Context) {
+        if let Some(worker) = self.recovery.as_ref() {
+            if !worker.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            match self
+                .recovery
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or(Err("Could not finish recovery."))
+            {
+                Ok(ms) => self.recovered_ms = Some(ms),
+                Err(e) => self.message = Some(e),
+            }
+        }
+        let Some(s) = &self.session else { return };
+        if self.status.finished() {
+            #[cfg(target_os = "macos")]
+            self.read_stream_copy(ctx);
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(33));
+        let old = self.status.preview;
+        self.status = s.preview(&mut self.pixels, old);
+        self.health.update(self.status, s);
+        if self.status.finished() {
+            self.frame = None;
+            self.pixels.fill(0);
+            self.confirm = false;
+            #[cfg(target_os = "macos")]
+            if let Some(StreamStatus::Saved(_)) = s.stream_status()
+                && let Some(dir) = s.folder()
+            {
+                let path = dir.join("Stream.mp4");
+                let audio = self.status.has_audio();
+                self.playback = Some(std::thread::spawn(move || {
+                    studio_video::readback(&path, audio)
+                }));
+            }
+        } else if self.status.preview > old {
+            self.last_image = Instant::now();
+            let image = ColorImage::from_rgba_unmultiplied(PREVIEW_SIZE, &self.pixels);
+            if let Some(t) = &mut self.frame {
+                t.set(image, TextureOptions::LINEAR);
+            } else {
+                self.frame =
+                    Some(ctx.load_texture("Camera preview", image, TextureOptions::LINEAR));
+            }
+        }
+    }
+
+    pub fn demo_ready(&self) -> bool {
+        self.video.is_none()
+            && self.status.preview >= 6
+            && self.status.soundcheck.frames >= 16000
+            && self.frame.is_some()
+            && !self.has_take()
+    }
+
+    fn has_take(&self) -> bool {
+        self.session.as_ref().and_then(Session::folder).is_some()
+    }
+    pub fn busy(&self) -> bool {
+        self.recovery.is_some() || (self.has_take() && !self.status.finished())
+    }
+    fn stopping(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::stopping)
+    }
+    fn can_mark(&self) -> bool {
+        self.status.active()
+            && (self.status.frames > 0 || self.status.milliseconds > 0)
+            && !self.stopping()
+    }
+
+    fn source_name(&self) -> &str {
+        self.video
+            .map_or("Test pattern", |idx| self.cameras[idx].name.as_str())
+    }
+    fn audio_name(&self) -> &str {
+        if self.video.is_none() {
+            "Test tone"
+        } else {
+            self.sound
+                .map_or("No audio", |idx| self.mics[idx].name.as_str())
+        }
+    }
+
+    fn mark(&mut self) {
+        if !self.can_mark() {
+            return;
+        }
+        let label = if self.cue.trim().is_empty() {
+            format!("Cue {}", self.marks.len() + 1)
+        } else {
+            self.cue.trim().into()
+        };
+        match self.session.as_mut().unwrap().mark(&label) {
+            Ok(ms) => {
+                self.marks.push((ms, label));
+                self.cue.clear();
+                self.message = None;
+            }
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    fn setup(&mut self, ui: &mut Ui) {
+        if self.recovery.is_some() {
+            ui.heading("Recovering video…");
+            ui.label("Keep Studio open while it saves the new MP4.");
+            return;
+        }
+        let before = (self.video, self.sound);
+        ui.heading("Camera setup");
+        ui.add_space(12.);
+        ui.strong("Picture");
+        ComboBox::from_id_salt("video")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(self.source_name())
+            .show_ui(ui, |ui| {
+                for (i, d) in self.cameras.iter().enumerate() {
+                    ui.selectable_value(&mut self.video, Some(i), &d.name);
+                }
+                ui.selectable_value(&mut self.video, None, "Test pattern");
+            });
+        ui.add_space(7.);
+        ui.strong("Sound");
+        if self.video.is_some() {
+            ComboBox::from_id_salt("mic")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(self.audio_name())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.sound, None, "No audio");
+                    for (i, d) in self.mics.iter().enumerate() {
+                        ui.selectable_value(&mut self.sound, Some(i), &d.name);
+                    }
+                });
+            ui.label(RichText::new("Preview opens only the selected devices. No file is saved until you start recording.").color(DIM));
+        } else {
+            ui.label("Test tone");
+            ui.label(
+                RichText::new(
+                    "Generated picture and sound. Your camera, microphone and speakers stay off.",
+                )
+                .color(DIM),
+            );
+        }
+        ui.add_space(8.);
+        if before != (self.video, self.sound) {
+            self.health.rehearsal = None;
+        }
+        if primary(ui, "Start preview", true).clicked() {
+            self.start();
+        }
+        if ui.button("Refresh inputs").clicked() {
+            *self = Self::new(false);
+        }
+        ui.add_space(8.);
+        ui.separator();
+        #[cfg(target_os = "macos")]
+        {
+            if ui.button("Recover MP4…").clicked() {
+                self.recover();
+            }
+            ui.colored_label(
+                DIM,
+                "Save a playable copy of an interrupted Studio take. The original stays intact.",
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.cameras.is_empty() {
+                ui.colored_label(GOLD, "No camera found. Connect one and refresh inputs.");
+            }
+            ui.colored_label(
+                DIM,
+                "Use a 720p MJPEG camera and a drive with plenty of space.",
+            );
+        }
+    }
+
+    fn choose_folder(&mut self, rehearsal: bool) {
+        let title = if rehearsal {
+            "Choose a folder for the original and stream copy"
+        } else {
+            "Choose a folder to start recording"
+        };
+        let Some(parent) = rfd::FileDialog::new().set_title(title).pick_folder() else {
+            return;
+        };
+        self.start_take(&parent, rehearsal.then_some(Stream::Rehearsal));
+    }
+
+    fn start_take(&mut self, parent: &std::path::Path, stream: Option<Stream>) {
+        self.message = self
+            .session
+            .as_mut()
+            .unwrap()
+            .record_take(parent, stream, self.backup.folder.as_ref())
+            .err();
+    }
+
+    fn meters(&self, ui: &mut Ui) {
+        let status = self.status;
+        let mono = status.audio_format().is_some_and(|f| f.channels == 1);
+        let stalled = self.health.stalled();
+        for (name, peak) in [
+            (if mono { "M" } else { "L" }, status.peak),
+            ("R", status.peak_right),
+        ]
+        .into_iter()
+        .take(if mono { 1 } else { 2 })
+        {
+            let db = 20. * (if stalled { 0. } else { peak as f32 / 32768. }).log10();
+            ui.horizontal(|ui| {
+                ui.monospace(name);
+                let width = ui.available_width() - 80.;
+                ui.add(
+                    ProgressBar::new(((db + 60.) / 60.).clamp(0., 1.))
+                        .desired_width(width)
+                        .desired_height(7.)
+                        .fill(if db > -3. { GOLD } else { TEAL }),
+                );
+                ui.monospace(if stalled {
+                    "—".into()
+                } else if db < -60. {
+                    "quiet".into()
+                } else {
+                    format!("{db:.0} dBFS")
+                });
+            });
+        }
+        self.held_peaks(ui);
+    }
+
+    fn held_peaks(&self, ui: &mut Ui) {
+        let [l, r] = self.status.soundcheck.peaks;
+        let level = |v: i64| {
+            if v >= 32768 {
+                "CLIP".to_owned()
+            } else if v == 0 {
+                "—".to_owned()
+            } else {
+                format!("{:.1}", 20. * (v as f32 / 32768.).log10())
+            }
+        };
+        let label = if self.status.audio_format().is_some_and(|f| f.channels == 1) {
+            format!("Peak   M {} dBFS", level(l))
+        } else {
+            format!("Peaks   L {}   R {} dBFS", level(l), level(r))
+        };
+        ui.colored_label(
+            if l.max(r) >= 32768 || (self.video.is_some() && l.max(r) >= soundcheck::HEADROOM) {
+                GOLD
+            } else {
+                DIM
+            },
+            label,
+        );
+    }
+
+    fn stream_info(&mut self, ui: &mut Ui) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(status) = session.stream_status() else {
+            return;
+        };
+        ui.add_space(3.);
+        match status {
+            StreamStatus::Starting => {
+                ui.colored_label(DIM, "Starting stream…");
+                if self.destination.is_some()
+                    && !self.stopping()
+                    && ui.button("Cancel sending").clicked()
+                {
+                    session.stop_sending();
+                }
+            }
+            StreamStatus::Sending => {
+                let host = self.destination.as_deref().unwrap_or("server");
+                ui.add(
+                    Label::new(RichText::new(format!("Destination · {host}")).color(GOLD))
+                        .truncate(),
+                )
+                .on_hover_text(host);
+                if let Some(rate) = session.video_target()
+                    && rate < 4_000_000
+                {
+                    ui.colored_label(
+                        GOLD,
+                        format!("Video reduced · {:.2} Mb/s target", rate as f32 / 1e6),
+                    );
+                    if self.status.has_audio() {
+                        ui.label("Audio target unchanged · 320 kb/s");
+                    }
+                }
+                if !self.stopping() && ui.button("Stop sending only").clicked() {
+                    session.stop_sending();
+                }
+            }
+            StreamStatus::Stopping => {
+                ui.label("Stopping stream…");
+            }
+            StreamStatus::Stopped => {
+                ui.label("Sending stopped");
+            }
+            StreamStatus::Sent => {
+                ui.label("Stream sent · check the receiver");
+            }
+            StreamStatus::Receiving(count) => {
+                ui.colored_label(
+                    TEAL,
+                    format!(
+                        "Private rehearsal · {count} {}",
+                        if count == 1 { "segment" } else { "segments" }
+                    ),
+                );
+            }
+            StreamStatus::Saved(count) => {
+                if self.status.short_rehearsal(session.stream_status()) {
+                    ui.colored_label(GOLD, "Rehearsal copy ended early");
+                    if !self.status.finished() {
+                        return;
+                    }
+                } else {
+                    ui.strong("Received stream");
+                }
+                ui.colored_label(
+                    DIM,
+                    format!(
+                        "Stream.mp4 · {count} {}",
+                        if count == 1 { "segment" } else { "segments" }
+                    ),
+                );
+                #[cfg(not(target_os = "macos"))]
+                ui.label("Open Stream.mp4 in the take folder to check picture and sound.");
+                #[cfg(target_os = "macos")]
+                if let Some((note, colour)) = self.playback_note {
+                    ui.colored_label(colour, note);
+                } else {
+                    ui.label("Checking playback…");
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(dir) = session.folder()
+                    && ui.button("Play stream copy").clicked()
+                    && std::process::Command::new("/usr/bin/open")
+                        .arg(dir.join("Stream.mp4"))
+                        .status()
+                        .is_err()
+                {
+                    self.message = Some("Cannot play the stream copy. Check the take folder.");
+                }
+            }
+            StreamStatus::Failed(reason) => {
+                ui.colored_label(GOLD, reason);
+                if self.can_mark()
+                    && self.status.error().is_none()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.master_status() == Some(MasterStatus::Writing))
+                    && self.health.wav_running()
+                {
+                    ui.label("Local WAV recording continues.");
+                }
+            }
+        }
+    }
+
+    fn controls(&mut self, ui: &mut Ui) {
+        if self.session.is_none() {
+            return self.setup(ui);
+        }
+        let status = self.status;
+        let finished = status.finished();
+        let take = self.has_take();
+        let stale = self.last_image.elapsed() > Duration::from_secs(1);
+        let failed_wav = matches!(
+            self.session.as_ref().and_then(Session::master_status),
+            Some(MasterStatus::Failed(_))
+        );
+        let copy = self.session.as_ref().and_then(Session::backup);
+        let failed_backup = copy
+            .as_ref()
+            .is_some_and(|b| b.failed() || finished && !b.saved());
+        let label = if finished && (failed_wav || failed_backup || status.movie_error().is_some()) {
+            "CHECK FILES"
+        } else if finished && (status.error().is_some() || status.frames == 0) {
+            "INTERRUPTED"
+        } else if finished && take {
+            "SAVED"
+        } else if self.stopping() {
+            "SAVING"
+        } else if status.preview == 0 {
+            "OPENING"
+        } else if stale {
+            "INPUT STALE"
+        } else if failed_wav && failed_backup {
+            "BOTH WAVS FAILED"
+        } else if failed_wav && copy.is_some() {
+            "MAIN WAV FAILED"
+        } else if failed_wav {
+            "WAV FAILED"
+        } else if failed_backup {
+            "BACKUP FAILED"
+        } else if status.movie_error().is_some() {
+            "LOCAL VIDEO OFF"
+        } else if self.can_mark() {
+            "RECORDING"
+        } else if take {
+            "STARTING"
+        } else {
+            "PREVIEW"
+        };
+        ui.horizontal(|ui| {
+            tag(
+                ui,
+                label,
+                if failed_wav
+                    || failed_backup
+                    || status.movie_error().is_some()
+                    || status.error().is_some()
+                    || stale && !finished
+                {
+                    GOLD
+                } else {
+                    TEAL
+                },
+            );
+            if take {
+                ui.monospace(clock(status.milliseconds.max(0) as u64));
+            }
+        });
+        ui.add_space(4.);
+        ui.add(Label::new(RichText::new(self.source_name()).size(17.).strong()).truncate())
+            .on_hover_text(self.source_name());
+        ui.add(
+            Label::new(RichText::new(self.audio_name()).color(
+                if self.video.is_some() && self.sound.is_none() {
+                    GOLD
+                } else {
+                    DIM
+                },
+            ))
+            .truncate(),
+        )
+        .on_hover_text(self.audio_name());
+        if !finished && status.has_audio() && status.preview > 0 {
+            self.meters(ui);
+        }
+        if finished && status.has_audio() {
+            self.held_peaks(ui);
+        }
+        if let Some(master) = self.session.as_ref().and_then(Session::master_status) {
+            match master {
+                MasterStatus::Writing | MasterStatus::Saved(_) => {}
+                MasterStatus::CheckTiming(_) => {
+                    ui.colored_label(
+                        GOLD,
+                        "WAV saved · check for gaps or drift against the video.",
+                    );
+                }
+                MasterStatus::Failed(e) => {
+                    if let Some(b) = &copy
+                        && !failed_backup
+                    {
+                        let detail = if b.saved() {
+                            "Main WAV incomplete. Backup saved."
+                        } else {
+                            "Main WAV incomplete. Watch the backup indicator."
+                        };
+                        ui.colored_label(GOLD, detail).on_hover_text(e);
+                    } else {
+                        ui.colored_label(GOLD, e);
+                    }
+                }
+            }
+        } else if !take && status.has_audio() {
+            #[cfg(target_os = "macos")]
+            ui.colored_label(DIM, "Includes 24-bit WAV · 1 GB/hour extra");
+            #[cfg(not(target_os = "macos"))]
+            ui.colored_label(DIM, "Includes a separate 24-bit WAV");
+            if !finished {
+                self.backup.choose(ui);
+            }
+        }
+        if let Some(b) = &copy {
+            if failed_backup {
+                let detail = if failed_wav {
+                    "Both WAVs incomplete. Check the movie and receiver."
+                } else {
+                    "Backup WAV incomplete. Check the main WAV."
+                };
+                ui.colored_label(GOLD, detail);
+            }
+            if finished
+                && ui
+                    .button("Copy backup folder path")
+                    .on_hover_text(b.directory.display().to_string())
+                    .clicked()
+            {
+                ui.ctx().copy_text(b.directory.display().to_string());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !finished && let Some(e) = status.video_error {
+                ui.colored_label(GOLD, e);
+                if self.health.wav_running() {
+                    ui.strong("WAV recording continues");
+                }
+            }
+            if status.milliseconds >= 1500
+                && status.video_error.is_none()
+                && status.movie_error().is_none()
+            {
+                let gb = status.video_bytes as f64 * 0.0036 / status.milliseconds as f64;
+                ui.colored_label(DIM, format!("MKV · about {gb:.1} GB/hour so far"));
+            }
+        }
+        ui.separator();
+        self.stream_info(ui);
+        if self.session.as_ref().is_some_and(Session::cue_error) {
+            ui.colored_label(
+                GOLD,
+                "Cue log incomplete. Keep a separate note of act changes.",
+            );
+        }
+        if take && let Some(e) = self.message {
+            ui.colored_label(GOLD, e);
+        }
+        if finished {
+            if let Some(e) = status.error().filter(|&e| Some(e) != status.movie_error()) {
+                ui.colored_label(GOLD, e);
+            }
+            if let Some(dir) = self.session.as_ref().and_then(Session::folder) {
+                ui.add(Label::new(dir.display().to_string()).truncate())
+                    .on_hover_text(dir.display().to_string());
+                #[cfg(target_os = "macos")]
+                if ui.button("Show in Finder").clicked()
+                    && std::process::Command::new("/usr/bin/open")
+                        .arg(dir)
+                        .status()
+                        .is_err()
+                {
+                    self.message = Some("Could not open the folder.");
+                }
+                #[cfg(not(target_os = "macos"))]
+                if ui.button("Copy folder path").clicked() {
+                    ui.ctx().copy_text(dir.display().to_string());
+                }
+            }
+            if ui.button("New take").clicked() {
+                self.reset();
+                return;
+            }
+        } else if take {
+            if ui
+                .add_enabled(!self.stopping(), Button::new("Stop recording…"))
+                .clicked()
+            {
+                self.confirm = true;
+            }
+        } else {
+            let ready = self.frame.is_some() && !stale;
+            #[cfg(target_os = "macos")]
+            let (record, issue) = ("Record MP4…", None::<&str>);
+            #[cfg(not(target_os = "macos"))]
+            let (record, issue) = ("Record MKV…", status.stream_issue());
+            #[cfg(not(target_os = "macos"))]
+            let ready = ready && status.ready();
+            if primary(ui, record, ready).clicked() {
+                self.choose_folder(false);
+            }
+            #[cfg(not(target_os = "macos"))]
+            ui.colored_label(DIM, "Motion JPEG files can be large.");
+            ui.add_space(9.);
+            if let Some(reason) = issue {
+                ui.colored_label(GOLD, reason);
+            }
+            let can_stream = ready && issue.is_none();
+            if ui
+                .add_enabled(can_stream, Button::new("Rehearse stream…"))
+                .clicked()
+            {
+                self.choose_folder(true);
+            }
+            ui.colored_label(
+                DIM,
+                "Private on this computer. Save both copies for comparison.",
+            );
+            ui.add_space(5.);
+            if ui
+                .add_enabled(can_stream, Button::new("Stream to server…"))
+                .clicked()
+            {
+                self.server = Some(ServerForm::default());
+            }
+            ui.add_space(6.);
+            ui.separator();
+            if ui.button("Change inputs").clicked() {
+                self.reset();
+                return;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if status.movie_skipped > 0 {
+            ui.colored_label(
+                GOLD,
+                format!("Local frames skipped · {}", status.movie_skipped),
+            );
+        }
+        if status.stream_skipped > 0 {
+            ui.colored_label(
+                GOLD,
+                format!("Stream frames skipped · {}", status.stream_skipped),
+            );
+        }
+        if status.dropped > 0 {
+            ui.colored_label(GOLD, format!("{} camera frames dropped", status.dropped));
+        }
+        if take {
+            ui.separator();
+            ui.strong("Take cues");
+            if self.can_mark() {
+                let mut submit = false;
+                ui.horizontal(|ui| {
+                    let entry = ui.add(
+                        TextEdit::singleline(&mut self.cue)
+                            .desired_width(ui.available_width() - 88.)
+                            .hint_text("Act or cue name")
+                            .char_limit(128),
+                    );
+                    submit = entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.button("Mark   M").clicked() {
+                        submit = true;
+                    }
+                });
+                if submit {
+                    self.mark();
+                }
+                if self.marks.is_empty() {
+                    ui.label(RichText::new("Press M to mark the current take time.").color(DIM));
+                }
+            }
+            ScrollArea::vertical().id_salt("movie-cues").show(ui, |ui| {
+                for (ms, title) in self.marks.iter().rev() {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(TEAL, RichText::new(clock(*ms)).monospace());
+                        ui.add(Label::new(title).truncate()).on_hover_text(title);
+                    });
+                }
+            });
+        }
+    }
+
+    // True returns to the rehearsal desk. Never discard a writing session.
+    pub fn update(&mut self, ctx: &Context) -> bool {
+        self.refresh(ctx);
+        if self.busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.confirm = self.has_take() && !self.stopping();
+        }
+        if !self.confirm
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| {
+                i.key_pressed(Key::M)
+                    && i.modifiers.is_none()
+                    && i.num_presses(Key::M) == 1
+                    && !i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            Event::Key {
+                                key: Key::M,
+                                repeat: true,
+                                ..
+                            }
+                        )
+                    })
+            })
+        {
+            self.mark();
+        }
+        let mut leave = false;
+        let band = Frame::NONE
+            .fill(PANEL)
+            .inner_margin(Margin::symmetric(15, 0));
+        TopBottomPanel::top("camera-top")
+            .exact_height(56.)
+            .frame(band)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    logo(ui);
+                    ui.label(RichText::new("Sapflow Studio").size(20.).strong());
+                    tag(ui, "CAMERA", BLUE);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        leave = ui
+                            .add_enabled(!self.busy(), Button::new("Back to desk"))
+                            .clicked();
+                        if self.session.is_some()
+                            && !self.has_take()
+                            && !self.status.finished()
+                            && ui
+                                .add_enabled(self.frame.is_some(), Button::new("Gig check…"))
+                                .clicked()
+                        {
+                            self.gig = Some(gig::Gig::default());
+                        }
+                    });
+                });
+            });
+        TopBottomPanel::bottom("camera-bottom")
+            .exact_height(35.)
+            .frame(band)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if let Some(e) = self.message.filter(|_| !self.has_take()) {
+                        ui.colored_label(GOLD, e);
+                    } else if let Some(ms) = self.recovered_ms {
+                        ui.colored_label(
+                            TEAL,
+                            format!(
+                                "Saved {:.2} seconds to a new MP4. Check the end before using it.",
+                                ms as f64 / 1000.
+                            ),
+                        );
+                    } else {
+                        if self.has_take()
+                            && let Some(format) = self.status.audio_format()
+                        {
+                            let ms = self.health.wav_ms(format);
+                            let stalled = self.health.stalled() && !self.stopping();
+                            if !self.status.finished()
+                                && !stalled
+                                && let Some(s) = &self.session
+                                && s.master_status() == Some(MasterStatus::Writing)
+                                && alerts::drive(ui, s.drive())
+                            {
+                                return;
+                            }
+                            if self.health.banner.show(
+                                ui,
+                                self.health.alerts,
+                                ms,
+                                stalled,
+                                self.status.finished(),
+                            ) {
+                                return;
+                            }
+                        }
+                        if self.status.movie_error().is_some() {
+                            ui.colored_label(
+                                DIM,
+                                format!("Local video   ·   {} frames", self.status.frames),
+                            );
+                            ui.separator();
+                            ui.label("Cues follow the take clock.");
+                            return;
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            ui.colored_label(DIM, "Local MP4   ·   1280 × 720");
+                            if self.status.hardware() {
+                                ui.colored_label(TEAL, "Hardware H.264");
+                            }
+                            if self.status.has_audio() {
+                                ui.colored_label(DIM, "Stereo · 48 kHz · AAC 320 kb/s target");
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            ui.colored_label(DIM, "Local MKV   ·   1280 × 720   ·   MJPEG");
+                            if let Some(f) = self.status.format {
+                                let channels = if f.channels == 1 { "Mono" } else { "Stereo" };
+                                ui.colored_label(
+                                    DIM,
+                                    format!("{channels}   ·   {} Hz   ·   24-bit PCM", f.rate),
+                                );
+                                if self.status.stream_issue().is_none() {
+                                    ui.colored_label(
+                                        DIM,
+                                        if f.channels == 1 {
+                                            "Stream · mono on both channels · AAC 320 kb/s target"
+                                        } else {
+                                            "Stream · stereo · AAC 320 kb/s target"
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if self.status.frames > 0 {
+                            ui.monospace(format!("{} frames", self.status.frames));
+                        }
+                    }
+                });
+            });
+        SidePanel::right("camera-right")
+            .exact_width(295.)
+            .resizable(false)
+            .frame(Frame::NONE.fill(PANEL).inner_margin(15))
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("camera-controls")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.controls(ui));
+            });
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(INK).inner_margin(15))
+            .show(ctx, |ui| {
+                let mut area = ui.available_rect_before_wrap();
+                if self.session.is_some() && (self.status.preview > 0 || self.has_take()) {
+                    let top = area.bottom() - 96.;
+                    let panel = Rect::from_min_max(pos2(area.left(), top), area.right_bottom());
+                    ui.scope_builder(UiBuilder::new().max_rect(panel), |ui| self.check_panel(ui));
+                    area.max.y = top - 10.;
+                }
+                let width = area.width().min(area.height() * 16. / 9.);
+                let screen = Rect::from_center_size(area.center(), vec2(width, width * 9. / 16.));
+                #[cfg(target_os = "macos")]
+                let checking = self.playback.is_some();
+                #[cfg(not(target_os = "macos"))]
+                let checking = false;
+                let label = if self.recovery.is_some() {
+                    "Saving a new copy…"
+                } else if self.status.movie_error().is_some() {
+                    "Local video incomplete"
+                } else if self.status.error().is_some() {
+                    "Check the selected inputs"
+                } else if checking {
+                    "Checking stream copy…"
+                } else if self.status.finished() {
+                    "Take finished"
+                } else if self.session.is_some() {
+                    "Opening preview…"
+                } else {
+                    "Select your inputs and start preview"
+                };
+                picture(ui, self.frame.as_ref(), label, DIM, screen);
+                if self.status.finished() && self.frame.is_some() {
+                    ui.painter().text(
+                        screen.left_top() - vec2(0., 7.),
+                        Align2::LEFT_BOTTOM,
+                        "Stream copy   ·   First frame",
+                        FontId::proportional(14.),
+                        DIM,
+                    );
+                }
+                ui.painter()
+                    .rect_stroke(screen, 4, Stroke::new(1., EDGE), StrokeKind::Inside);
+            });
+        if self.gig.is_some() {
+            self.gig_dialog(ctx);
+        } else {
+            self.server_dialog(ctx);
+        }
+        if self.confirm {
+            let modal = Modal::new(Id::new("finish-movie")).show(ctx, |ui| {
+                ui.set_width(340.);
+                ui.heading("Finish recording?");
+                let sending = self
+                    .session
+                    .as_ref()
+                    .and_then(Session::stream_status)
+                    .is_some_and(|s| !s.finished());
+                if sending {
+                    ui.label("End the stream, save the recording and close the inputs.");
+                } else {
+                    ui.label("Finish saving the take and close the selected inputs.");
+                }
+                ui.horizontal(|ui| {
+                    if primary(ui, "Stop and save", true).clicked() {
+                        self.confirm = false;
+                        self.session.as_mut().unwrap().stop();
+                    }
+                    if ui.button("Keep recording").clicked() {
+                        self.confirm = false;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm = false;
+            }
+        }
+        leave && !self.busy()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &Context, desk: &mut Camera, input: RawInput) -> FullOutput {
+        ctx.run(input, |ctx| assert!(!desk.update(ctx)))
+    }
+
+    fn close(ctx: &Context, desk: &mut Camera) {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        let out = frame(ctx, desk, input);
+        assert!(
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+    }
+
+    #[test]
+    fn recovery_blocks_close_without_offering_to_stop_a_take() {
+        let ctx = Context::default();
+        let mut desk = Camera::new(true);
+        desk.reset();
+        let (tx, rx) = std::sync::mpsc::channel();
+        desk.recovery = Some(std::thread::spawn(move || rx.recv().unwrap()));
+        close(&ctx, &mut desk);
+        assert!(desk.busy() && !desk.confirm);
+        tx.send(Ok(4000)).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while desk.busy() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&ctx, &mut desk, RawInput::default());
+        }
+        assert_eq!(desk.recovered_ms, Some(4000));
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "requires a hardware H.264 encoder on macOS"
+    )]
+    fn movie_shortcut_and_close_guard() {
+        let ctx = Context::default();
+        let mut desk = Camera::new(true);
+        let end = Instant::now() + Duration::from_secs(15);
+        let wait = |desk: &mut Camera, ready: fn(&Camera) -> bool| {
+            while !ready(desk) {
+                assert!(
+                    Instant::now() < end && desk.status.error().is_none(),
+                    "{:?}",
+                    desk.status
+                );
+                std::thread::sleep(Duration::from_millis(25));
+                frame(&ctx, desk, RawInput::default());
+            }
+        };
+        wait(&mut desk, |d| d.frame.is_some());
+        assert!(!desk.busy() && !desk.can_mark());
+        desk.session
+            .as_mut()
+            .unwrap()
+            .record(&std::env::temp_dir())
+            .unwrap();
+        wait(&mut desk, |d| d.can_mark() && d.status.milliseconds > 150);
+        desk.cue = "First act".into();
+        frame(
+            &ctx,
+            &mut desk,
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::M,
+                    physical_key: Some(Key::M),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        close(&ctx, &mut desk);
+        assert!(desk.confirm && desk.busy());
+        desk.confirm = false;
+        desk.session.as_mut().unwrap().stop();
+        assert!(!desk.can_mark());
+        wait(&mut desk, |d| d.status.finished());
+        assert!(!desk.busy());
+        #[cfg(target_os = "macos")]
+        assert!(desk.status.hardware());
+        assert_eq!(desk.status.error(), None);
+        let Some(MasterStatus::Saved(samples)) = desk.session.as_ref().unwrap().master_status()
+        else {
+            panic!("missing WAV")
+        };
+        #[cfg(target_os = "macos")]
+        assert_eq!(samples, desk.status.frames as u64 * 1600);
+        #[cfg(not(target_os = "macos"))]
+        assert!(samples > 7200);
+        let dir = desk.session.as_ref().unwrap().folder().unwrap().to_owned();
+        let cues = std::fs::read_to_string(dir.join("Cues.jsonl")).unwrap();
+        let bytes = std::fs::metadata(dir.join(if cfg!(target_os = "macos") {
+            "Video.mp4"
+        } else {
+            "Video.mkv"
+        }))
+        .unwrap()
+        .len();
+        assert_eq!(
+            std::fs::metadata(dir.join("Audio-001.wav")).unwrap().len(),
+            60 + samples * 6
+        );
+        desk.reset();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(bytes > 1000 && cues.contains("First act"));
+        assert_eq!(cues.lines().count(), 1);
+    }
+
+    #[test]
+    fn selecting_a_folder_alone_does_not_publish_or_record() {
+        let ctx = Context::default();
+        let mut desk = Camera::new(true);
+        desk.server = Some(ServerForm {
+            address: "rtmps://example.invalid/live".into(),
+            key: "synthetic".into(),
+            ..Default::default()
+        });
+        desk.gig = Some(gig::Gig::for_folder(std::env::temp_dir(), None, None));
+        let end = Instant::now() + Duration::from_secs(4);
+        while desk.frame.is_none() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(20));
+            frame(&ctx, &mut desk, RawInput::default());
+        }
+        assert!(desk.server.is_some() && !desk.busy() && !desk.has_take());
+        assert!(desk.session.unwrap().stream_status().is_none());
+    }
+
+    #[test]
+    fn cancelling_server_setup_forgets_key_and_creates_no_take() {
+        let ctx = Context::default();
+        let mut desk = Camera::new(true);
+        let form = ServerForm {
+            local: true,
+            key: "example".into(),
+            ..Default::default()
+        };
+        assert!(form.target().is_ok());
+        desk.server = Some(form);
+        frame(&ctx, &mut desk, RawInput::default());
+        frame(
+            &ctx,
+            &mut desk,
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(desk.server.is_none());
+        assert!(!desk.busy() && !desk.has_take());
+        assert!(desk.session.unwrap().stream_status().is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "requires a hardware H.264 encoder on macOS"]
+    fn private_rehearsal_shows_received_frame_after_stop() {
+        let ctx = Context::default();
+        let mut desk = Camera::new(true);
+        let end = Instant::now() + Duration::from_secs(14);
+        let wait = |desk: &mut Camera, ready: fn(&Camera) -> bool| {
+            while !ready(desk) {
+                assert!(Instant::now() < end && desk.status.error().is_none());
+                std::thread::sleep(Duration::from_millis(25));
+                frame(&ctx, desk, RawInput::default());
+            }
+        };
+        wait(&mut desk, |d| d.frame.is_some());
+        desk.session
+            .as_mut()
+            .unwrap()
+            .stream_and_record(&std::env::temp_dir(), Stream::Rehearsal)
+            .unwrap();
+        let dir = desk.session.as_ref().unwrap().folder().unwrap().to_owned();
+        wait(&mut desk, |d| d.status.milliseconds >= 3200);
+        assert!(desk.health.wav_running());
+        assert!(!desk.rehearsed());
+        let received = desk.session.as_ref().unwrap().stream_status();
+        desk.session.as_mut().unwrap().stop();
+        wait(&mut desk, |d| d.status.finished() && d.playback.is_none());
+        let status = desk.session.as_ref().unwrap().stream_status();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(received, Some(StreamStatus::Receiving(_))));
+        assert!(matches!(status, Some(StreamStatus::Saved(_))));
+        assert!(desk.frame.is_some() && !desk.busy());
+        assert_eq!(desk.playback_note.unwrap().1, TEAL);
+        desk.reset();
+        assert!(desk.frame.is_none() && desk.playback_note.is_none());
+        desk.start();
+        wait(&mut desk, |d| d.status.soundcheck.frames > 16000);
+        assert!(desk.rehearsed());
+        desk.health.rehearsal.as_mut().unwrap().rate = 44100;
+        assert!(!desk.rehearsed());
+    }
+
+    #[test]
+    fn check_again_resets_preview_without_starting_a_take() {
+        let ctx = Context::default();
+        let mut desk = Camera::new(true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(930., 580.));
+        let render = |desk: &mut Camera, events| {
+            frame(
+                &ctx,
+                desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let button = loop {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            let out = render(&mut desk, vec![]);
+            if desk.status.soundcheck.frames > 48000 {
+                let mut button = None;
+                for shape in out.shapes {
+                    if let epaint::Shape::Text(text) = shape.shape {
+                        let label = text.galley.text();
+                        if ["Check again", "SOUNDCHECK", "24-bit WAV", "Untested"].contains(&label)
+                        {
+                            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(
+                                screen.contains_rect(bounds)
+                                    && shape.clip_rect.contains_rect(bounds),
+                                "{label}: {bounds:?}"
+                            );
+                            if label == "Check again" {
+                                button = Some(bounds.center());
+                            }
+                        }
+                    }
+                }
+                break button.expect("soundcheck button visible");
+            }
+        };
+        render(&mut desk, vec![Event::PointerMoved(button)]);
+        for pressed in [true, false] {
+            render(
+                &mut desk,
+                vec![Event::PointerButton {
+                    pos: button,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        while desk.status.soundcheck.frames > 24000 {
+            assert!(Instant::now() < deadline, "preview did not reset");
+            std::thread::sleep(Duration::from_millis(15));
+            render(&mut desk, vec![]);
+        }
+        assert!(!desk.has_take() && !desk.busy() && !desk.rehearsed());
+        assert!(desk.session.as_ref().unwrap().stream_status().is_none());
+    }
+
+    #[test]
+    fn idle_desk_opens_setup_without_starting_capture() {
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx);
+        assert!(app.camera.is_none());
+        let pos = pos2(55., 26.);
+        let mut render = |events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 52.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| app.transport(ui));
+            });
+        };
+        render(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let setup = app.camera.unwrap();
+        assert!(setup.sound.is_none() && setup.session.is_none() && !setup.busy());
+    }
+}

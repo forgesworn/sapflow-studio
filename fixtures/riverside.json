@@ -1,0 +1,18 @@
+{
+  "name": "Riverside Sessions",
+  "current_scene": "Main stage",
+  "current_program_scene": "Holding",
+  "scene_order": [{"name":"Holding"},{"name":"Main stage"},{"name":"Interview"}],
+  "sources":[
+    {"name":"Main stage","id":"scene","settings":{"items":[
+      {"name":"Wide","source_uuid":"c1","visible":true},{"name":"Titles","visible":false},
+      {"name":"Effect"},{"name":"Missing camera"}
+    ]}},
+    {"name":"Interview","id":"scene","settings":{"items":[{"name":"Wide camera"},{"name":"Titles"}]}},
+    {"name":"Holding","id":"scene","settings":{"items":[{"name":"Background"}]}},
+    {"name":"Wide camera","id":"av_capture_input","uuid":"c1"},
+    {"name":"Background","id":"color_source_v3"},
+    {"name":"Effect","id":"unknown-plugin"},
+    {"name":"Titles","id":"browser_source","settings":{"url":"https://example.invalid/NOT_FOR_EXPORT"}}
+  ]
+}

@@ -1,0 +1,275 @@
+//! An explicit destination, a key-free connection check and a final confirmation.
+use super::*;
+use std::{path::PathBuf, thread::JoinHandle};
+use studio_video::Endpoint;
+
+type Check = Result<(), &'static str>;
+
+pub(super) struct ServerForm {
+    pub(super) local: bool,
+    pub(super) port: String,
+    pub(super) key: String,
+    pub(super) address: String,
+    pub(super) checking: Option<JoinHandle<Check>>,
+    pub(super) checked: Option<(Instant, Check)>,
+    pub(super) preferred: Option<PathBuf>,
+}
+
+impl Default for ServerForm {
+    fn default() -> Self {
+        Self {
+            local: false,
+            port: "1935".into(),
+            key: String::new(),
+            address: String::new(),
+            checking: None,
+            checked: None,
+            preferred: None,
+        }
+    }
+}
+
+impl ServerForm {
+    pub(super) fn target(&self) -> Result<Stream, &'static str> {
+        if self.local {
+            let port = self.port.parse().map_err(|_| "Enter a valid port.")?;
+            Ok(Stream::Server(LocalServer::new(port, &self.key)?))
+        } else {
+            Ok(Stream::Remote(
+                Endpoint::parse(&self.address)?.with_key(&self.key)?,
+            ))
+        }
+    }
+
+    pub(super) fn connection(&self) -> (Color32, &'static str) {
+        if self.local {
+            return (DIM, "Local server · publishing untested");
+        }
+        match self.checked {
+            Some((_, Err(_))) => (GOLD, "Check failed. Go back and verify the server."),
+            Some((at, Ok(()))) if at.elapsed() >= Duration::from_secs(120) => {
+                (DIM, "Earlier TLS check expired · key untested")
+            }
+            Some((_, Ok(()))) => (TEAL, "TLS verified · key untested"),
+            None => (DIM, "Server and key untested"),
+        }
+    }
+
+    fn forget_key(&mut self, ctx: &Context) {
+        self.key.clear();
+        ctx.data_mut(|data| data.remove::<text_edit::TextEditState>(Id::new("studio-output-key")));
+    }
+
+    fn remote(&mut self, ui: &mut Ui) {
+        ui.strong("Server");
+        let changed = ui
+            .add_enabled(
+                self.checking.is_none(),
+                TextEdit::singleline(&mut self.address)
+                    .hint_text("rtmps://host/live")
+                    .desired_width(ui.available_width()),
+            )
+            .changed();
+        if changed {
+            self.checked = None;
+            self.forget_key(ui.ctx());
+        }
+        let parsed = Endpoint::parse(&self.address);
+        if self.checking.as_ref().is_some_and(|job| job.is_finished()) {
+            self.checked = Some((
+                Instant::now(),
+                self.checking
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap_or(Err("Could not complete the check.")),
+            ));
+        }
+        ui.horizontal(|ui| {
+            if self.checking.is_some() {
+                ui.label("Checking connection…");
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+            } else if ui
+                .add_enabled(parsed.is_ok(), Button::new("Check connection"))
+                .clicked()
+            {
+                let endpoint = parsed.clone().unwrap();
+                self.checked = None;
+                self.checking = Some(std::thread::spawn(move || endpoint.check()));
+            }
+            if matches!(self.checked, Some((_, Ok(())))) {
+                let (colour, label) = self.connection();
+                ui.colored_label(colour, label);
+            } else {
+                ui.colored_label(DIM, "Sends no key, picture or sound.");
+            }
+        });
+        if let Some((_, Err(message))) = self.checked {
+            ui.colored_label(GOLD, message);
+        } else if !self.address.is_empty()
+            && let Err(message) = parsed
+        {
+            ui.colored_label(GOLD, message);
+        }
+    }
+
+    fn edit(&mut self, ui: &mut Ui, ready: bool, cancel: &mut bool) -> Option<PathBuf> {
+        ui.heading("Stream setup");
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            let prev = self.local;
+            ui.selectable_value(&mut self.local, false, "RTMPS");
+            ui.selectable_value(&mut self.local, true, "Local RTMP");
+            if self.local != prev {
+                self.forget_key(ui.ctx());
+                self.checking = None;
+                self.checked = None;
+            }
+        });
+        ui.add_space(4.);
+        if self.local {
+            ui.label("Use a trusted server on this computer.");
+            ui.horizontal(|ui| {
+                ui.label("rtmp://localhost:");
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut self.port)
+                            .desired_width(65.)
+                            .hint_text("Port"),
+                    )
+                    .changed()
+                {
+                    self.forget_key(ui.ctx());
+                }
+                ui.label("/live");
+            });
+        } else {
+            self.remote(ui);
+        }
+        ui.add_space(4.);
+        ui.strong("Stream key");
+        ui.add(
+            TextEdit::singleline(&mut self.key)
+                .id(Id::new("studio-output-key"))
+                .password(true)
+                .desired_width(ui.available_width()),
+        );
+        ui.colored_label(DIM, "Use your OBS server and key. Studio won’t save them.");
+        let target = self.target();
+        if !self.key.is_empty()
+            && (self.local || Endpoint::parse(&self.address).is_ok())
+            && let Err(reason) = target.as_ref()
+        {
+            ui.colored_label(GOLD, *reason);
+        }
+        ui.separator();
+        ui.label("Next, check your recording folders with a temporary file. You’ll confirm before sending.");
+        let mut folder = None;
+        ui.horizontal(|ui| {
+            let label = if self.preferred.is_some() {
+                "Review gig check"
+            } else {
+                "Choose folder…"
+            };
+            if primary(
+                ui,
+                label,
+                ready && target.is_ok() && (self.local || self.checking.is_none()),
+            )
+            .clicked()
+            {
+                folder = self.preferred.clone().or_else(|| {
+                    rfd::FileDialog::new()
+                        .set_title("Check the main recording folder")
+                        .pick_folder()
+                });
+            }
+            *cancel = ui.button("Cancel").clicked();
+        });
+        folder
+    }
+}
+
+impl Camera {
+    pub(super) fn server_dialog(&mut self, ctx: &Context) {
+        let Some(form) = &mut self.server else { return };
+        let ready = self.frame.is_some()
+            && !self.status.finished()
+            && self.last_image.elapsed() < Duration::from_secs(1);
+        let mut cancel = false;
+        let modal = Modal::new(Id::new("studio-output"))
+            .frame(Frame::popup(&ctx.style()).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(420.);
+                form.edit(ui, ready, &mut cancel)
+            });
+        if cancel || modal.should_close() || self.status.finished() {
+            self.cancel_server(ctx);
+        } else if let Some(folder) = modal.inner {
+            self.gig = Some(gig::Gig::for_folder(
+                folder,
+                self.backup.folder.as_ref(),
+                self.status.audio_format(),
+            ));
+        }
+    }
+
+    pub(super) fn cancel_server(&mut self, ctx: &Context) {
+        if let Some(mut form) = self.server.take() {
+            form.forget_key(ctx);
+        }
+    }
+
+    pub(super) fn send_confirmed(&mut self, ctx: &Context, parent: &std::path::Path) {
+        let target = self.server.as_ref().unwrap().target();
+        self.cancel_server(ctx);
+        match target {
+            Ok(stream) => {
+                let destination = match &stream {
+                    Stream::Remote(s) => s.host().to_owned(),
+                    _ => "local server".into(),
+                };
+                self.start_take(parent, Some(stream));
+                if self.message.is_none() {
+                    self.destination = Some(destination);
+                }
+            }
+            Err(e) => self.message = Some(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_separates_a_recent_connection_check_from_permission_to_publish() {
+        let mut form = ServerForm::default();
+        assert_eq!(form.connection().0, DIM);
+        form.checked = Some((Instant::now(), Ok(())));
+        assert_eq!(form.connection(), (TEAL, "TLS verified · key untested"));
+        assert!(form.target().is_err());
+        form.checked = Some((Instant::now() - Duration::from_secs(121), Ok(())));
+        assert_eq!(form.connection().0, DIM);
+        form.checked = Some((Instant::now(), Err("offline")));
+        assert_eq!(form.connection().0, GOLD);
+        form.local = true;
+        assert_eq!(form.connection().0, DIM);
+    }
+
+    #[test]
+    fn destination_is_explicit_and_modes_do_not_fall_back() {
+        let mut form = ServerForm {
+            key: "fixture".into(),
+            ..Default::default()
+        };
+        assert!(form.target().is_err());
+        form.address = "rtmp://example.invalid/live".into();
+        assert!(form.target().is_err());
+        form.address = "rtmps://example.invalid/live".into();
+        assert!(matches!(form.target(), Ok(Stream::Remote(_))));
+        form.forget_key(&Context::default());
+        assert!(form.target().is_err());
+    }
+}
