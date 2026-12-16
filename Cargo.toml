@@ -1,0 +1,30 @@
+[workspace]
+members = ["crates/studio-core", "crates/studio-audio", "crates/studio-video", "crates/studio-stream"]
+resolver = "3"
+
+[package]
+name = "sapflow-studio"
+version = "0.12.1"
+edition = "2024"
+publish = false
+default-run = "sapflow-studio"
+
+[profile.dev]
+debug = 0
+
+[dependencies]
+studio-core = { path = "crates/studio-core" }
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = "0.16"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+base64 = "0.22"
+sha2 = "0.10"
+tungstenite = "0.28"
+serde_json = "1"
+studio-audio = { path = "crates/studio-audio" }
+
+studio-video = { path = "crates/studio-video" }
+
+[profile.release]
+strip = true
+opt-level = 2

@@ -1,0 +1,185 @@
+use super::*;
+use std::net::TcpListener;
+
+fn queues(audio: bool) -> Ordered {
+    Ordered {
+        initial_pictures: 0,
+        queues: Default::default(),
+        latest: [None; 2],
+        audio,
+    }
+}
+fn picture(sync: bool) -> Packet {
+    Packet::Picture {
+        avcc: sync.then(|| vec![1, 2]),
+        data: vec![3],
+    }
+}
+fn sound() -> Packet {
+    Packet::Sound(vec![4])
+}
+
+#[test]
+fn no_host_input_no_refusal_text_or_key_in_errors() {
+    for bad in [
+        "",
+        "..",
+        "?query",
+        "live/foo",
+        "rtmp://example.invalid/live/name",
+        "a b",
+        "a\n",
+    ] {
+        assert!(LocalServer::new(1935, bad).is_err());
+    }
+    assert!(LocalServer::new(0, "event-studio").is_err());
+    assert!(LocalServer::new(1935, "event-studio?user=test&pass=one-use").is_ok());
+    assert_eq!(
+        protocol(ClientError::Refused("sensitive reply".into())),
+        REFUSED
+    );
+}
+
+#[test]
+fn delayed_aac_stays_in_order_across_a_video_cut() {
+    let mut queue = queues(true);
+    queue.push(0, picture(true)).unwrap();
+    queue.push(33, picture(false)).unwrap();
+    assert!(queue.pop(false).is_none());
+    queue.push(0, sound()).unwrap();
+    queue.push(21, sound()).unwrap();
+    queue.push(43, sound()).unwrap();
+    let mut times = vec![];
+    while let Some((ms, _)) = queue.pop(false) {
+        times.push(ms)
+    }
+    assert_eq!(times, [0, 33, 0, 21]);
+    assert_eq!(queue.pop(true).unwrap().0, 43);
+}
+
+#[test]
+fn stalled_tracks_are_bounded_and_video_only_does_not_wait() {
+    let mut queue = queues(true);
+    assert!(queue.push(0, picture(false)).is_err());
+    for i in 0..48 {
+        queue.push(i * 33, picture(i == 0)).unwrap();
+    }
+    assert!(queue.push(48 * 33, picture(false)).is_err());
+    let mut queue = queues(false);
+    assert!(queue.push(0, sound()).is_err());
+    queue.push(0, picture(true)).unwrap();
+    assert!(queue.pop(false).is_some());
+    assert!(queue.push(0, picture(false)).is_err());
+    assert!(queue.push(1000, picture(true)).is_err());
+}
+
+#[test]
+fn stop_and_error_cannot_be_hidden_by_a_late_send() {
+    let progress = Progress::default();
+    assert!(progress.last_sent().is_none());
+    progress.set(Status::Sending);
+    let last = progress.last_sent().unwrap();
+    progress.stop_sending();
+    progress.set(Status::Sending);
+    assert_eq!(progress.last_sent(), Some(last));
+    assert_eq!(progress.read(), Status::Stopping);
+    progress.set(Status::Stopped);
+    progress.fail(CONNECTION);
+    assert_eq!(progress.read(), Status::Stopped);
+    let private = Progress::default();
+    private.set(Status::Receiving(2));
+    private.stop_sending();
+    assert_eq!(private.read(), Status::Receiving(2));
+    private.fail(MEDIA);
+    private.set(Status::Saved(2));
+    assert_eq!(private.read(), Status::Failed(MEDIA));
+}
+
+#[test]
+fn handshake_survives_separate_reads_and_declares_both_tracks() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let receiver = thread::spawn(move || {
+        let mut server = server;
+        server.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut rt = sapflow_rtmp::Connection::new(123);
+        let mut buf = [0; 97];
+        let mut declared = false;
+        let mut configured = false;
+        loop {
+            let n = server.read(&mut buf).unwrap();
+            assert_ne!(n, 0);
+            rt.feed(&buf[..n]).unwrap();
+            while let Some(ev) = rt.poll().unwrap() {
+                match ev {
+                    sapflow_rtmp::Event::Publish { app, key } => {
+                        assert_eq!(app, "live");
+                        assert_eq!(key, "test");
+                        rt.accept_publish();
+                    }
+                    sapflow_rtmp::Event::Tracks { tracks } => {
+                        assert_eq!(tracks, TrackSet::AudioVideo);
+                        declared = true;
+                    }
+                    sapflow_rtmp::Event::Audio { timestamp, data } => {
+                        assert!(declared);
+                        assert_eq!(timestamp, 0);
+                        assert_eq!(data, [0xaf, 0, 0x11, 0x90]);
+                        configured = true;
+                    }
+                    sapflow_rtmp::Event::Finished => {
+                        assert!(configured);
+                        return;
+                    }
+                    _ => panic!("unexpected event"),
+                }
+            }
+            server.write_all(&rt.take_output()).unwrap();
+        }
+    });
+    let mut wire = Wire::local(
+        client,
+        "test".into(),
+        Some(AacRate::Hz48000),
+        Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(wire.publisher.state(), PublisherState::Publishing);
+    wire.publisher.finish().unwrap();
+    wire.pump(false).unwrap();
+    receiver.join().unwrap();
+}
+
+#[test]
+fn private_pair_starts_and_refuses_an_empty_recording() {
+    let path = std::env::temp_dir().join(format!("studio-no-media-{}.mp4", std::process::id()));
+    let (client, server) = rehearsal::start(path.clone(), Progress::default(), false).unwrap();
+    let mut wire = Wire::local(client, "studio-check".into(), None, Progress::default()).unwrap();
+    wire.publisher.finish().unwrap();
+    wire.pump(false).unwrap();
+    drop(wire);
+    let result = server.join().unwrap();
+    assert!(result.is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn cancelling_setup_cannot_publish_late() {
+    let progress = Progress::default();
+    progress.stop_sending();
+    let server = Endpoint::parse("rtmps://example.invalid/live")
+        .unwrap()
+        .with_key("test")
+        .unwrap();
+    assert!(
+        Broadcast::open(
+            Destination::Remote(server),
+            Some(AacRate::Hz48000),
+            progress.clone()
+        )
+        .is_err()
+    );
+    progress.fail(CONNECTION);
+    assert_eq!(progress.read(), Status::Stopped);
+}

@@ -1,0 +1,574 @@
+#[cfg(not(target_os = "macos"))]
+fn local_movies() -> Result<(), &'static str> {
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    use studio_video::{Input, MasterStatus, PREVIEW_BYTES, Session};
+    let parent = PathBuf::from(
+        std::env::args_os()
+            .nth(1)
+            .ok_or("Choose a scratch directory")?,
+    );
+    for tone in [true, false] {
+        let mut session = Session::open(Input::Pattern { tone })?;
+        let mut pixels = vec![0; PREVIEW_BYTES];
+        let mut after = 0;
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut cue = None;
+        loop {
+            let status = session.preview(&mut pixels, after);
+            after = status.preview;
+            assert!(Instant::now() < end, "{status:?}");
+            if let Some(e) = status.error() {
+                return Err(e);
+            }
+            if status.finished() {
+                assert!(cue.is_some() && status.frames > 24);
+                if tone {
+                    let Some(MasterStatus::Saved(n)) = session.master_status() else {
+                        panic!("No WAV")
+                    };
+                    assert_eq!(n / 48, status.milliseconds as u64);
+                } else {
+                    assert_eq!(session.master_status(), None)
+                }
+                println!(
+                    "{} ms, {} pictures, {} dropped, {} bytes in {}",
+                    status.milliseconds,
+                    status.frames,
+                    status.dropped,
+                    status.video_bytes,
+                    session.folder().unwrap().display()
+                );
+                break;
+            }
+            if status.ready() && session.folder().is_none() {
+                assert_eq!(status.has_audio(), tone);
+                assert!(pixels.iter().any(|&p| p != 0));
+                session.record(&parent)?;
+                assert!(session.record(&parent).is_err());
+            }
+            if status.milliseconds >= 550 && cue.is_none() {
+                cue = Some(session.mark("Opening act")?)
+            }
+            if status.milliseconds >= if tone { 3400 } else { 1250 } {
+                session.stop();
+                assert!(session.mark("Too late").is_err());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), &'static str> {
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    use studio_video::{
+        Endpoint, Input, LocalServer, MasterStatus, PREVIEW_BYTES, Session, Stream, StreamStatus,
+    };
+    let dest = PathBuf::from(
+        std::env::args_os()
+            .nth(1)
+            .ok_or("Select an empty test directory")?,
+    );
+    if dest == std::path::Path::new("--devices") {
+        let devices = studio_video::devices();
+        println!(
+            "Inputs found: {} camera(s), {} sound input(s)",
+            devices.iter().filter(|d| !d.audio).count(),
+            devices.iter().filter(|d| d.audio).count()
+        );
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    if std::env::args_os().len() == 2 {
+        return local_movies();
+    }
+    #[cfg(target_os = "macos")]
+    if dest == std::path::Path::new("--recover") {
+        let source = PathBuf::from(std::env::args_os().nth(2).ok_or("Missing source")?);
+        let output = PathBuf::from(std::env::args_os().nth(3).ok_or("Missing destination")?);
+        let ms = studio_video::recover(&source, &output)?;
+        println!("Recovered {ms} ms");
+        assert!(studio_video::recover(&source, &output).is_err());
+        return Ok(());
+    }
+    let interrupt = std::env::args().nth(2).as_deref() == Some("--interrupt");
+    let args: Vec<_> = std::env::args().skip(2).collect();
+    let flag = |f: &str| args.iter().any(|v| v == f);
+    let tone = !flag("--silent");
+    let local = flag("--local");
+    let secure = flag("--secure");
+    let mut min_video = 4_000_000;
+    let rehearsal = flag("--rehearse");
+    let fail = flag("--expect-failure");
+    // Extended runs are strictly local, including the private receiver.
+    let duration = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--seconds="))
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|s| (6..=3600).contains(s) && !local && !secure && !interrupt)
+                .ok_or("Choose 6 to 3600 seconds for a local recording or private rehearsal.")
+        })
+        .transpose()?;
+    let losses = std::env::var_os("STUDIO_TEST_LOSS").is_some();
+    if losses && (!tone || duration.is_none_or(|n| n < 12)) {
+        return Err("Use --seconds=12 with the generated stereo loss fixture.");
+    }
+    let drive = std::env::var("STUDIO_TEST_DRIVE").ok();
+    let second = std::env::var("STUDIO_TEST_BACKUP").ok();
+    let backup = std::env::var_os("STUDIO_CHECK_BACKUP")
+        .map(|p| studio_audio::BackupFolder::select(p.into()))
+        .transpose()?;
+    if let Some(folder) = &backup {
+        let loopback =
+            local && flag("--long") && !secure && !rehearsal && drive.as_deref() == Some("low");
+        if !tone || !(loopback || rehearsal && duration.is_some_and(|s| (9..=30).contains(&s))) {
+            return Err("Use --rehearse --seconds=10 for a generated backup check.");
+        }
+        if flag("--audio-check") {
+            return audio_check(&dest, folder);
+        }
+    }
+    let mut second_backlog = 0;
+    let drive_seconds = if local && flag("--long") {
+        Some(12)
+    } else {
+        duration
+    };
+    if let Some(mode) = drive.as_deref()
+        && (!matches!(mode, "low" | "slow" | "movie" | "failed")
+            || losses
+            || !tone
+            || drive_seconds.is_none_or(|s| s < 9))
+    {
+        return Err("Use a generated drive fixture with --seconds=10.");
+    }
+    let mut backlog = 0;
+    let mut later_cue = false;
+    let mut previous_alerts = studio_audio::Alerts::default();
+    let mut transitions = vec![];
+    let mut receiving = false;
+    let mut stopped = false;
+    let mut session = Session::open(Input::Pattern { tone })?;
+    let mut pixels = vec![0u8; PREVIEW_BYTES];
+    let mut previous = 0;
+    let mut marked = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(28 + duration.unwrap_or(0) as u64) {
+        std::thread::sleep(Duration::from_millis(15));
+        let state = session.preview(&mut pixels, previous);
+        let alerts = session.alerts();
+        backlog = backlog.max(session.drive().pending_ms);
+        if let Some(b) = session.backup() {
+            second_backlog = second_backlog.max(b.drive.pending_ms);
+        }
+        if state.finished() && backup.is_some() {
+            let b = session.backup().unwrap();
+            assert!(b.result.is_some());
+            assert!(!session.cue_error() && marked && later_cue);
+            let main = session.folder().unwrap();
+            let primary_failed = drive.as_deref() == Some("failed");
+            let secondary_failed = second.as_deref() == Some("failed");
+            assert_eq!(b.failed(), secondary_failed);
+            assert_eq!(b.saved(), !secondary_failed);
+            assert_eq!(
+                matches!(session.master_status(), Some(MasterStatus::Failed(_))),
+                primary_failed
+            );
+            assert!(second.as_deref() != Some("slow") || second_backlog >= 5000);
+            assert!(second.as_deref() != Some("low") || b.drive.low_seconds.is_some());
+            assert!(session.wav_frames() >= drive_seconds.unwrap() as u64 * 48000);
+            assert!(session.wav_frames().abs_diff(state.soundcheck.frames) < 1601);
+            if local {
+                assert_eq!(session.stream_status(), Some(StreamStatus::Sent));
+            } else {
+                assert!(matches!(session.stream_status(),Some(StreamStatus::Saved(n)) if n>0));
+            }
+            compare(
+                main,
+                &b.directory,
+                session.wav_frames(),
+                primary_failed,
+                secondary_failed,
+            );
+            println!(
+                "Backup {:?}, primary {:?}, {} frames, peak backup queue {} ms, matched PCM and cues",
+                b.result,
+                session.master_status(),
+                session.wav_frames(),
+                second_backlog
+            );
+        }
+        if alerts.latest != previous_alerts.latest {
+            let change = alerts.latest.unwrap();
+            println!(
+                "WAV warning at {} ms: {change:?}",
+                session.wav_frames() / 48
+            );
+            transitions.push((change.quiet, change.start_ms, change.recovered_ms));
+            previous_alerts = alerts;
+        }
+        if matches!(
+            session.stream_status(),
+            Some(StreamStatus::Receiving(_) | StreamStatus::Sending)
+        ) {
+            receiving = true;
+        }
+        if !fail && let Some(StreamStatus::Failed(reason)) = session.stream_status() {
+            return Err(reason);
+        }
+        if let Some(rate) = session.video_target() {
+            min_video = min_video.min(rate);
+        }
+        if state.finished()
+            && let Some(mode) = drive.as_deref()
+        {
+            assert!(later_cue && marked && state.frames > 0);
+            let failed = mode == "failed";
+            assert_eq!(state.movie_error().is_none(), failed);
+            assert_eq!(state.error(), state.movie_error());
+            if failed {
+                assert!(matches!(
+                    session.master_status(),
+                    Some(MasterStatus::Failed(_))
+                ));
+            } else {
+                assert_eq!(
+                    session.master_status(),
+                    Some(MasterStatus::Saved(session.wav_frames()))
+                );
+                assert!(session.wav_frames() >= drive_seconds.unwrap() as u64 * 48000);
+                assert!(session.wav_frames().abs_diff(state.soundcheck.frames) < 1601);
+            }
+            assert!(mode != "slow" || backlog >= 5000);
+            assert!(mode != "low" || session.drive().low_seconds.is_some());
+            if rehearsal {
+                assert!(matches!(session.stream_status(), Some(StreamStatus::Saved(n)) if n > 0));
+            } else if local {
+                assert_eq!(session.stream_status(), Some(StreamStatus::Sent));
+            }
+            println!(
+                "{mode} · {backlog} ms peak backlog · {} pictures · {} ms · {} WAV frames · {:?} · {:?} · {:?}",
+                state.frames,
+                state.milliseconds,
+                session.wav_frames(),
+                state.movie_error(),
+                session.master_status(),
+                session.stream_status()
+            );
+            return Ok(());
+        }
+        if state.finished() {
+            #[cfg(not(target_os = "macos"))]
+            if tone {
+                let Some(MasterStatus::Saved(n)) = session.master_status() else {
+                    panic!("No WAV")
+                };
+                assert_eq!(n / 48, state.milliseconds as u64);
+            } else {
+                assert_eq!(session.master_status(), None);
+            }
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                session.master_status(),
+                tone.then_some(MasterStatus::Saved(
+                    (state.frames as u64 + state.movie_skipped) * 1600
+                ))
+            );
+            assert_eq!(state.clips, 0);
+            if losses {
+                use studio_audio::Quiet::*;
+                assert_eq!(alerts.report, studio_audio::Report::Saved);
+                assert_eq!(alerts.count, 3);
+                assert_eq!(
+                    transitions,
+                    [
+                        (Right, 1000, None),
+                        (Right, 1000, Some(3000)),
+                        (Both, 4000, None),
+                        (Both, 4000, Some(6000)),
+                        (Left, 7000, None),
+                        (Left, 7000, Some(9000)),
+                    ]
+                );
+            } else {
+                assert_eq!(alerts, studio_audio::Alerts::default());
+            }
+            if tone {
+                assert!(state.peak > 400 && state.peak_right > 400);
+            }
+            if flag("--pressure") {
+                println!(
+                    "Lowest stream video target {min_video} bps, final target {:?}",
+                    session.video_target()
+                );
+                assert!(min_video < 4_000_000);
+                assert!(session.video_target().unwrap() > min_video);
+            }
+            let result = session.stream_status();
+            println!("Stream result {result:?} (in progress before stop: {receiving})");
+            if fail {
+                assert!(matches!(result, Some(StreamStatus::Failed(_))));
+            } else if flag("--stop-stream") {
+                assert!(receiving && stopped && result == Some(StreamStatus::Stopped));
+            } else if rehearsal {
+                assert!(receiving && matches!(result,Some(StreamStatus::Saved(n)) if n>=3));
+                #[cfg(target_os = "macos")]
+                {
+                    let checked = studio_video::readback(
+                        &session.folder().unwrap().join("Stream.mp4"),
+                        tone,
+                    )?;
+                    assert!(checked.rgba[0] > 190 && checked.rgba[2] > 190);
+                    assert_eq!(checked.peak.is_some(), tone);
+                    assert!(checked.peak.is_none_or(|peak| peak > 4000));
+                    println!(
+                        "Received picture decoded, opening audio peak {:?}",
+                        checked.peak
+                    );
+                }
+            } else if local || secure {
+                assert!(receiving && result == Some(StreamStatus::Sent));
+            } else {
+                assert!(result.is_none());
+            }
+            if let Some(e) = state.error() {
+                eprintln!("{state:?}");
+                return Err(e);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                assert!(
+                    marked && state.frames > 30 && state.has_audio() == tone,
+                    "{state:?}"
+                );
+                println!(
+                    "Local MKV {} ms, {} pictures, {} dropped, {} stream pictures skipped",
+                    state.milliseconds, state.frames, state.dropped, state.stream_skipped
+                );
+            }
+            #[cfg(target_os = "macos")]
+            if !state.hardware()
+                || !marked
+                || state.dropped != 0
+                || state.has_audio() != tone
+                || state.audio_buffers
+                    != if tone {
+                        state.frames + state.movie_skipped as i64
+                    } else {
+                        0
+                    }
+                || state.frames < 160
+            {
+                eprintln!("{state:?}");
+                return Err("Incomplete hardware/recording check");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let skipped = if std::env::var_os("STUDIO_TEST_ENCODER").is_some() {
+                    6
+                } else {
+                    0
+                };
+                assert_eq!(state.movie_skipped, skipped);
+                assert_eq!(
+                    state.stream_skipped,
+                    if local || secure || rehearsal {
+                        skipped
+                    } else {
+                        0
+                    }
+                );
+                println!("Hardware H.264 confirmed, {state:?}");
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        let ready = state.preview > 0;
+        #[cfg(not(target_os = "macos"))]
+        let ready = state.ready();
+        if session.folder().is_none() && ready {
+            if !pixels.iter().any(|p| *p != 0)
+                || cfg!(target_os = "macos") && (pixels[0] < 210 || pixels[2] < 210)
+            {
+                return Err("Missing bars in preview");
+            }
+            if backup.is_some() {
+                let same = studio_audio::BackupFolder::select(dest.clone())?;
+                assert!(
+                    session
+                        .record_take(&dest, Some(Stream::Rehearsal), Some(&same))
+                        .is_err()
+                );
+                assert!(session.folder().is_none() && session.stream_status().is_none());
+            }
+            if rehearsal {
+                session.record_take(&dest, Some(Stream::Rehearsal), backup.as_ref())?;
+            } else if secure {
+                let port: u16 = std::env::var("STUDIO_CHECK_PORT").unwrap().parse().unwrap();
+                let endpoint = Endpoint::parse(&format!("rtmps://127.0.0.1:{port}/live"))?;
+                if flag("--probe") {
+                    endpoint.check()?;
+                }
+                let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
+                session.stream_and_record(&dest, Stream::Remote(endpoint.with_key(&key)?))?;
+            } else if local {
+                let port = std::env::var("STUDIO_CHECK_PORT").unwrap().parse().unwrap();
+                let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
+                session.record_take(
+                    &dest,
+                    Some(Stream::Server(LocalServer::new(port, &key)?)),
+                    backup.as_ref(),
+                )?;
+            } else {
+                session.record(&dest)?;
+            }
+            assert!(session.record(&dest).is_err());
+        }
+        previous = state.preview;
+        if state.active() && state.milliseconds >= 1200 && !marked {
+            session.mark("Test cue")?;
+            marked = true;
+        }
+        if (drive.is_some() || backup.is_some())
+            && state.active()
+            && state.milliseconds >= 8000
+            && !later_cue
+        {
+            session.mark("After drive incident")?;
+            later_cue = true;
+        }
+        if flag("--stop-stream") && state.milliseconds >= 3350 && !stopped {
+            assert_eq!(session.stream_status(), Some(StreamStatus::Sending));
+            session.stop_sending();
+            stopped = true;
+        }
+        if interrupt && state.frames >= 200 {
+            println!("INTERRUPT");
+            std::thread::sleep(Duration::from_secs(8));
+            return Err("Parent did not interrupt the fixture");
+        }
+        #[cfg(not(target_os = "macos"))]
+        let complete = state.milliseconds
+            >= if let Some(seconds) = duration {
+                seconds * 1000
+            } else if flag("--pressure") {
+                15000
+            } else if flag("--long") {
+                12000
+            } else {
+                5500
+            };
+        #[cfg(target_os = "macos")]
+        let complete = state.frames
+            >= if let Some(seconds) = duration {
+                seconds * 30
+            } else if flag("--pressure") {
+                450
+            } else if flag("--long") {
+                360
+            } else {
+                165
+            };
+        let complete = if drive.is_some() {
+            state.milliseconds >= drive_seconds.unwrap() * 1000
+        } else {
+            complete
+        };
+        if !interrupt && complete && !session.stopping() {
+            session.stop();
+            assert!(session.mark("Late cue").is_err());
+        }
+    }
+    Err("Timed out waiting for video")
+}
+
+fn compare(a: &std::path::Path, b: &std::path::Path, frames: u64, failed_a: bool, failed_b: bool) {
+    let read = |dir: &std::path::Path, name: &str| std::fs::read(dir.join(name)).unwrap();
+    let primary = read(a, "Audio-001.wav");
+    let backup = read(b, "Audio-001.wav");
+    for (bytes, failed) in [(&primary, failed_a), (&backup, failed_b)] {
+        if failed {
+            assert!((96000..100800).contains(&((bytes.len() - 60) / 6)));
+        } else {
+            assert_eq!(bytes.len(), 60 + frames as usize * 6);
+            assert_eq!(
+                u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize,
+                bytes.len() - 60
+            );
+        }
+    }
+    let end = primary.len().min(backup.len());
+    assert!(primary[60..end] == backup[60..end]);
+    if !failed_a && !failed_b {
+        assert!(primary == backup);
+    }
+    if (!failed_a && !failed_b) || a.join("Stream.mp4").exists() {
+        assert_eq!(read(a, "Cues.jsonl"), read(b, "Cues.jsonl"));
+    }
+    if a.join("Audio checks.txt").exists() {
+        assert_eq!(read(a, "Audio checks.txt"), read(b, "Audio checks.txt"));
+    }
+}
+
+fn audio_check(
+    dest: &std::path::Path,
+    folder: &studio_audio::BackupFolder,
+) -> Result<(), &'static str> {
+    use std::time::{Duration, Instant};
+    let mut s = studio_audio::Session::check(studio_audio::Source::Tone);
+    let failed_a = std::env::var("STUDIO_TEST_DRIVE").as_deref() == Ok("failed");
+    let failed_b = std::env::var("STUDIO_TEST_BACKUP").as_deref() == Ok("failed");
+    let mut late = false;
+    let start = Instant::now();
+    let mut marked = false;
+    while start.elapsed() < Duration::from_secs(16) {
+        std::thread::sleep(Duration::from_millis(15));
+        let state = s.status();
+        if let Some(e) = state.error {
+            return Err(e);
+        }
+        if state.done {
+            let b = state.backup.unwrap();
+            let a = state.directory.unwrap();
+            assert_eq!(b.saved(), !failed_b);
+            assert_eq!(state.primary_failed, failed_a);
+            assert!(marked && late && state.frames >= 144000);
+            compare(&a, &b.directory, state.frames, failed_a, failed_b);
+            let good = if failed_a { &b.directory } else { &a };
+            let log = std::fs::read_to_string(good.join("Cues.jsonl")).unwrap();
+            assert!(log.contains("Act one") && log.contains("Encore") && log.contains("stop"));
+            println!(
+                "Audio-only, {} stereo frames, matched PCM and verified surviving cues, main failed {failed_a}, backup failed {failed_b}",
+                state.frames
+            );
+            return Ok(());
+        }
+        if state.format.is_some() && !s.armed() {
+            let same = studio_audio::BackupFolder::select(dest.to_owned())?;
+            assert!(s.record_with_backup(dest.into(), Some(same)).is_err());
+            assert!(!s.armed());
+            s.record_with_backup(dest.into(), Some(folder.clone()))?;
+        }
+        if state.frames >= 24000 && !marked {
+            s.cue("Act one", "Main", Some(500))?;
+            marked = true;
+        }
+        if state.frames >= 120000 && !late {
+            s.cue("Encore", "Main", Some(2500))?;
+            late = true;
+        }
+        if state.frames >= 144000 && !s.stopping() {
+            s.stop()?;
+        }
+    }
+    Err("Timed out waiting for WAV copies")
+}
