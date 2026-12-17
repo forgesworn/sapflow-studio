@@ -365,6 +365,16 @@ impl Camera {
         if let Some(form) = &self.server {
             let (colour, text) = form.connection();
             line(ui, "Connection", colour, text);
+            let mode = if form.audio_fallback {
+                "Auto reconnect · audio-only fallback"
+            } else {
+                "Auto reconnect"
+            };
+            line(ui, "Recovery", DIM, mode);
+            if !form.viewer.is_empty() {
+                ui.add(Label::new(format!("Listen · {}", form.viewer)).truncate())
+                    .on_hover_text(&form.viewer);
+            }
         } else {
             line(
                 ui,
@@ -585,6 +595,13 @@ mod tests {
         assert_eq!(form.preferred.as_ref(), Some(&folder));
         form.key = "private-demo-key".into();
         form.address = "rtmps://example.invalid/live".into();
+        form.viewer = "https://viewer.example.invalid/event/index.m3u8".into();
+        click(
+            &ctx,
+            &mut desk,
+            "Switch to audio only if the link struggles",
+        );
+        assert!(desk.server.as_ref().unwrap().audio_fallback);
         click(&ctx, &mut desk, "Review gig check");
         wait(&ctx, &mut desk, |d| d.gig.as_ref().unwrap().can_start());
         for _ in 0..4 {
@@ -595,6 +612,8 @@ mod tests {
             "Send and record",
             "BEFORE SENDING",
             "Server and key untested",
+            "Auto reconnect · audio-only fallback",
+            "Listen · https://viewer.example.invalid/event/index.m3u8",
             "rtmps://example.invalid/live",
             "Both test tones active",
         ] {
@@ -609,6 +628,7 @@ mod tests {
         wait(&ctx, &mut desk, |d| d.gig.as_ref().unwrap().can_start());
         click(&ctx, &mut desk, "Cancel");
         assert!(desk.gig.is_none() && desk.server.is_none() && !desk.has_take());
+        assert!(desk.viewer.is_none() && desk.listener.is_none());
         assert!(desk.session.as_ref().unwrap().stream_status().is_none());
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
         fs::remove_dir(folder).unwrap();

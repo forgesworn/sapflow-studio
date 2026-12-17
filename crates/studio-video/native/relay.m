@@ -7,6 +7,7 @@
 // before returning and never waits for the socket.
 extern uint32_t studio_offer(void *owner, bool audio, int64_t ms, const void *data, size_t size,
                              const void *config, size_t configSize);
+extern bool studio_request_keyframe(const void *owner);
 extern void studio_end(void *owner, bool complete);
 
 typedef struct {
@@ -45,6 +46,7 @@ enum { SFOverlap = 1024, SFOverlapMs = (SFOverlap + 24) / 48 };
     atomic_bool _failed;
     VTCompressionSessionRef _video;
     atomic_uint _requested;
+    atomic_bool _keyframe;
     uint32_t _applied;
     NSMutableData *_scratch;
     CVPixelBufferPoolRef _pool;
@@ -287,9 +289,12 @@ enum { SFOverlap = 1024, SFOverlapMs = (SFOverlap + 24) / 48 };
         [self failVideo];
         return;
     }
+    NSDictionary *options = atomic_exchange(&_keyframe, false)
+                                ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES}
+                                : nil;
     atomic_fetch_add(&_inFlight, 1);
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
-        _video, source, pts, duration, NULL, NULL,
+        _video, source, pts, duration, (__bridge CFDictionaryRef)options, NULL,
         ^(OSStatus code, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
             atomic_fetch_sub(&self->_inFlight, 1);
             if (code || !sample || (flags & kVTEncodeInfo_FrameDropped))
@@ -318,6 +323,8 @@ enum { SFOverlap = 1024, SFOverlapMs = (SFOverlap + 24) / 48 };
             atomic_store(&self->_failed, true);
             [self close:NO];
         }
+        if (self->_owner && studio_request_keyframe(self->_owner))
+            atomic_store(&self->_keyframe, true);
         CFRelease(sample);
         dispatch_semaphore_signal(self->_slots);
     });

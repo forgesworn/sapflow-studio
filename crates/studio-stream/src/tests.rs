@@ -183,3 +183,154 @@ fn cancelling_setup_cannot_publish_late() {
     progress.fail(CONNECTION);
     assert_eq!(progress.read(), Status::Stopped);
 }
+
+#[test]
+fn only_network_failures_retry() {
+    for error in [
+        CONNECTION,
+        SLOW,
+        EXPIRED,
+        transport::REACH,
+        transport::LOOKUP,
+    ] {
+        assert!(retryable(error), "{error}");
+    }
+    for error in [
+        MEDIA,
+        REFUSED,
+        protocol(ClientError::InvalidConfig),
+        protocol(ClientError::Refused("closed".into())),
+        protocol(ClientError::UnexpectedResponse),
+        protocol(ClientError::InvalidMedia),
+        protocol(ClientError::InvalidHandshakeEcho),
+    ] {
+        assert!(!retryable(error), "{error}");
+    }
+}
+
+#[test]
+fn stopping_a_take_or_cancelling_blocks_every_late_reconnect() {
+    for cancel in [true, false] {
+        for radio in [true, false] {
+            let state = Progress::default();
+            assert!(state.reconnect(1, 9, radio).is_err());
+            state.set(Status::Sending);
+            state.reconnect(1, 9, radio).unwrap();
+            assert_eq!(state.recoveries(), 0);
+            if cancel {
+                state.stop_sending();
+            } else {
+                state.end_take();
+            }
+            assert!(state.reconnect(2, 9, radio).is_err());
+            assert!(state.check().is_err());
+            state.set(Status::AudioOnly);
+            state.set(Status::Sending);
+            assert_eq!(state.read(), Status::Stopping);
+            state.fail(CONNECTION);
+            assert_eq!(state.read(), Status::Stopped);
+            assert_eq!(state.recoveries(), 0);
+        }
+    }
+    let flushing = Progress::default();
+    flushing.set(Status::Sending);
+    flushing.end_take();
+    assert!(flushing.reconnect(1, 9, true).is_err());
+    flushing.set(Status::Sent);
+    assert_eq!(flushing.read(), Status::Sent);
+}
+
+#[test]
+fn only_media_delivery_counts_as_recovery_and_restore_is_explicit() {
+    let state = Progress::default();
+    state.set(Status::Sending);
+    state.restore_video();
+    assert!(!state.take_restore_request());
+    state.reconnect(1, 13, true).unwrap();
+    state.reconnect(2, 13, true).unwrap();
+    assert_eq!(
+        state.read(),
+        Status::Reconnecting {
+            attempt: 2,
+            limit: 13,
+            audio_only: true
+        }
+    );
+    state.set(Status::AudioOnly);
+    state.set(Status::AudioOnly);
+    assert_eq!(state.recoveries(), 1);
+    assert!(state.last_sent().is_some());
+    assert!(!state.take_restore_request());
+    state.restore_video();
+    assert!(state.take_restore_request());
+    assert!(!state.take_restore_request());
+    state.reconnect(1, 9, false).unwrap();
+    state.set(Status::Sending);
+    assert_eq!(state.recoveries(), 2);
+}
+
+#[test]
+fn radio_declares_only_sound_and_preserves_the_44100_clock() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
+    assert!(!server.audio_fallback);
+    assert!(
+        Broadcast::open_tracks(
+            Destination::Local(server.clone()),
+            None,
+            true,
+            Progress::default()
+        )
+        .is_err()
+    );
+    let receiver = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut rt = sapflow_rtmp::Connection::new(456);
+        let mut buf = [0; 2048];
+        let mut heard = vec![];
+        let mut declared = false;
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            assert!(n > 0);
+            rt.feed(&buf[..n]).unwrap();
+            while let Some(ev) = rt.poll().unwrap() {
+                match ev {
+                    sapflow_rtmp::Event::Publish { .. } => rt.accept_publish(),
+                    sapflow_rtmp::Event::Tracks { tracks } => {
+                        assert_eq!(tracks, TrackSet::AudioOnly);
+                        declared = true;
+                    }
+                    sapflow_rtmp::Event::Audio { timestamp, data } => {
+                        assert!(declared);
+                        if data[1] == 0 {
+                            assert_eq!(data, [0xaf, 0, 0x12, 0x10]);
+                        } else {
+                            heard.push(timestamp);
+                        }
+                    }
+                    sapflow_rtmp::Event::Finished => return heard,
+                    _ => panic!("unexpected media in audio-only stream"),
+                }
+            }
+            socket.write_all(&rt.take_output()).unwrap();
+        }
+    });
+    let state = Progress::default();
+    state.set(Status::Sending);
+    state.reconnect(1, 9, true).unwrap();
+    let mut stream = Broadcast::open_tracks(
+        Destination::Local(server),
+        Some(AacRate::Hz44100),
+        true,
+        state.clone(),
+    )
+    .unwrap();
+    assert!(stream.push(0, picture(true)).is_err());
+    for ms in [0, 23, 46, 70] {
+        stream.push(ms, sound()).unwrap();
+        assert_eq!(state.read(), Status::AudioOnly);
+    }
+    stream.finish().unwrap();
+    assert_eq!(receiver.join().unwrap(), [0, 23, 46, 70]);
+}

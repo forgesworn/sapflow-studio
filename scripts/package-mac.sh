@@ -10,6 +10,7 @@ swift scripts/icon.swift "$out/Studio.iconset"
 iconutil --convert icns "$out/Studio.iconset" --output "$app/Contents/Resources/Studio.icns"
 rm -r "$out/Studio.iconset"
 cp target/release/sapflow-studio "$app/Contents/MacOS/"
+cp scripts/licences/fmp4-kit-LICENSE.txt "$app/Contents/Resources/"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -19,8 +20,8 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>Sapflow Studio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>Studio.icns</string>
-    <key>CFBundleVersion</key><string>14</string>
-    <key>CFBundleShortVersionString</key><string>0.12.1</string>
+    <key>CFBundleVersion</key><string>15</string>
+    <key>CFBundleShortVersionString</key><string>0.13.0</string>
     <key>NSCameraUsageDescription</key><string>Preview your camera, record video and optionally send it to a server you select.</string>
     <key>NSMicrophoneUsageDescription</key><string>Check levels, record sound and optionally include it in a stream to a server you select.</string>
     <key>NSHighResolutionCapable</key><true/>

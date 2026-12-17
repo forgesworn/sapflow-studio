@@ -32,6 +32,8 @@ pub struct Camera {
     gig: Option<gig::Gig>,
     server: Option<ServerForm>,
     destination: Option<String>,
+    viewer: Option<studio_video::Viewer>,
+    listener: Option<studio_video::Listener>,
     #[cfg(target_os = "macos")]
     playback: Option<std::thread::JoinHandle<Result<studio_video::Playback, &'static str>>>,
     #[cfg(target_os = "macos")]
@@ -66,6 +68,8 @@ impl Camera {
             gig: None,
             server: None,
             destination: None,
+            viewer: None,
+            listener: None,
             #[cfg(target_os = "macos")]
             playback: None,
             #[cfg(target_os = "macos")]
@@ -116,6 +120,8 @@ impl Camera {
         self.gig = None;
         self.server = None;
         self.destination = None;
+        self.viewer = None;
+        self.listener = None;
         self.confirm = false;
         self.message = None;
     }
@@ -196,6 +202,21 @@ impl Camera {
         let old = self.status.preview;
         self.status = s.preview(&mut self.pixels, old);
         self.health.update(self.status, s);
+        match s.stream_status() {
+            Some(StreamStatus::Sending | StreamStatus::AudioOnly) => {
+                if let Some(viewer) = self.viewer.take() {
+                    match viewer.start() {
+                        Ok(listener) => self.listener = Some(listener),
+                        Err(e) => self.message = Some(e),
+                    }
+                }
+            }
+            Some(StreamStatus::Starting | StreamStatus::Reconnecting { .. }) => (),
+            _ => {
+                self.viewer = None;
+                self.listener = None;
+            }
+        }
         if self.status.finished() {
             self.frame = None;
             self.pixels.fill(0);
@@ -434,6 +455,24 @@ impl Camera {
         );
     }
 
+    fn viewer_sound(&self, ui: &mut Ui) {
+        if let Some(listener) = &self.listener {
+            use studio_video::ListenState::*;
+            let (colour, text) = match listener.state() {
+                Checking => (DIM, "Checking audience sound…"),
+                Unavailable => (GOLD, "Viewer audio unavailable"),
+                Stalled => (GOLD, "No fresh viewer audio"),
+                Quiet => (GOLD, "Viewer · both channels quiet"),
+                LeftQuiet => (GOLD, "Viewer · left channel quiet"),
+                RightQuiet => (GOLD, "Viewer · right channel quiet"),
+                Stereo => (TEAL, "Viewer · sound on L and R"),
+            };
+            ui.colored_label(colour, text).on_hover_text(
+                "Samples the viewer playlist on this laptop. Check the mix on headphones.",
+            );
+        }
+    }
+
     fn stream_info(&mut self, ui: &mut Ui) {
         let Some(session) = self.session.as_ref() else {
             return;
@@ -452,14 +491,43 @@ impl Camera {
                     session.stop_sending();
                 }
             }
-            StreamStatus::Sending => {
+            StreamStatus::Reconnecting {
+                attempt,
+                limit,
+                audio_only,
+            } => {
+                let kind = if audio_only { "audio" } else { "stream" };
+                ui.colored_label(
+                    GOLD,
+                    format!("Reconnecting {kind} · try {attempt} of {limit}"),
+                );
+                self.viewer_sound(ui);
+                if self.health.wav_running() {
+                    ui.label("Local WAV recording continues.");
+                }
+                if !self.stopping() && ui.button("Stop sending only").clicked() {
+                    session.stop_sending();
+                }
+            }
+            StreamStatus::Sending | StreamStatus::AudioOnly => {
                 let host = self.destination.as_deref().unwrap_or("server");
                 ui.add(
                     Label::new(RichText::new(format!("Destination · {host}")).color(GOLD))
                         .truncate(),
                 )
                 .on_hover_text(host);
-                if let Some(rate) = session.video_target()
+                self.viewer_sound(ui);
+                if status == StreamStatus::AudioOnly {
+                    ui.colored_label(GOLD, "Audio only · 320 kb/s target");
+                    if !self.stopping()
+                        && ui
+                            .button("Restore video")
+                            .on_hover_text("Reconnect with a picture. Sound may pause briefly.")
+                            .clicked()
+                    {
+                        session.restore_video();
+                    }
+                } else if let Some(rate) = session.video_target()
                     && rate < 4_000_000
                 {
                     ui.colored_label(
@@ -481,7 +549,18 @@ impl Camera {
                 ui.label("Sending stopped");
             }
             StreamStatus::Sent => {
-                ui.label("Stream sent · check the receiver");
+                let count = session.stream_recoveries();
+                if count == 0 {
+                    ui.label("Stream sent · check the receiver");
+                } else {
+                    let label = if count == 1 {
+                        "reconnection"
+                    } else {
+                        "reconnections"
+                    };
+                    ui.colored_label(GOLD, format!("Stream ended · {count} {label}"));
+                    ui.label("Check the received recording for gaps.");
+                }
             }
             StreamStatus::Receiving(count) => {
                 ui.colored_label(

@@ -1,4 +1,4 @@
-"""Collect the portable preview's unmodified codec sources and notices offline."""
+"""Collect the private preview's unmodified codec sources and notices offline."""
 import hashlib
 import os
 from pathlib import Path
@@ -12,9 +12,10 @@ def collect(folder):
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     lock = Path(__file__).resolve().parents[1] / "Cargo.lock"
     packages = tomllib.loads(lock.read_text())["package"]
-    codecs = [p for p in packages if p["name"].startswith(("fdk-aac-rs", "openh264"))]
+    codecs = [p for p in packages if p["name"].startswith(("fdk-aac-rs", "openh264", "symphonia-"))]
     names = {p["name"] for p in codecs}
-    assert {"fdk-aac-rs", "fdk-aac-rs-aacenc", "openh264", "openh264-sys2"} <= names
+    assert {"fdk-aac-rs", "fdk-aac-rs-aacenc", "openh264", "openh264-sys2",
+            "symphonia-codec-aac", "symphonia-core"} <= names
     sources = []
     for package in codecs:
         name = f"{package['name']}-{package['version']}.crate"
@@ -33,9 +34,15 @@ def collect(folder):
         with tarfile.open(source, "r:gz") as archive:
             with archive.extractfile(f"{source.stem}/{path}") as notice:
                 (folder / title).write_bytes(notice.read())
+    for notice in ("MPL-2.0.txt", "fmp4-kit-LICENSE.txt"):
+        shutil.copyfile(Path(__file__).with_name("licences") / notice, folder / notice)
     (folder / "README.txt").write_text(
         "These are the exact codec source archives used for this private preview.\n"
         "Each .crate file is a gzip-compressed tar archive. Extract with tar -xzf followed by its name.\n"
+        "Sapflow includes the fmp4-kit writer under MIT. See fmp4-kit-LICENSE.txt.\n"
+        "All platforms use Symphonia for the optional viewer sound check. The unmodified source code\n"
+        "is here in symphonia-core and symphonia-codec-aac archives under MPL 2.0. See MPL-2.0.txt.\n"
+        "Linux and Windows also use the following encoders.\n"
         "The Rust port of FDK AAC is a Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for Android.\n"
         "See FDK-AAC-README.md for its changes. Studio uses unmodified copies of the listed crates.\n"
         "OpenH264 is built from source in openh264-sys2.\n", encoding="utf-8")

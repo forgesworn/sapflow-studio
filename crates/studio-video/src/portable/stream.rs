@@ -253,6 +253,9 @@ fn encode(
         };
         pending.blocks.fetch_sub(1, Relaxed);
         pending.samples.fetch_sub(block.pcm.len(), Relaxed);
+        if sender.take_keyframe_request() {
+            picture.request_keyframe();
+        }
         // A delayed input callback can supply more than a second of sound.
         // Offer the picture at the start of that block before advancing AAC.
         if let Some(jpeg) = block.jpeg

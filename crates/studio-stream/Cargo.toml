@@ -5,8 +5,12 @@ edition = "2024"
 publish = false
 
 [dependencies]
-sapflow-hls = { git = "https://github.com/forgesworn/sapflow.git", rev = "78d0aed48222683b307f68cde2b0b0da9e5f77bf" }
-sapflow-rtmp = { git = "https://github.com/forgesworn/sapflow.git", rev = "78d0aed48222683b307f68cde2b0b0da9e5f77bf" }
+sapflow-hls = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
+sapflow-rtmp = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 socket2 = "0.6"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+symphonia-core = "0.5.5"
+symphonia-codec-aac = "0.5.5"
+mp4-atom = "0.16.2"

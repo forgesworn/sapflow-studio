@@ -179,6 +179,10 @@ impl Picture {
             scratch: Vec::new(),
         })
     }
+    pub fn request_keyframe(&mut self) {
+        self.codec.force_intra_frame();
+    }
+
     pub fn encode(&mut self, jpeg: &[u8], ms: u64, rate: u32) -> Result<Option<Packet>> {
         let mut rgb = super::picture::rgb(jpeg).ok_or(VIDEO)?;
         // Dark, noisy stages can defeat bitrate control alone. Reduce only
@@ -355,6 +359,30 @@ mod tests {
         assert_eq!(&rgb[at + 30..at + 33], &[160, 9, 13]);
         assert_eq!(&rgb[at + 33..at + 36], &[160, 9, 13]);
         assert_eq!(&rgb[at - 3..at + 3], &[150, 9, 13, 150, 9, 13]);
+    }
+
+    #[test]
+    fn reconnect_can_request_a_decodable_picture_between_regular_keyframes() {
+        let frame = crate::portable::picture::Pattern::new().frame(0).unwrap();
+        let mut encoder = Picture::new(4_000_000).unwrap();
+        let mut initial = None;
+        for ms in [0, 34, 67, 100] {
+            if ms == 67 {
+                encoder.request_keyframe();
+            }
+            let Packet::Picture { data, avcc } =
+                encoder.encode(&frame.jpeg, ms, 4_000_000).unwrap().unwrap()
+            else {
+                panic!()
+            };
+            if matches!(ms, 0 | 67) {
+                assert_eq!(data[4] & 31, 5);
+                let config = avcc.unwrap();
+                assert_eq!(initial.get_or_insert_with(|| config.clone()), &config);
+            } else {
+                assert!(avcc.is_none());
+            }
+        }
     }
 
     #[test]

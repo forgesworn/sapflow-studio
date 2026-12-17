@@ -106,7 +106,40 @@ fn main() -> Result<(), &'static str> {
     let mut min_video = 4_000_000;
     let rehearsal = flag("--rehearse");
     let fail = flag("--expect-failure");
-    // Extended runs are strictly local, including the private receiver.
+    let gig = flag("--gig");
+    if gig && (!secure || !tone || interrupt || rehearsal || local) {
+        return Err("Use --gig --secure with the loopback receiver and test tones.");
+    }
+    let viewer_loss = flag("--viewer-loss");
+    if viewer_loss
+        && (!local
+            || secure
+            || rehearsal
+            || interrupt
+            || std::env::var_os("STUDIO_TEST_LOSS").is_none())
+    {
+        return Err("Use --viewer-loss with the local stereo loss fixture.");
+    }
+    let mut quiet_channels = Vec::new();
+    let listener = if gig || viewer_loss {
+        let port: u16 = std::env::var("STUDIO_VIEWER_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{port}/live/event-studio/index.m3u8");
+        Some(studio_video::Viewer::parse(&url)?.start()?)
+    } else {
+        None
+    };
+    let mut heard = [false; 3];
+    let mut stale = false;
+    let mut previous_sound = None;
+    let mut last_state = None;
+    let mut restored = false;
+    let mut sending_since = None;
+    let mut requested = false;
+    let mut radio_since = None;
+    // Extended runs only reach generated local and loopback fixtures.
     let duration = args
         .iter()
         .find_map(|arg| arg.strip_prefix("--seconds="))
@@ -114,8 +147,13 @@ fn main() -> Result<(), &'static str> {
             value
                 .parse::<i64>()
                 .ok()
-                .filter(|s| (6..=3600).contains(s) && !local && !secure && !interrupt)
-                .ok_or("Choose 6 to 3600 seconds for a local recording or private rehearsal.")
+                .filter(|s| {
+                    (6..=5400).contains(s)
+                        && (!local || viewer_loss)
+                        && (!secure || gig)
+                        && !interrupt
+                })
+                .ok_or("Choose 6 to 5400 seconds for a local recording, rehearsal or loopback gig.")
         })
         .transpose()?;
     let losses = std::env::var_os("STUDIO_TEST_LOSS").is_some();
@@ -157,6 +195,7 @@ fn main() -> Result<(), &'static str> {
     let mut transitions = vec![];
     let mut receiving = false;
     let mut stopped = false;
+    let mut retrying = false;
     let mut session = Session::open(Input::Pattern { tone })?;
     let mut pixels = vec![0u8; PREVIEW_BYTES];
     let mut previous = 0;
@@ -216,12 +255,80 @@ fn main() -> Result<(), &'static str> {
             transitions.push((change.quiet, change.start_ms, change.recovered_ms));
             previous_alerts = alerts;
         }
+        if gig || viewer_loss {
+            let current = session.stream_status();
+            let sound = listener.as_ref().unwrap().state();
+            if sound == studio_video::ListenState::Stalled {
+                stale = true;
+            }
+            if previous_sound != Some(sound) {
+                use studio_video::ListenState::*;
+                if viewer_loss
+                    && matches!(sound, RightQuiet | Quiet | LeftQuiet)
+                    && quiet_channels.last() != Some(&sound)
+                {
+                    quiet_channels.push(sound);
+                }
+                println!("{} ms · Viewer {sound:?}", state.milliseconds);
+                previous_sound = Some(sound);
+            }
+            if current != Some(StreamStatus::Sending) {
+                sending_since = None;
+            }
+            if sound == studio_video::ListenState::Stereo {
+                match current {
+                    Some(StreamStatus::Sending) if !restored => heard[0] = true,
+                    Some(StreamStatus::AudioOnly)
+                        if radio_since
+                            .is_some_and(|s: Instant| s.elapsed() > Duration::from_secs(6)) =>
+                    {
+                        heard[1] = true
+                    }
+                    // Wait past the viewer’s stale threshold so an old
+                    // sample cannot pass the post-restore check.
+                    Some(StreamStatus::Sending)
+                        if sending_since.get_or_insert_with(Instant::now).elapsed()
+                            > Duration::from_secs(6) =>
+                    {
+                        heard[2] = true
+                    }
+                    _ => (),
+                }
+            }
+            if current != last_state {
+                println!(
+                    "{} ms · {current:?} · {} recoveries · {} WAV frames",
+                    state.milliseconds,
+                    session.stream_recoveries(),
+                    session.wav_frames()
+                );
+                last_state = current;
+            }
+            if current == Some(StreamStatus::Sending) {
+                requested = false;
+                radio_since = None;
+            }
+            if current == Some(StreamStatus::AudioOnly)
+                && !requested
+                && radio_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(9)
+            {
+                session.restore_video();
+                requested = true;
+                restored = true;
+                heard[2] = false;
+                radio_since = None;
+            }
+        }
         if matches!(
             session.stream_status(),
             Some(StreamStatus::Receiving(_) | StreamStatus::Sending)
         ) {
             receiving = true;
         }
+        retrying |= matches!(
+            session.stream_status(),
+            Some(StreamStatus::Reconnecting { .. })
+        );
         if !fail && let Some(StreamStatus::Failed(reason)) = session.stream_status() {
             return Err(reason);
         }
@@ -315,8 +422,10 @@ fn main() -> Result<(), &'static str> {
             }
             let result = session.stream_status();
             println!("Stream result {result:?} (in progress before stop: {receiving})");
-            if fail {
-                assert!(matches!(result, Some(StreamStatus::Failed(_))));
+            if flag("--expect-retry") {
+                assert!(receiving && retrying && result == Some(StreamStatus::Stopped));
+            } else if fail {
+                assert!(!retrying && matches!(result, Some(StreamStatus::Failed(_))));
             } else if flag("--stop-stream") {
                 assert!(receiving && stopped && result == Some(StreamStatus::Stopped));
             } else if rehearsal {
@@ -337,6 +446,16 @@ fn main() -> Result<(), &'static str> {
                 }
             } else if local || secure {
                 assert!(receiving && result == Some(StreamStatus::Sent));
+                if viewer_loss {
+                    use studio_video::ListenState::*;
+                    assert_eq!(quiet_channels, [RightQuiet, Quiet, LeftQuiet]);
+                    assert_eq!(previous_sound, Some(Stereo));
+                }
+                if gig {
+                    println!("Viewer stereo before, during and after audio-only {heard:?}");
+                    assert!(stale || std::env::var_os("STUDIO_TEST_OUTAGE").is_none());
+                    assert!(restored && session.stream_recoveries() >= 3 && heard == [true; 3]);
+                }
             } else {
                 assert!(result.is_none());
             }
@@ -378,15 +497,19 @@ fn main() -> Result<(), &'static str> {
                 } else {
                     0
                 };
-                assert_eq!(state.movie_skipped, skipped);
-                assert_eq!(
-                    state.stream_skipped,
-                    if local || secure || rehearsal {
-                        skipped
-                    } else {
-                        0
-                    }
-                );
+                if gig {
+                    assert!(state.movie_skipped >= skipped && state.stream_skipped >= skipped);
+                } else {
+                    assert_eq!(state.movie_skipped, skipped);
+                    assert_eq!(
+                        state.stream_skipped,
+                        if local || secure || rehearsal {
+                            skipped
+                        } else {
+                            0
+                        }
+                    );
+                }
                 println!("Hardware H.264 confirmed, {state:?}");
             }
             return Ok(());
@@ -419,7 +542,9 @@ fn main() -> Result<(), &'static str> {
                     endpoint.check()?;
                 }
                 let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
-                session.stream_and_record(&dest, Stream::Remote(endpoint.with_key(&key)?))?;
+                let mut server = endpoint.with_key(&key)?;
+                server.audio_fallback = gig;
+                session.stream_and_record(&dest, Stream::Remote(server))?;
             } else if local {
                 let port = std::env::var("STUDIO_CHECK_PORT").unwrap().parse().unwrap();
                 let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
@@ -470,7 +595,7 @@ fn main() -> Result<(), &'static str> {
         #[cfg(target_os = "macos")]
         let complete = state.frames
             >= if let Some(seconds) = duration {
-                seconds * 30
+                seconds * 30 - if gig { state.movie_skipped as i64 } else { 0 }
             } else if flag("--pressure") {
                 450
             } else if flag("--long") {

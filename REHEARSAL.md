@@ -418,3 +418,162 @@ The ignored folder `evidence/0.12.1.local.preview/` contains Mac build 14 (ad-ho
 1. On Mac launch the preview with `STUDIO_TEST_ENCODER=1`. Choose **Video & stream… → Test pattern → Start preview → Gig check…** and rehearse privately for six seconds. Mark a cue, stop and save. Compare the saved take with `checks/skipped.png` at 930 × 580. Expect six pictures skipped in each count, **WAV Saved** and **Stream Received**. Clear the setting. A normal take should omit the skip counts unless the hardware queues actually fill.
 2. Run `scripts/check-stream.py` with Python, the Mac movie-check executable, the native Sapflow executable and `encoder` as the last argument. Check the two different six-picture gaps and full audio coverage. The receiver uses disposable loopback addresses only.
 3. On Windows or Linux run the studio-video test matching `a_paused_encoder` with `STUDIO_ENCODER_CHECK` naming an unused MP4 path. Check the result with `python3 scripts/check-portable.py --backlog <file>`. For a separate generated run set `STUDIO_STRESS_PATTERN=1`, run movie-check with an empty directory and `--rehearse --seconds=15`, then run `python3 scripts/check-portable.py <directory> --motion`. Check the WAV and MKV, pilot levels, packet clock and visible movement.
+
+## Reconnect and audience sound · private preview 0.13.0
+
+16 December 2026. Generated sound and pictures only. No physical input, public stream, installation or release. The Mac tests used hardware H.264, 48 kHz stereo AAC and a separate 24-bit WAV. The receiving process was native Sapflow `78d0aed48222683b307f68cde2b0b0da9e5f77bf` on loopback. Stock FFmpeg 8.1.2 on the M4 and 8.0.1 for the portable checks were independent decoders. Studio uses Symphonia for its muted playlist samples.
+
+### Full-length M4 rehearsal
+
+The 90-minute run used a frozen development build made before the retry timing, cancellation and viewer startup fixes. The revised build below ran the ten-minute and shorter checks. The private logs record separate executable and source hashes.
+
+- Studio sent generated 720p30 pictures and stereo sound to native Sapflow through a local TLS proxy. Three connection cuts, two 2.45-second uplink pauses and three bursts of four busy CPU workers exercised recovery. The harness requested video restoration after each audio-only switch. All seven reconnections completed. Both encoders skipped the six deliberately omitted pictures on their respective paths. The peak observed interval between fresh HLS segments was 3.24 seconds.
+- All 259,201,600 local stereo frames matched the source sample for sample. The three full 30-minute WAV files each held 86,400,000 frames. The final buffer added a fourth file of 1,600 frames. Studio reported no clipping. The local movie measured 323.7 kb/s stereo AAC.
+- The receiver saved five files, including two audio-only files at 320.0 and 325.6 kb/s. All five decoded. The recordings contained 259,086,336 AAC samples per channel, about 2.401 seconds less than the WAV including codec padding. A second pass found both expected tones in all 107,930 measured 50 ms windows, excluding the first and last two full windows per file. This checks retained audio. It cannot count live playback stalls or recover time lost between files.
+
+### Revised build
+
+- **Ten minutes on the M4.** Three connection cuts, four rejected TLS connections during the first outage, two 2.45-second uplink pauses, three bursts of four CPU workers and deliberate encoder picture skips. Studio resumed sending after each cut and switched to audio only twice. The harness requested both video restores. All 28,801,600 local stereo frames matched the source sample for sample. Receiver recordings contained 28,359,680 AAC samples per channel, about 9.207 seconds less than the WAV including codec padding. Both audio-only files measured above 320 kb/s. The longest observed interval between new completed HLS segments was 7.74 seconds.
+- **Recovery timing.** A previous 46-second run carried the retry delay from a network outage into an audio-only switch. The receiver came up 18.727 seconds short. The corrected switch starts immediately. The final 46-second run came up 8.188 seconds short, including the forced outage. The local WAV matched all 2,209,600 stereo frames. Both generated pilots were present in all 739 measured 50 ms windows of the received recordings. The verifier also rejected a muted right channel and deliberately swapped channels. The separate 42-second run without repeated TLS interruption came up 1.137 seconds short.
+- **Viewer check.** A first run missed the opening right-channel loss while waiting for the playlist to advance. Studio now repeats that first successful check after 350 ms. Three repeats and the final regression run identified the right, both and left channels going quiet in order, followed by stereo recovery. The longer outage also changed the indicator to stale. The viewer check is a sample of the selected playlist from one laptop. It can miss short losses and cannot establish what a particular listener heard.
+- **Other network checks.** With reads paused for 1.25 seconds the received H.264 measured 2.38 Mb/s against 7.84 Mb/s locally. The receiver kept 706 consecutive stereo AAC packets at 321 kb/s with a 2 ms offset from the flashes. Normal delivery, private rehearsal, video without sound, key refusal, cancelling a retry, stopping just the stream, encoder pressure, wrong certificate name and untrusted issuer passed.
+
+### Portable checks
+
+Linux x86-64 ran on emulated Debian with glibc 2.41. The first 2.31 link failed because the test system's ALSA library requires newer glibc symbols. Windows x86-64 ran on Wine 10. The isolated container had no network connection or physical sound or camera devices during tests.
+
+- **Under load.** The first Windows rehearsal failed with a stream encoder overload. An isolated rerun and a longer rehearsal passed. The overload remains relevant on slow laptops. The two 12-second runs skipped 127 stream pictures on Linux and 69 on Windows. The received copies still contained 565 and 564 consecutive AAC packets respectively at 320 kb/s. Both pilots passed. Local MKV and WAV audio matched across 576,604 and 576,492 stereo frames respectively.
+- **Server unavailable.** Both builds reported the failure and completed their local takes. WAV and MKV samples matched across all 264,543 frames on Linux and 265,547 on Windows.
+- **Automated checks.** Rust 1.94.1 formatting and Clippy with warnings denied passed, including both cross targets. The M4 passed 77 tests, four generated hardware encoder tests and the accelerated WAV rollover. Linux and Windows passed 91 tests each. The separate virtual ALSA check returned 92,160 frames.
+
+### Operator review
+
+The ignored folder `evidence/0.13.0.local.preview/` contains the ad-hoc signed Apple silicon app (build 15), Linux and unsigned Windows executables, source archives for the codecs, notices, test logs, setup screenshots and checksums. Keep the binaries private pending distribution review.
+
+| Executable | SHA-256 |
+|---|---|
+| Apple silicon | `15648dc0674a32ee35011e508545bebc6d28f516887eb791c480ca821b152bd3` |
+| Linux x86-64 | `3e60734cfd7e54d7fab497321fce2a787e0c27d25c9b22dbf45a7bcd064cd76f` |
+| Windows x86-64 | `2f3d4887bbae00dc65c6165a53c95b5f6edb93f1c07c0b7efbcf18ab960f3763` |
+
+1. At laptop size, choose **Video & stream… → Test pattern → Start preview → Stream to server…**. Compare with the three setup screenshots. Audio-only fallback should start unticked and the optional audience field empty. Changing destination or cancelling clears the key and these options. No take starts during review.
+2. For an isolated test with an AAC-only capable receiver, use **Local RTMP**, its test key and a viewer playlist. Enable fallback. Confirm the destination and viewer link, then **Send and record**. Expect an advancing WAV and a separate report of sound on both viewer channels. Never use a production key for a test.
+3. Interrupt that test receiver. Check the retry count, viewer warning and advancing local WAV. Restore it and check that sound returns. Simulate sustained congestion and check **Audio only**. Use **Restore video** once the link is stable. **Stop sending only** should leave the take running. Stop and save, then check the local movie and WAV independently.
+4. Before venue use, check the physical mixer, native Windows and Linux laptops, a real uplink and independent players through a track switch. Check the replay across every receiver recording. Reconnection can lose live sound even when the local master is intact.
+
+### Audience playback · 0.13.0 private preview
+
+On 16 December 2026, the M4 ran six 60-second generated gigs through the same local player bundle in headless Chrome 159.0.8154.59. Studio published over local TLS to native Sapflow at `78d0aed48222683b307f68cde2b0b0da9e5f77bf`. FFmpeg 8.1.2 decoded separate samples and receiver recordings for comparison. A silent Web Audio worklet measured the browser's decoded left and right pilot tones. Frame callbacks counted presented pictures.
+
+| Observation | Three short cuts with a blocked uplink | Three cuts with four refused retries and a blocked uplink |
+|---|---|---|
+| Longest interval between stereo readings per run | 0.75, 1.15, 1.85 s | 8.75, 8.30, 9.45 s |
+| Stereo windows between 32 and 38 seconds | 360 of 360 | 360 of 360 |
+| Presented frames during that interval | 0 | 0 |
+| Intervals over 200 ms on video return | 0 | 0 |
+| Presented frames between 48 and 59 seconds | 328 to 330 | 328 to 329 |
+| Receiver audio shortfall against WAV, including codec padding | 1.09 to 1.28 s | 8.11 to 8.30 s |
+
+Every local WAV matched all 2,881,600 expected stereo frames. Three of the six runs had a single 50 ms window where only one pilot cleared the detection threshold. The final pair also passed stricter checks rejecting three consecutive single-channel windows and any interval of 500 ms or more between stereo readings after 32 seconds.
+
+A plain hls.js 1.7.4 control stopped producing stereo at the switch to sound only. An earlier player repeated the wrong initialisation and left 5.20 seconds between stereo readings on video return. Keep automatic fallback opt-in until the intended listener and replay paths have been checked. The local master, the server recording and audience playback have different failure modes.
+
+The private logs and checksums are in `evidence/0.13.0-audience.local.preview/`. The generated test excludes real inputs, the public network, native Safari playback and other operating systems. Periodic pilot tones cannot distinguish skipped or repeated passages that contain identical tones.
+
+### Keeping the music through a longer outage
+
+The later 0.13.0 development source was tested on 16 December 2026. The earlier packaged previews above predate this change. The M4 Max generated 720p30 pictures and 48 kHz stereo with a different identifying pitch each second. The audience check used a silent Chrome 159 audio graph. Studio published to native Sapflow at `78d0aed48222683b307f68cde2b0b0da9e5f77bf` over loopback TLS. Stock FFmpeg 8.1.2 decoded the receiver recordings independently.
+
+A seven-second cut with the previous publisher left the received audio 8.439 seconds shorter than the WAV. Chrome missed every marker from second 15 through 22. With the new publisher alone the shortfall fell to 55 ms, but Chrome still skipped those eight seconds. The final checks use both the revised publisher and a player that preserves the recovered music through subsequent track changes.
+
+| Final generated check | Longest interval between stereo readings | Receiver shortfall against WAV | Source seconds 10 to 58 heard in order |
+|---|---:|---:|---:|
+| Four rejected reconnects | 6.60 s | 12 ms | 49 of 49 |
+| Seven seconds offline, new playlist | 6.65 s | 12 ms | 49 of 49 |
+| Seven seconds offline, retained playlist | 5.60 s | 12 ms | 49 of 49 |
+| Seven seconds offline, then 512 kb/s for eight seconds | 6.55 s | 33 ms | 49 of 49 |
+
+Each 72-second run included another 2.45-second uplink stall, a CPU load burst, two periods of audio alone and two video restores. There was no second interval over 200 ms between successful stereo readings. Each marked second in the measured passage produced 19 to 21 stereo readings of 50 ms. Three windows across the four runs cleared only the left pilot threshold. The received AAC tracks measured 319 to 329 kb/s rounded. All 5,668 measured stereo windows in those files passed. Receiver duration comparisons include codec padding. The WAV matched all 3,457,600 generated stereo frames on each run.
+
+The pause is audible. At normal tempo the 53-second marker arrived around 62 to 63 seconds into the test. A separate 60-second quick reconnect kept video and missed the 15-second marker. Its receiver recording came up 1.153 seconds short, and the largest interval between stereo readings was 0.80 seconds during the subsequent uplink stall. All 2,881,600 local stereo frames matched. The source markers can miss subsecond skips. These tests do not establish continuous delivery to every player or at a real venue.
+
+Studio's ignored `evidence/0.13.0-outage.local.preview/` folder holds the checksums, generated verification scripts and logs. No input devices, remote streaming services or distributed builds were used.
+
+### Keeping the music on a quick video reconnect
+
+16 December 2026. Generated 720p30 video and 48 kHz stereo music, audio-only fallback enabled, loopback TLS, native Sapflow at `78d0aed48222683b307f68cde2b0b0da9e5f77bf` and a real stage player in muted Chrome on the M4. FFmpeg 8.1.2 and ffprobe independently checked the media. A repeat before the change missed every reading of source second 15 and the receiver came up 1.324 seconds short of the WAV.
+
+Studio now asks the streaming encoder for a fresh keyframe after a quick reconnect. The first picture can cover up to 750 ms of queued music. The next picture returns to capture time. If the first pair cannot cover the queue within that budget, Studio retries with audio only. Sound keeps its original timing. At the later switch to audio only, the test player also allows the last available segment on the old tracks to play out.
+
+| Generated interruption | Receiver shortfall including padding | Source seconds heard in order | Intervals over 200 ms between stereo readings |
+| --- | ---: | ---: | --- |
+| Cut at 15.00 s | 1 ms | 43 of 43 | 0.75 s during the later stall |
+| Cut at 15.35 s | 1 ms | 43 of 43 | 0.60 s during the later stall |
+| Cut at 15.70 s | 44 ms | 43 of 43 | None |
+| Late first handshake | 12 ms | 49 of 49 | None |
+| Four rejected reconnects | 33 ms | 49 of 49 | 6.65 s |
+| Seven seconds offline, new playlist | 12 ms | 49 of 49 | 6.60 s |
+| Seven seconds offline, retained playlist | 12 ms | 49 of 49 | 5.55 s |
+| Seven seconds offline, then 512 kb/s | 33 ms | 49 of 49 | 6.65 s |
+
+Each quick cut retained 19 of the expected 20 stereo readings at second 15. Video continued without operator intervention. The later 2.45-second uplink stall forced audio-only delivery. The fixture requested video restoration after nine seconds in audio only. In the late handshake test, the first retry connected after the opening picture budget had elapsed. The next retry delivered the music on its own.
+
+Across the eight final runs the local WAV matched every generated sample in 25,932,800 stereo frames. All 34 receiver files had 48 kHz stereo AAC at 318.9 to 328.8 kb/s. Both pilots passed in 10,646 measured receiver windows. Chrome recorded five isolated single-pilot readings of 50 ms across the eight runs. Every measured source second had at least 19 stereo readings. These checks can miss brief skips, repetitions and channel losses. They cannot establish sample continuity in the browser. Playing the recovered music at normal speed can leave a listener behind the stage.
+
+The Mac workspace passed 83 ordinary tests, four separate generated hardware encoder tests, the accelerated WAV rollover, formatting and Clippy with warnings denied. The independent stream and TLS checks passed, including stop, disconnect and rejection. The stream and video crates passed 43 tests each on emulated Linux and on Windows under Wine 10. The portable checks included requesting a keyframe between scheduled ones. Only the Mac ran the end-to-end audience checks.
+
+The ignored `evidence/0.13.0-quick.local.preview/` folder holds hashes, verifier sources and logs. Use `verified-*.log` for the final measurements. No real cameras, microphones, mixers, public streams or deployed builds were used.
+
+### Sapflow with fmp4-kit and earlier audio retries
+
+17 December 2026. Private 0.13.0 development source on Apple silicon. Generated
+720p30 picture and 48 kHz stereo only. The receiver and Studio's private
+receiver used Sapflow `f76e970e5f3c81bc9187a9858094ecafb834d50d`, including
+fmp4-kit `c49a8edb57e71c4b51c01cda921adfba00fb9ac3`. The separate receiver
+had SHA-256 `c6cd9bf3df5b97f5b6b53a0b44437e08bbff43fb53089cfcaeaf95404e09eaf7`.
+Stock FFmpeg and ffprobe 8.1.2 independently decoded Studio's output. The
+standalone Sapflow mixed RTMP check also used them to generate its input.
+That check retained 174 of 174 AAC packets at 44.1 kHz, 189 of 189 at
+48 kHz and all 120 H.264 packets in each case. Packet hashes, decoded
+audio hashes, contiguous timestamps and the served segment in the server
+recording all passed.
+
+The generated Studio publisher used SHA-256
+`4beb5a3dbc651d53a49b52d95150b7d36074aef7ecd87a4ff0ac60a344c96795`.
+In the same receiver and player setup the previous retry schedule
+(`3894c6300399dcf1f3d05b1c7ba95943342157785963072202fd7c620748a650`)
+gave a 6.60 s interval between successful stereo readings after four
+rejected retries. With audio-only fallback on, three new runs measured
+1.55, 1.60 and 1.65 s. The new test limit for this case is 3.5 s.
+Rejecting a fixed number of attempts simulates a different failure from
+an uplink that is unavailable for seven seconds.
+
+| Loopback failure in the eight-run check | Longest interval over 200 ms at the initial cut |
+| --- | --- |
+| Quick cut at 15.00, 15.35 or 15.70 s | None |
+| First handshake delayed 1.05 s | None |
+| Four rejected attempts | 1.60 s |
+| Seven seconds offline, receiver holds the playlist | 4.65 s |
+| Seven seconds offline, new playlist | 6.60 s |
+| Seven seconds offline, new playlist, 512 kb/s return | 7.10 s |
+
+The separate 2.45 s read stall in the three short runs gave intervals of
+0.65 s, 0.60 s and none over 200 ms. The muted Chrome worklet heard all
+374 marked seconds in order with 18–21 stereo readings each. Eight isolated
+50 ms readings detected one pilot. Playback can remain behind the stage.
+This test used the direct receiver playlist. A downstream programme encoder
+that requires a video track needs separate audio-only recovery testing.
+
+Every one of the 25,932,800 WAV frames matched the generated stereo input.
+The 34 receiver recordings contained 48 kHz stereo AAC at 318.9–328.8 kb/s.
+All 10,645 receiver pilot windows passed. Total received duration per run
+was 1–55 ms shorter than the WAV including codec padding. Under the separate
+1.25 s RTMPS read pause the local and received video averaged 7.84 and
+2.38 Mb/s and the audio averaged 320.9 and 321.3 kb/s.
+
+Rust 1.94.1 passed formatting, 84 workspace tests, five opt-in tests and
+Clippy with warnings denied. Private rehearsal, silent video, delivery,
+refusal, stop, disconnection, TLS pressure and both certificate rejection
+cases passed. A disposable ad-hoc signed Mac build passed signature
+verification and included the embedded writer's MIT notice. No installation,
+distribution, physical inputs or public stream were involved.
