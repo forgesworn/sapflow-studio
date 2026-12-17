@@ -577,3 +577,17 @@ refusal, stop, disconnection, TLS pressure and both certificate rejection
 cases passed. A disposable ad-hoc signed Mac build passed signature
 verification and included the embedded writer's MIT notice. No installation,
 distribution, physical inputs or public stream were involved.
+
+#### 0.13.0 source release check
+
+On 17 December 2026 the M4 repeated the generated four-rejection test.
+The longest gap between stereo readings was 1.55 seconds. All 49 marked
+seconds arrived in order and the WAV matched all 3,457,600 frames.
+
+The separate channel-loss test initially failed because an audience poll
+also detected the test pattern's half-second pause at 10 seconds. Both
+generators include it. The check now allows that extra reading only in
+the pause and its short delivery window. It still requires all three
+sustained losses in order and a final return to stereo. Three runs passed.
+The independent WAV alarm reported exactly the three sustained losses.
+The local check verified 240 channel windows and 566 consecutive AAC packets.

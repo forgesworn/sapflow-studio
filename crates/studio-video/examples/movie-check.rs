@@ -265,9 +265,9 @@ fn main() -> Result<(), &'static str> {
                 use studio_video::ListenState::*;
                 if viewer_loss
                     && matches!(sound, RightQuiet | Quiet | LeftQuiet)
-                    && quiet_channels.last() != Some(&sound)
+                    && quiet_channels.last().map(|&(channel, _)| channel) != Some(sound)
                 {
-                    quiet_channels.push(sound);
+                    quiet_channels.push((sound, state.milliseconds));
                 }
                 println!("{} ms · Viewer {sound:?}", state.milliseconds);
                 previous_sound = Some(sound);
@@ -448,7 +448,22 @@ fn main() -> Result<(), &'static str> {
                 assert!(receiving && result == Some(StreamStatus::Sent));
                 if viewer_loss {
                     use studio_video::ListenState::*;
-                    assert_eq!(quiet_channels, [RightQuiet, Quiet, LeftQuiet]);
+                    // Both generators also mute both channels at 10–10.5 s.
+                    // The WAV alarm needs a full second, but a viewer poll
+                    // can land on that short pause in the latest HLS part.
+                    assert!(
+                        matches!(
+                            quiet_channels.as_slice(),
+                            [(RightQuiet, _), (Quiet, _), (LeftQuiet, _)]
+                                | [
+                                    (RightQuiet, _),
+                                    (Quiet, _),
+                                    (LeftQuiet, _),
+                                    (Quiet, 10_000..=11_000)
+                                ]
+                        ),
+                        "Unexpected audience losses: {quiet_channels:?}"
+                    );
                     assert_eq!(previous_sound, Some(Stereo));
                 }
                 if gig {
