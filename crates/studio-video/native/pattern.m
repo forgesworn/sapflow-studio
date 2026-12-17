@@ -48,6 +48,7 @@ CMSampleBufferRef SFPulse(int64_t frame) {
     float pair[frames * 2];
     bool loss = getenv("STUDIO_TEST_LOSS") != NULL;
     bool stress = getenv("STUDIO_STRESS_PATTERN") != NULL;
+    bool markers = getenv("STUDIO_TEST_MARKERS") != NULL;
     uint32_t seed = 1 + (uint32_t)frame;
     for (size_t i = 0; i < frames; i++) {
         double t = (double)(frame % 30 * frames + i) / 48000.;
@@ -55,6 +56,9 @@ CMSampleBufferRef SFPulse(int64_t frame) {
         // Two quiet, different pilot tones catch a silent, swapped or folded channel.
         pair[2 * i] = wave + 0.04 * sin(2 * M_PI * 440. * t);
         pair[2 * i + 1] = wave + 0.04 * sin(2 * M_PI * 880. * t);
+        // One identifiable pitch per second for the short browser rehearsal.
+        if (markers)
+            pair[2 * i] += 0.04 * sin(2 * M_PI * (1400 + 40 * (frame / 30 % 80)) * t);
         if (stress) {
             // Broadband content exercises the music bitrate while keeping
             // both pilot tones and the stronger sync pulse measurable.

@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 use std::{
     sync::mpsc::{self, SyncSender},
@@ -12,6 +12,8 @@ use studio_stream::{AacRate, Broadcast, Destination, Packet, Progress, VideoBudg
 #[cfg(target_os = "macos")]
 use std::{ffi::c_void, slice};
 pub use studio_stream::{Endpoint, LocalServer, RemoteServer, Status as StreamStatus};
+
+mod recovery;
 
 pub enum Stream {
     Rehearsal,
@@ -37,6 +39,10 @@ enum Message {
 #[derive(Default)]
 struct Queue {
     sent: AtomicU64,
+    discarding: AtomicBool,
+    keyframe: AtomicBool,
+    rescue_audio: bool,
+    ended: AtomicBool,
     bytes: AtomicUsize,
 }
 pub(crate) struct Owner {
@@ -52,7 +58,16 @@ pub(crate) fn publisher(
     audio: Option<AacRate>,
 ) -> (Progress, Arc<AtomicU32>, Option<Owner>) {
     let (tx, rx) = mpsc::sync_channel(320);
-    let queue = Arc::new(Queue::default());
+    let rescue_audio = audio.is_some()
+        && match &dest {
+            Destination::Rehearsal(_) => false,
+            Destination::Local(s) => s.audio_fallback,
+            Destination::Remote(s) => s.audio_fallback,
+        };
+    let queue = Arc::new(Queue {
+        rescue_audio,
+        ..Queue::default()
+    });
     let video = VideoBudget::default();
     let rate = Arc::new(AtomicU32::new(video.target()));
     let owner = Owner {
@@ -67,31 +82,7 @@ pub(crate) fn publisher(
     let work = thread::Builder::new()
         .name("Studio publisher".into())
         .spawn(move || {
-            let run = || {
-                // Do not contact a destination if camera setup produced no media.
-                let next = || rx.recv_timeout(Duration::from_secs(5)).ok();
-                let Some(first @ Message::Sample(..)) = next() else {
-                    return Err("No media to send. Check your inputs.");
-                };
-                let mut stream = Broadcast::open(dest, audio, indicator.clone())?;
-                for message in std::iter::once(first).chain(std::iter::from_fn(next)) {
-                    if indicator.read() == StreamStatus::Stopping {
-                        return stream.stop_sending();
-                    }
-                    match message {
-                        Message::Sample(at, ms, size, packet) => {
-                            queue.bytes.fetch_sub(size, Relaxed);
-                            if at.elapsed() > Duration::from_secs(3) {
-                                return Err("Stream fell behind. Check the receiver.");
-                            }
-                            stream.push(ms, packet)?;
-                            queue.sent.fetch_max(ms, Relaxed);
-                        }
-                        Message::End => return stream.finish(),
-                    }
-                }
-                Err("Stream interrupted. Check the inputs and receiver.")
-            };
+            let run = || recovery::publish(dest, audio, &indicator, &queue, rx);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
                 Ok(Ok(())) => (),
                 Ok(Err(reason)) => indicator.fail(reason),
@@ -106,7 +97,17 @@ pub(crate) fn publisher(
 }
 
 impl Owner {
+    pub(crate) fn take_keyframe_request(&self) -> bool {
+        self.queue.keyframe.swap(false, Relaxed)
+    }
+
     pub(crate) fn offer(&mut self, ms: u64, packet: Packet) -> Result<u32, &'static str> {
+        if self.queue.discarding.load(Relaxed)
+            && !(self.queue.rescue_audio && matches!(packet, Packet::Sound(_)))
+        {
+            self.queue.sent.fetch_max(ms, Relaxed);
+            return Ok(self.video.target());
+        }
         const FULL: &str = "Stream fell behind. Check the receiver.";
         let bytes = match &packet {
             Packet::Sound(data) => data.len(),
@@ -132,7 +133,14 @@ impl Owner {
     }
 
     pub(crate) fn end(&self) {
+        self.queue.ended.store(true, Relaxed);
         let _ = self.tx.try_send(Message::End);
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.queue.ended.store(true, Relaxed);
     }
 }
 
@@ -179,6 +187,14 @@ unsafe extern "C" fn studio_offer(
         Packet::Picture { avcc, data }
     };
     sender.offer(ms as u64, packet).unwrap_or(0)
+}
+
+// SAFETY: called by SFRelay on the same serial queue as studio_offer,
+// while it still owns the sender. The video encoder never borrows it.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_request_keyframe(owner: *const Owner) -> bool {
+    unsafe { &*owner }.take_keyframe_request()
 }
 
 // SAFETY: SFRelay terminates the unique Box from start exactly once, after

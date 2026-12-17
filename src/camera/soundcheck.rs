@@ -236,8 +236,10 @@ impl Monitor {
             }
             Some(Receiving(0)) => ("Waiting for segment", DIM),
             Some(Receiving(_)) => ("Rehearsing", TEAL),
-            Some(Sending) if last.is_none_or(late) => ("Waiting for network", GOLD),
+            Some(Reconnecting { .. }) => ("Reconnecting…", GOLD),
+            Some(Sending | AudioOnly) if last.is_none_or(late) => ("Waiting for network", GOLD),
             Some(Sending) => ("Sending", TEAL),
+            Some(AudioOnly) => ("Audio only", GOLD),
             Some(Sent) => ("Sent", TEAL),
             Some(Stopping) => ("Stopping…", DIM),
             Some(Stopped) => ("Stopped", DIM),

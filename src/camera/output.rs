@@ -1,7 +1,7 @@
 //! An explicit destination, a key-free connection check and a final confirmation.
 use super::*;
 use std::{path::PathBuf, thread::JoinHandle};
-use studio_video::Endpoint;
+use studio_video::{Endpoint, Viewer};
 
 type Check = Result<(), &'static str>;
 
@@ -9,6 +9,8 @@ pub(super) struct ServerForm {
     pub(super) local: bool,
     pub(super) port: String,
     pub(super) key: String,
+    pub(super) audio_fallback: bool,
+    pub(super) viewer: String,
     pub(super) address: String,
     pub(super) checking: Option<JoinHandle<Check>>,
     pub(super) checked: Option<(Instant, Check)>,
@@ -21,6 +23,8 @@ impl Default for ServerForm {
             local: false,
             port: "1935".into(),
             key: String::new(),
+            audio_fallback: false,
+            viewer: String::new(),
             address: String::new(),
             checking: None,
             checked: None,
@@ -33,12 +37,21 @@ impl ServerForm {
     pub(super) fn target(&self) -> Result<Stream, &'static str> {
         if self.local {
             let port = self.port.parse().map_err(|_| "Enter a valid port.")?;
-            Ok(Stream::Server(LocalServer::new(port, &self.key)?))
+            let mut server = LocalServer::new(port, &self.key)?;
+            server.audio_fallback = self.audio_fallback;
+            Ok(Stream::Server(server))
         } else {
-            Ok(Stream::Remote(
-                Endpoint::parse(&self.address)?.with_key(&self.key)?,
-            ))
+            let mut server = Endpoint::parse(&self.address)?.with_key(&self.key)?;
+            server.audio_fallback = self.audio_fallback;
+            Ok(Stream::Remote(server))
         }
+    }
+
+    fn listener(&self) -> Result<Option<Viewer>, &'static str> {
+        if self.viewer.is_empty() {
+            return Ok(None);
+        }
+        Viewer::parse(&self.viewer).map(Some)
     }
 
     pub(super) fn connection(&self) -> (Color32, &'static str) {
@@ -57,6 +70,11 @@ impl ServerForm {
 
     fn forget_key(&mut self, ctx: &Context) {
         self.key.clear();
+        self.audio_fallback = false;
+        self.viewer.clear();
+        ctx.data_mut(|data| {
+            data.remove::<text_edit::TextEditState>(Id::new("studio-output-viewer"))
+        });
         ctx.data_mut(|data| data.remove::<text_edit::TextEditState>(Id::new("studio-output-key")));
     }
 
@@ -113,7 +131,13 @@ impl ServerForm {
         }
     }
 
-    fn edit(&mut self, ui: &mut Ui, ready: bool, cancel: &mut bool) -> Option<PathBuf> {
+    fn edit(
+        &mut self,
+        ui: &mut Ui,
+        ready: bool,
+        audio: bool,
+        cancel: &mut bool,
+    ) -> Option<PathBuf> {
         ui.heading("Stream setup");
         ui.add_space(4.);
         ui.horizontal(|ui| {
@@ -155,6 +179,28 @@ impl ServerForm {
                 .desired_width(ui.available_width()),
         );
         ui.colored_label(DIM, "Use your OBS server and key. Studio won’t save them.");
+        if audio {
+            ui.separator();
+            ui.checkbox(
+                &mut self.audio_fallback,
+                "Switch to audio only if the link struggles",
+            )
+            .on_hover_text(
+                "For servers that support AAC-only streams. Restore video when the link recovers.",
+            );
+            ui.strong("Check audience sound · optional");
+            ui.add(
+                TextEdit::singleline(&mut self.viewer)
+                    .id(Id::new("studio-output-viewer"))
+                    .hint_text("https://host/live/event/index.m3u8")
+                    .desired_width(ui.available_width()),
+            );
+            if let Err(reason) = self.listener() {
+                ui.colored_label(GOLD, reason);
+            } else {
+                ui.colored_label(DIM, "Use a Sapflow viewer link. Checks start when sending.");
+            }
+        }
         let target = self.target();
         if !self.key.is_empty()
             && (self.local || Endpoint::parse(&self.address).is_ok())
@@ -174,7 +220,10 @@ impl ServerForm {
             if primary(
                 ui,
                 label,
-                ready && target.is_ok() && (self.local || self.checking.is_none()),
+                ready
+                    && target.is_ok()
+                    && self.listener().is_ok()
+                    && (self.local || self.checking.is_none()),
             )
             .clicked()
             {
@@ -201,7 +250,7 @@ impl Camera {
             .frame(Frame::popup(&ctx.style()).inner_margin(18))
             .show(ctx, |ui| {
                 ui.set_width(420.);
-                form.edit(ui, ready, &mut cancel)
+                form.edit(ui, ready, self.status.has_audio(), &mut cancel)
             });
         if cancel || modal.should_close() || self.status.finished() {
             self.cancel_server(ctx);
@@ -221,10 +270,13 @@ impl Camera {
     }
 
     pub(super) fn send_confirmed(&mut self, ctx: &Context, parent: &std::path::Path) {
-        let target = self.server.as_ref().unwrap().target();
+        let form = self.server.as_ref().unwrap();
+        let target = form
+            .target()
+            .and_then(|stream| Ok((stream, form.listener()?)));
         self.cancel_server(ctx);
         match target {
-            Ok(stream) => {
+            Ok((stream, viewer)) => {
                 let destination = match &stream {
                     Stream::Remote(s) => s.host().to_owned(),
                     _ => "local server".into(),
@@ -232,6 +284,7 @@ impl Camera {
                 self.start_take(parent, Some(stream));
                 if self.message.is_none() {
                     self.destination = Some(destination);
+                    self.viewer = viewer;
                 }
             }
             Err(e) => self.message = Some(e),
@@ -269,7 +322,16 @@ mod tests {
         assert!(form.target().is_err());
         form.address = "rtmps://example.invalid/live".into();
         assert!(matches!(form.target(), Ok(Stream::Remote(_))));
+        form.viewer = "https://example.invalid/live/event/index.m3u8".into();
+        form.audio_fallback = true;
+        assert!(form.listener().unwrap().is_some());
+        let Stream::Remote(server) = form.target().unwrap() else {
+            panic!()
+        };
+        assert!(server.audio_fallback);
         form.forget_key(&Context::default());
+        assert!(form.listener().unwrap().is_none());
+        assert!(!form.audio_fallback);
         assert!(form.target().is_err());
     }
 }

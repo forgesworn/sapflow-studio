@@ -241,11 +241,16 @@ impl Session {
             .map(|r| r.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    pub(crate) fn publisher_progress(&self) -> Option<&studio_stream::Progress> {
+        self.monitor
+            .as_ref()
+            .filter(|m| m.rate.is_some())
+            .map(|m| &m.progress)
+    }
+
     pub fn stop_sending(&self) {
-        if let Some(m) = &self.monitor
-            && m.rate.is_some()
-        {
-            m.progress.stop_sending()
+        if let Some(p) = self.publisher_progress() {
+            p.stop_sending();
         }
     }
 
@@ -366,8 +371,8 @@ impl Session {
     }
     pub fn stop(&mut self) {
         if !self.stopping {
-            if self.stream_status() == Some(StreamStatus::Starting) {
-                self.stop_sending()
+            if let Some(p) = self.publisher_progress() {
+                p.end_take();
             }
             self.stopping = true;
             let _ = self.commands.send(Command::Stop);

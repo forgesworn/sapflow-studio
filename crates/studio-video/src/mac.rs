@@ -307,11 +307,13 @@ impl Session {
         self.stream.as_ref().map(Progress::read)
     }
 
+    pub(crate) fn publisher_progress(&self) -> Option<&studio_stream::Progress> {
+        self.stream.as_ref().filter(|_| self.rate.is_some())
+    }
+
     pub fn stop_sending(&self) {
-        if let Some(stream) = &self.stream
-            && self.rate.is_some()
-        {
-            stream.stop_sending();
+        if let Some(p) = self.publisher_progress() {
+            p.stop_sending();
         }
     }
 
@@ -422,8 +424,8 @@ impl Session {
 
     pub fn stop(&mut self) {
         if !self.stopping {
-            if self.stream_status() == Some(StreamStatus::Starting) {
-                self.stop_sending();
+            if let Some(p) = self.publisher_progress() {
+                p.end_take();
             }
             self.stopping = true;
             // SAFETY: self still owns the handle through finalisation.

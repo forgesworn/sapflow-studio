@@ -117,8 +117,10 @@ def check_server(exe, server, mode, secure=None):
                     # loopback receiver must keep getting the complete show.
                     client["STUDIO_TEST_DRIVE"] = "low"
                     mode = "deliver"
-                flags = {"deliver": ["--long"], "refuse": ["--expect-failure"],
-                         "disconnect": ["--expect-failure"], "stop": ["--stop-stream"]}[mode]
+                if mode == "viewer":
+                    client.update(STUDIO_VIEWER_PORT=str(http), STUDIO_TEST_LOSS="1")
+                flags = {"viewer": ["--viewer-loss", "--seconds=14"], "deliver": ["--long"], "refuse": ["--expect-failure"],
+                         "disconnect": ["--expect-retry"], "stop": ["--stop-stream"]}[mode]
                 if secure:
                     client = dict(secure[1], STUDIO_CHECK_KEY=client["STUDIO_CHECK_KEY"])
                     flags = ["--secure","--probe","--"+secure[2]]
@@ -158,7 +160,12 @@ def check_server(exe, server, mode, secure=None):
                         assert publisher.wait(timeout=22) == 0
                     finally:
                         stop(publisher)
-                if client.get("STUDIO_TEST_DRIVE") == "low":
+                if mode == "viewer":
+                    # movie-check verifies the decoded HLS channel losses and
+                    # the independent local WAV alerts against the test pattern.
+                    [wav] = root.glob("Video test */Audio-001.wav")
+                    assert (wav.stat().st_size - 60) // 6 >= 14 * 48000
+                elif client.get("STUDIO_TEST_DRIVE") == "low":
                     [wav] = root.glob("Video test */Audio-001.wav")
                     frames = (wav.stat().st_size - 60) // 6
                     assert frames >= 12 * 48000

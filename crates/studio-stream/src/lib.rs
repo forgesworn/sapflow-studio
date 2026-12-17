@@ -1,6 +1,8 @@
 //! Studio's bounded RTMP publisher and private Sapflow rehearsal receiver.
 //! All socket, packaging and disk work runs off the input and GUI threads.
 #![forbid(unsafe_code)]
+mod listen;
+pub use listen::{ListenState, Listener, Viewer};
 mod quality;
 mod transport;
 use transport::Transport;
@@ -27,19 +29,35 @@ const CONNECTION: &str = "Stream disconnected. Check the receiver.";
 const SLOW: &str = "Stream fell behind. Check the receiver and disk.";
 const MEDIA: &str = "Stream picture or sound was interrupted.";
 const REFUSED: &str = "Stream refused. Check the server and stream key.";
+const EXPIRED: &str = "Stream timed out. Check the server and connection.";
+pub fn congested(reason: &str) -> bool {
+    reason == SLOW
+}
+/// Only retry transport interruptions after a successful publication. A
+/// refusal, failed TLS verification or bad codec must stop the publisher.
+pub fn retryable(reason: &str) -> bool {
+    matches!(
+        reason,
+        CONNECTION | SLOW | EXPIRED | transport::REACH | transport::LOOKUP
+    )
+}
+
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A private self-test creates its own matched sockets and received copy.
 /// A separate server must be selected explicitly. Remote output requires TLS.
+#[derive(Clone)]
 pub enum Destination {
     Rehearsal(PathBuf),
     Local(LocalServer),
     Remote(RemoteServer),
 }
 
+#[derive(Clone)]
 pub struct LocalServer {
     port: u16,
     key: String,
+    pub audio_fallback: bool,
 }
 
 impl LocalServer {
@@ -51,6 +69,7 @@ impl LocalServer {
         Ok(Self {
             port,
             key: key.to_owned(),
+            audio_fallback: false,
         })
     }
 }
@@ -74,6 +93,12 @@ pub enum Status {
     Starting,
     Receiving(u64),
     Sending,
+    Reconnecting {
+        attempt: u8,
+        limit: u8,
+        audio_only: bool,
+    },
+    AudioOnly,
     Stopping,
     Stopped,
     Saved(u64),
@@ -94,6 +119,9 @@ impl Status {
 struct Activity {
     status: Status,
     sent: Option<Instant>,
+    ending: bool,
+    restore: bool,
+    recoveries: u32,
 }
 
 #[derive(Default, Clone)]
@@ -113,22 +141,68 @@ impl Progress {
     fn set(&self, next: Status) {
         let mut state = self.activity();
         if !state.status.finished() && (state.status != Status::Stopping || next.finished()) {
+            let reconnecting = matches!(state.status, Status::Reconnecting { .. });
             state.status = next;
-            if next == Status::Sending {
+            if matches!(next, Status::Sending | Status::AudioOnly) {
+                if reconnecting {
+                    state.recoveries = state.recoveries.saturating_add(1);
+                }
                 state.sent = Some(Instant::now());
             }
         }
     }
     fn check(&self) -> Result<()> {
-        if matches!(self.read(), Status::Stopping | Status::Failed(_)) {
+        let status = self.read();
+        if status == Status::Stopping || status.finished() {
             Err("Sending cancelled.")
         } else {
             Ok(())
         }
     }
+    pub fn recoveries(&self) -> u32 {
+        self.activity().recoveries
+    }
+    pub fn restore_video(&self) {
+        let mut state = self.activity();
+        if state.status == Status::AudioOnly && !state.ending {
+            state.restore = true;
+        }
+    }
+    pub fn take_restore_request(&self) -> bool {
+        std::mem::take(&mut self.activity().restore)
+    }
+    /// A normal stop can flush an established connection, never start a new one.
+    pub fn end_take(&self) {
+        let mut state = self.activity();
+        state.ending = true;
+        if matches!(state.status, Status::Starting | Status::Reconnecting { .. }) {
+            state.status = Status::Stopping;
+        }
+    }
+    pub fn reconnect(&self, attempt: u8, limit: u8, audio_only: bool) -> Result<()> {
+        let mut state = self.activity();
+        if state.ending
+            || !matches!(
+                state.status,
+                Status::Sending | Status::AudioOnly | Status::Reconnecting { .. }
+            )
+        {
+            return Err("Stream ended before it could reconnect.");
+        }
+        state.status = Status::Reconnecting {
+            attempt,
+            limit,
+            audio_only,
+        };
+        state.restore = false;
+        Ok(())
+    }
     pub fn stop_sending(&self) {
         let status = &mut self.activity().status;
-        if matches!(*status, Status::Starting | Status::Sending) {
+        if matches!(
+            *status,
+            Status::Starting | Status::Sending | Status::Reconnecting { .. } | Status::AudioOnly
+        ) {
             *status = Status::Stopping;
         }
     }
@@ -147,10 +221,10 @@ impl Progress {
 fn protocol(error: ClientError) -> &'static str {
     match error {
         ClientError::Refused(_) => REFUSED,
-        ClientError::Timeout => "Stream timed out. Check the server and connection.",
+        ClientError::Timeout => EXPIRED,
         ClientError::Backpressure => SLOW,
         ClientError::InvalidMedia | ClientError::MediaTooLarge => MEDIA,
-        _ => CONNECTION,
+        _ => "Stream protocol error. Check the receiver.",
     }
 }
 
@@ -195,12 +269,13 @@ impl Wire {
     ) -> Result<Self> {
         let endpoint = socket.peer_addr().map_err(|_| CONNECTION)?;
         let config = PublisherConfig::new("live".into(), key, format!("rtmp://{endpoint}/live"));
-        Self::new(Transport::plain(socket)?, config, audio, progress)
+        Self::new(Transport::plain(socket)?, config, audio, false, progress)
     }
     fn new(
         socket: Transport,
         mut config: PublisherConfig,
         audio: Option<AacRate>,
+        audio_only: bool,
         progress: Progress,
     ) -> Result<Self> {
         config.startup_timeout_ms = 2500;
@@ -209,7 +284,9 @@ impl Wire {
         config.max_output_age_ms = 3000;
         let mut publisher = Publisher::new(config, 1, 0).map_err(protocol)?;
         publisher
-            .declare_tracks(if audio.is_some() {
+            .declare_tracks(if audio_only {
+                TrackSet::AudioOnly
+            } else if audio.is_some() {
                 TrackSet::AudioVideo
             } else {
                 TrackSet::VideoOnly
@@ -379,6 +456,7 @@ pub struct Broadcast {
     receiver: Option<rehearsal::Receiver>,
     progress: Progress,
     pending: Ordered,
+    audio_only: bool,
     config: Option<Vec<u8>>,
 }
 
@@ -388,7 +466,19 @@ impl Broadcast {
         audio: Option<AacRate>,
         progress: Progress,
     ) -> Result<Self> {
+        Self::open_tracks(destination, audio, false, progress)
+    }
+
+    pub fn open_tracks(
+        destination: Destination,
+        audio: Option<AacRate>,
+        audio_only: bool,
+        progress: Progress,
+    ) -> Result<Self> {
         progress.check()?;
+        if audio_only && (audio.is_none() || matches!(destination, Destination::Rehearsal(_))) {
+            return Err(MEDIA);
+        }
         let (wire, receiver) = match destination {
             Destination::Rehearsal(path) => {
                 let (socket, receiver) = rehearsal::start(path, progress.clone(), audio.is_some())?;
@@ -399,9 +489,18 @@ impl Broadcast {
             }
             Destination::Local(target) => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target.port));
-                let socket = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|_| REFUSED)?;
+                let socket =
+                    TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|_| transport::REACH)?;
+                let config =
+                    PublisherConfig::new("live".into(), target.key, format!("rtmp://{addr}/live"));
                 (
-                    Wire::local(socket, target.key, audio, progress.clone())?,
+                    Wire::new(
+                        Transport::plain(socket)?,
+                        config,
+                        audio,
+                        audio_only,
+                        progress.clone(),
+                    )?,
                     None,
                 )
             }
@@ -409,13 +508,17 @@ impl Broadcast {
                 let socket = target.endpoint.connect(&progress)?;
                 let config =
                     PublisherConfig::new(target.endpoint.app, target.key, target.endpoint.url);
-                (Wire::new(socket, config, audio, progress.clone())?, None)
+                (
+                    Wire::new(socket, config, audio, audio_only, progress.clone())?,
+                    None,
+                )
             }
         };
         Ok(Self {
             wire,
             receiver,
             progress,
+            audio_only,
             pending: Ordered {
                 initial_pictures: 0,
                 queues: Default::default(),
@@ -427,8 +530,11 @@ impl Broadcast {
     }
 
     pub fn push(&mut self, ms: u64, packet: Packet) -> Result<()> {
+        if self.audio_only && !matches!(packet, Packet::Sound(_)) {
+            return Err(MEDIA);
+        }
         self.pending.push(ms, packet)?;
-        self.drain(false)
+        self.drain(self.audio_only)
     }
 
     fn drain(&mut self, flush: bool) -> Result<()> {
@@ -456,10 +562,19 @@ impl Broadcast {
             }
             self.wire.pump(false)?;
             if self.receiver.is_none() {
-                self.progress.set(Status::Sending);
+                self.progress.set(if self.audio_only {
+                    Status::AudioOnly
+                } else {
+                    Status::Sending
+                });
             }
         }
         Ok(())
+    }
+
+    /// Retain AAC held for the next picture when deliberately shedding video.
+    pub fn take_sound(&mut self) -> VecDeque<(u64, Packet)> {
+        std::mem::take(&mut self.pending.queues[1])
     }
 
     pub fn stop_sending(mut self) -> Result<()> {
@@ -474,11 +589,16 @@ impl Broadcast {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        let [Some(video), audio] = self.pending.latest else {
-            return Err(MEDIA);
-        };
-        if self.pending.audio && audio.is_none_or(|a| a.abs_diff(video) > 250) {
-            return Err("Stream picture and sound ended out of sync. Check the local take.");
+        match self.pending.latest {
+            [None, Some(_)] if self.audio_only => (),
+            [Some(v), a] if !self.audio_only => {
+                if self.pending.audio && a.is_none_or(|a| a.abs_diff(v) > 250) {
+                    return Err(
+                        "Stream picture and sound ended out of sync. Check the local take.",
+                    );
+                }
+            }
+            _ => return Err(MEDIA),
         }
         self.drain(true)?;
         self.wire.publisher.finish().map_err(protocol)?;

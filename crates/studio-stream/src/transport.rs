@@ -11,7 +11,8 @@ use std::{
 };
 
 const ADDRESS: &str = "Enter rtmps://host/application with the key in its own field.";
-const REACH: &str = "Cannot reach the server. Check the address and connection.";
+pub(super) const LOOKUP: &str = "A server lookup is still running. Try again shortly.";
+pub(super) const REACH: &str = "Cannot reach the server. Check the address and connection.";
 const CERT: &str = "Could not verify the secure connection. Check the server name and certificate.";
 
 #[derive(Clone)]
@@ -22,9 +23,11 @@ pub struct Endpoint {
     pub(super) url: String,
 }
 
+#[derive(Clone)]
 pub struct RemoteServer {
     pub(super) endpoint: Endpoint,
     pub(super) key: String,
+    pub audio_fallback: bool,
 }
 
 impl RemoteServer {
@@ -107,6 +110,7 @@ impl Endpoint {
         Ok(RemoteServer {
             endpoint: self,
             key: key.to_owned(),
+            audio_fallback: false,
         })
     }
 
@@ -125,7 +129,7 @@ impl Endpoint {
         // be outstanding. It has no socket, key or access to captured media.
         static RESOLVING: AtomicBool = AtomicBool::new(false);
         if RESOLVING.swap(true, Ordering::AcqRel) {
-            return Err("A server lookup is still running. Try again shortly.");
+            return Err(LOOKUP);
         }
         let (tx, rx) = mpsc::sync_channel(1);
         let addr = (self.host.clone(), self.port);
@@ -193,7 +197,9 @@ impl Endpoint {
             if Instant::now() >= deadline {
                 return Err(REACH);
             }
-            socket.service().map_err(|_| CERT)?;
+            // A network drop during TLS setup is retryable. A failed
+            // verification must end even an already authorised reconnect.
+            socket.service()?;
             thread::sleep(Duration::from_millis(2));
         }
         Ok(socket)
@@ -233,7 +239,9 @@ impl Transport {
             match tls.read_tls(&mut self.socket) {
                 Ok(0) => return Err(CONNECTION),
                 Ok(_) => {
-                    tls.process_new_packets().map_err(|_| CONNECTION)?;
+                    let handshaking = tls.is_handshaking();
+                    tls.process_new_packets()
+                        .map_err(|_| if handshaking { CERT } else { CONNECTION })?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                 Err(_) => return Err(CONNECTION),

@@ -6,12 +6,25 @@ mod mac;
 pub use mac::*;
 mod relay;
 pub use relay::{Endpoint, LocalServer, RemoteServer, Stream, StreamStatus};
+pub use studio_stream::{ListenState, Listener, Viewer};
 #[cfg(target_os = "macos")]
 mod master;
 #[cfg(not(target_os = "macos"))]
 mod portable;
 #[cfg(not(target_os = "macos"))]
 pub use portable::*;
+
+impl Session {
+    pub fn restore_video(&self) {
+        if let Some(p) = self.publisher_progress() {
+            p.restore_video();
+        }
+    }
+
+    pub fn stream_recoveries(&self) -> u32 {
+        self.publisher_progress().map_or(0, |p| p.recoveries())
+    }
+}
 
 use chrono::Local;
 use serde_json::json;

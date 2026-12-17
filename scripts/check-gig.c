@@ -1,0 +1,112 @@
+// Independent sample-by-sample check of the generated Mac stress pattern.
+// The reference cycle is small even for a multi-hour take.
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float tone[48000][2];
+
+// The independent decoder supplies interleaved 48 kHz float PCM. Measure
+// phase-independent amplitude over complete cycles of both test pilots.
+// Ignore the first and last 100 ms of each recording for codec overlap,
+// partial blocks and padding. Never skip a quiet interval in the middle.
+static int pilots(void) {
+    enum { window = 2400 };
+    float pcm[window][2];
+    double basis[window][2][2];
+    for (int i = 0; i < window; ++i) {
+        for (int f = 0; f < 2; ++f) {
+            double angle = 2 * M_PI * (440 << f) * i / 48000.;
+            basis[i][f][0] = sin(angle);
+            basis[i][f][1] = cos(angle);
+        }
+    }
+    double pending[2][2][2] = {0};
+    double weakest = 1, strongest_other = 0;
+    size_t blocks = 0, bad = 0;
+    while (fread(pcm, 1, sizeof pcm, stdin) == sizeof pcm) {
+        double (*amps)[2] = pending[blocks % 2];
+        if (blocks >= 4) {
+            for (int side = 0; side < 2; ++side) {
+                double own = amps[side][side], other = amps[side][1 - side];
+                if (own < weakest) weakest = own;
+                if (other > strongest_other) strongest_other = other;
+                if (!isfinite(own) || !isfinite(other) || own < .012 || own < other * 1.5) {
+                    if (bad++ < 5)
+                        fprintf(stderr, "Weak pilot at %zu ms on %c (own %.5f, other %.5f)\n",
+                                (blocks - 2) * 50, "LR"[side], own, other);
+                }
+            }
+        }
+        for (int side = 0; side < 2; ++side) {
+            for (int f = 0; f < 2; ++f) {
+                double a = 0, b = 0;
+                for (int i = 0; i < window; ++i) {
+                    a += pcm[i][side] * basis[i][f][0];
+                    b += pcm[i][side] * basis[i][f][1];
+                }
+                amps[side][f] = hypot(a, b) * 2 / window;
+            }
+        }
+        ++blocks;
+    }
+    if (ferror(stdin) || blocks < 5) return 7;
+    printf("Pilots: %zu stereo windows of 50 ms, weakest %.5f, strongest opposite %.5f, %zu failed channels\n",
+           blocks - 4, weakest, strongest_other, bad);
+    return bad ? 8 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--pilots"))
+        return pilots();
+    for (int i = 0; i < 48000; ++i) {
+        double t = i / 48000.;
+        double pulse = i < 4800 ? .36 * sin(2 * M_PI * 1000 * t) : 0;
+        for (int side = 0; side < 2; ++side)
+            tone[i][side] = pulse + .04 * sin(2 * M_PI * (440 << side) * t);
+    }
+    int markers = getenv("STUDIO_TEST_MARKERS") != NULL;
+    uint64_t frames = 0;
+    for (int part = 1; part < argc; ++part) {
+        FILE *wav = fopen(argv[part], "rb");
+        uint8_t header[60], block[1600][2][3];
+        if (!wav || fread(header, 1, 60, wav) != 60 || memcmp(header, "RIFF", 4) ||
+            memcmp(header + 44, "SFPCM001", 8) || header[22] != 2 || header[34] != 24 ||
+            header[24] != 0x80 || header[25] != 0xbb)
+            return 1;
+        uint32_t size;
+        memcpy(&size, header + 56, 4);
+        if (size % sizeof block != 0)
+            return 2;
+        for (size_t count = 0; count < size; count += sizeof block) {
+            if (fread(block, 1, sizeof block, wav) != sizeof block)
+                return 3;
+            uint32_t noise = 1 + (uint32_t)(frames / 1600);
+            for (int i = 0; i < 1600; ++i, ++frames) {
+                for (int side = 0; side < 2; ++side) {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    float input = tone[frames % 48000][side];
+                    if (markers && side == 0)
+                        input += .04 * sin(2 * M_PI * (1400 + 40 * (frames / 48000 % 80)) * ((frames % 48000) / 48000.));
+                    float value = input + .065 * (noise / 2147483648. - 1.);
+                    int expected = (int)roundf(value * 8388608.f);
+                    const uint8_t *p = block[i][side];
+                    int actual = p[0] + 256 * p[1] + 65536 * (int8_t)p[2];
+                    if (actual != expected) {
+                        fprintf(stderr, "Mismatch at frame %llu side %d, %d vs %d\n",
+                                (unsigned long long)frames, side, actual, expected);
+                        return 4;
+                    }
+                }
+            }
+        }
+        if (fgetc(wav) != EOF || ferror(wav) || fclose(wav))
+            return 5;
+    }
+    printf("Verified every generated sample across %llu stereo WAV frames\n", (unsigned long long)frames);
+    return frames ? 0 : 6;
+}
