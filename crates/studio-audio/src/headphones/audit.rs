@@ -14,6 +14,38 @@ const BLOCK: usize = 480;
 const PERIOD: Duration = Duration::from_millis(10);
 const WINDOW: usize = 5 * BLOCK;
 
+/// Approximate a playback callback on this generated clock only. Leave
+/// capture, UI and real CPAL playback at their existing priorities.
+#[cfg(target_os = "macos")]
+fn playback_priority() -> Result<(), &'static str> {
+    use libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE;
+    // SAFETY: the call changes only this dedicated worker. Both arguments
+    // are valid by value. The thread exits when this audit ends.
+    if unsafe { libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) } == 0 {
+        Ok(())
+    } else {
+        Err("Could not set scheduling priority for the silent monitor check.")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Timing {
+    at_ms: u64,
+    available: usize,
+    input_age_ms: u64,
+    lateness: Duration,
+    interval: Duration,
+}
+
+impl Timing {
+    fn print(self, event: &str) {
+        println!(
+            "Monitor {event} at {} ms, {} frames available, last input {} ms ago, late {:?}, interval {:?}",
+            self.at_ms, self.available, self.input_age_ms, self.lateness, self.interval
+        );
+    }
+}
+
 impl Feed {
     /// Called immediately before each programme block. Mark the first
     /// recording frame on the input clock, even with preview still queued.
@@ -163,16 +195,35 @@ impl MonitorAudit {
         let worker = thread::Builder::new()
             .name("Silent monitor check".into())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = playback_priority() {
+                    output.control.stop();
+                    return Err(error);
+                }
                 let mut pilots = Pilots::new();
                 let mut playing = false;
+                // Keep logging off the playback clock, including on failure.
+                let mut rebuffer = [None; 12];
+                let mut worst = None;
                 output.control.enable();
                 let mut next = Instant::now();
                 let mut previous = next;
                 while !done.load(Ordering::Acquire) && !output.control.stopped() {
                     let tick = Instant::now();
-                    pilots.report.callback(tick.saturating_duration_since(next), tick - previous);
-                    previous = tick;
                     let now = output.control.clock();
+                    let timing = Timing {
+                        at_ms: now,
+                        available: output.rx.slots(),
+                        input_age_ms: now
+                            .saturating_sub(output.control.written.load(Ordering::Relaxed)),
+                        lateness: tick.saturating_duration_since(next),
+                        interval: tick - previous,
+                    };
+                    if timing.lateness >= PERIOD && timing.lateness > pilots.report.max_lateness {
+                        worst = Some(timing);
+                    }
+                    pilots.report.callback(timing.lateness, timing.interval);
+                    previous = tick;
                     output.control.checked.store(now, Ordering::Relaxed);
                     let mut block = [0.0f32; 2 * BLOCK];
                     output.render(&mut block, now);
@@ -182,20 +233,33 @@ impl MonitorAudit {
                         let preview = output.control.recording_offset.load(Ordering::Acquire);
                         pilots.observe(&block, source.saturating_sub(preview));
                     } else if playing {
-                        if pilots.report.rebuffer_frames < 12 * BLOCK as u64 {
-                            println!("Monitor rebuffering at {now} ms, {} frames available, last input {} ms ago",
-                                output.rx.slots(), now.saturating_sub(output.control.written.load(Ordering::Relaxed)));
+                        let index = pilots.report.rebuffer_frames / BLOCK as u64;
+                        if let Some(slot) = rebuffer.get_mut(index as usize) {
+                            *slot = Some(timing);
                         }
                         pilots.report.rebuffer_frames += BLOCK as u64;
                     }
+                    // Retain every original deadline, even when behind.
                     next += PERIOD;
-                    thread::sleep(next.saturating_duration_since(Instant::now()));
+                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                        thread::sleep(wait);
+                    }
                 }
                 let (_, ahead) = output.playback.audit_position();
                 pilots.report.queued_frames = output.rx.slots() as u64 + ahead;
                 let stopped = output.control.stopped();
                 output.control.stop();
-                if stopped { Err(STALE) } else { Ok(pilots.finish()) }
+                for timing in rebuffer.into_iter().flatten() {
+                    timing.print("rebuffering");
+                }
+                if let Some(timing) = worst {
+                    timing.print("worst missed period");
+                }
+                if stopped {
+                    Err(STALE)
+                } else {
+                    Ok(pilots.finish())
+                }
             })
             .map_err(|_| OPEN)?;
         Ok(Self {
@@ -222,6 +286,27 @@ impl Drop for MonitorAudit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn silent_playback_uses_an_interactive_worker() {
+        use libc::qos_class_t::*;
+        thread::spawn(|| {
+            playback_priority().unwrap();
+            let mut class = QOS_CLASS_UNSPECIFIED;
+            let mut priority = 0;
+            // SAFETY: the current thread remains alive, and both output
+            // pointers refer to distinct, correctly sized stack variables.
+            let result = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut priority)
+            };
+            assert_eq!(result, 0);
+            assert!(matches!(class, QOS_CLASS_USER_INTERACTIVE));
+            assert_eq!(priority, 0);
+        })
+        .join()
+        .unwrap();
+    }
 
     fn pilot(i: usize, ppm: i32) -> [f32; 2] {
         let t = i as f64 / 48_000. * (1. + f64::from(ppm) * 1e-6);
