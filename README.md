@@ -18,7 +18,10 @@ programme cards and isolated mono tracks.
 
 **Save venue…** records the mode, camera name and mixer name in a new file.
 **Open venue…** requires exactly one match for each name. Recheck the cables
-and start preview yourself. Keep the file private. It omits keys and folders.
+and start preview yourself. In **Programme mix…**, choose **Save applied mix…**
+to keep the routing separately. **Load mix…** opens a draft. Review the
+programme pair, room mic, dry tracks and private pre-roll before applying.
+Keep both files private. They omit keys and folders.
 To connect a V4V show, choose **Download Sapflow Studio setup** in the
 organiser view, then **Import V4V event…** in Stream setup. Check both
 addresses and enter the stream key separately. For a second receiver, see
@@ -106,7 +109,7 @@ Allow about **1.04 GB per hour extra** for the WAV plus space for each video. Fo
 
 With sound selected, every Mac video take saves **Audio-001.wav** from the captured mix before AAC encoding. This is 48 kHz stereo 24-bit PCM with a new numbered part every 30 minutes. Capture requests interleaved 32-bit float from the system. Actual detail depends on the mixer, input and driver. There is no automatic gain, limiter or loudness processing in Studio.
 
-The Mac stream keeps one AAC packet for decoder overlap so the opening note comes through at full level. The opening picture holds for an extra 21 ms to keep later pictures in sync. This affects streamed video with sound only.
+The Mac stream keeps one AAC packet for decoder overlap so the opening note comes through at full level. RTMP can send the opening keyframe for decoding before it is due on screen. Its presentation time follows the music, including after a reconnect. A player may show a blank or hold the last picture while early audio plays.
 
 The MP4 and stream each target 320 kb/s stereo AAC-LC. Quiet or simple material can use fewer bits. When an external stream backs up, Studio reduces its video target and picture detail first, then steps the picture back up after sustained recovery. The local movie keeps its own video encoder. A prolonged stall or very poor uplink can still interrupt the stream. The WAV and local video keep recording while the inputs, encoders and disk are healthy.
 
@@ -420,6 +423,9 @@ The generator supplies 720p30 pictures, flashes, different stereo tones and a sy
 For sustained private testing, create a fresh folder and run the movie example with the folder path, `--rehearse` and `--seconds=120`. Set `STUDIO_STRESS_PATTERN=1` for extra movement and broadband sound on Mac. The tool accepts 6 to 5400 seconds for local takes and private rehearsals. Check free space before a long run. This command leaves the files in the chosen folder.
 
 For a 90-minute Mac check, use the `check-gig.py` command above with `5400` seconds. Allow at least 19 GB of free temporary space and extra time for decoding. It requires a C compiler, OpenSSL, ffprobe and FFmpeg for independent verification. The fixture uses local TLS, generated sound and pictures, a native Sapflow receiver, short bursts of CPU work and controlled network interruptions. It compares every local WAV sample with the generated source, checks live HLS and counts and decodes the receiver's AAC packets. For each recording it measures the left and right pilot tones in 50 ms windows, skipping the first and last two windows for codec overlap and padding. The difference in duration includes codec padding. It cannot measure an individual listener's playback gap. Generated media is deleted on exit. Save the console output if needed.
+
+For the combined Mac desk test, including a mounted second volume and
+clocked picture decoding, follow the [concert rehearsal](CONCERT.md).
 
 ## Operator control and privacy
 

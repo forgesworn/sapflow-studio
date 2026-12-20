@@ -12,6 +12,9 @@ an installed version to test this build.
 - Mac capture anchors pictures to sound. A late or frozen camera can
   cause holding pictures. A driver clock jump leaves the programme
   running and records the affected sample positions for review.
+- Save a checked programme mix separately from a venue. Loading the
+  mix creates a draft. Check the input labels, room mic, dry tracks and
+  private lead-in before applying. Never assume yesterday's patch remains.
 - Opted-in audio rescue keeps a bounded 12-second queue. A deliberate
   handover waits for the previous publication to release the stream.
   A second break during recovery gets an early retry. The server can
@@ -37,3 +40,43 @@ Report an unexplained difference as an open fault. Record the app build,
 platform, frame range, symptom and reproduction steps privately. Keep
 the original take and both copies. Release and venue acceptance are
 separate decisions.
+
+## Run the full desk rehearsal on a Mac
+
+Use private scratch on a local disk with at least 30 GB free per concurrent
+set. Close unnecessary encoders and set `SAPFLOW` to the absolute path of a
+matching server with concert audio support. These commands use generated
+sources only. They need Python 3, the Xcode toolchain, OpenSSL, FFmpeg and
+ffprobe. They do not open a real microphone or play through speakers.
+
+```sh
+cargo build --locked --release -p studio-video --features audit-encoder --example movie-check
+movie="$PWD/target/release/examples/movie-check"
+python3 -B scripts/check-picture-clock.test.py
+python3 -B scripts/check-festival.test.py
+export STUDIO_TEST_MUSIC=1 STUDIO_TEST_PICTURE_CLOCK=1 STUDIO_TEST_TS_CONCERT=1
+export STUDIO_TEST_CUT_OFFSET_MS=791 STUDIO_TEST_BLACKOUT_SECONDS=10
+bash scripts/check-desk-gig.sh "$movie" "$SAPFLOW" 1805
+caffeinate -i python3 -B scripts/check-festival.py --desk "$movie" "$SAPFLOW"
+```
+
+Allow more than eight hours. Each two-hour set has a new temporary APFS
+volume for the second WAV, a private RTMPS path and an independent
+passphrase-protected SRT audio path. Both volumes share a physical disk.
+An early failure is reported again at the end. Do not discard failed sets.
+Between sets the runner decodes the take, then removes its generated files.
+Keep a short private summary of revisions, commands, results and exceptions.
+
+| Result | What to check |
+|---|---|
+| WAV and isolated inputs | Every 24-bit sample must match across each half-hour roll. Compare both copies and cue records. Pre-roll stays separate. |
+| Movie | The decoded left and right channels must match the correct WAV window at zero lag. Report any exposed AAC padding separately. |
+| Receiver | Both copies must match the exact encoder packet sequence and receipt. Subtract only the reported leading and trailing codec frames. |
+| Pictures | Read the source counter from each decoded picture. Expect only six deliberately omitted local frames. The white card replaces the counter during the cut. Receiver omissions include time spent in audio-only mode. |
+| Monitor | Check both pilot tones, the playback deadlines, queue depth and rebuffer count. The silent monitor exercises the mix and output clock. Physical output still requires a headphone test. |
+
+For failures, first determine whether the WAV was affected. Keep a separate
+record for the monitor, movie, each receiver and the public player. A good
+local master cannot prove an uninterrupted public stream. Preserve existing
+takes and use a fresh folder for repairs. See [live checks](LIVE-CONTROLS.md)
+and the [recovery guide](REPAIR.md).
