@@ -4,7 +4,7 @@ mod clock;
 
 use crate::MasterStatus;
 use clock::{ClockObserver, ClockTracker};
-use std::{ffi::c_void, path::Path};
+use std::{ffi::c_void, path::Path, time::Duration};
 use studio_audio::{
     WavProgress, WavQueue,
     programme::{Control, Extras, Mixer},
@@ -27,6 +27,16 @@ impl Bus {
         }))
         .cast()
     }
+}
+
+// A missing microphone clock observation still represents a whole
+// buffer. Its first sample cannot be newer than that. The mixer also
+// applies this floor to valid timestamps shorter than a full buffer.
+fn monitor_age(delivery_us: i64, frames: usize) -> Duration {
+    u64::try_from(delivery_us).map_or_else(
+        |_| Duration::from_secs_f64(frames as f64 / 48_000.),
+        Duration::from_micros,
+    )
 }
 
 // SAFETY: SFCamera serialises this call with studio_pcm, studio_pcm_end
@@ -57,7 +67,11 @@ unsafe extern "C" fn studio_mix(
     bus.raw.resize(count, 0.);
     unsafe { std::ptr::copy_nonoverlapping(data, bus.raw.as_mut_ptr().cast(), count * 4) };
     let extras = unsafe { master.as_mut() }.and_then(|input| {
-        input.clock.stage_delivery(delivery_us);
+        // Timer lateness protects headphones, but is not a microphone
+        // measurement. Neither is the fallback for an unusable timestamp.
+        if !input.generated {
+            input.clock.stage_delivery(delivery_us);
+        }
         input.extras.as_mut()
     });
     let Ok(changed) = bus.mixer.process_timed(
@@ -69,9 +83,7 @@ unsafe extern "C" fn studio_mix(
         &mut bus.stereo,
         recording,
         extras,
-        u64::try_from(delivery_us)
-            .ok()
-            .map(std::time::Duration::from_micros),
+        Some(monitor_age(delivery_us, frames)),
     ) else {
         return fail;
     };
@@ -98,6 +110,7 @@ struct Input {
     queue: WavQueue,
     extras: Option<Extras>,
     clock: ClockTracker,
+    generated: bool,
 }
 
 impl Input {
@@ -166,6 +179,7 @@ impl Master {
             queue,
             extras,
             clock: clock_tracker,
+            generated,
         });
         Ok((
             Self {
@@ -198,6 +212,7 @@ impl Master {
                 queue,
                 extras,
                 clock: clock_tracker,
+                generated,
             },
         ))
     }
@@ -459,6 +474,65 @@ mod tests {
     }
 
     #[test]
+    fn missing_native_timestamp_still_ages_the_first_sample_by_the_buffer_span() {
+        // A 149 ms block is just below the single-callback refusal.
+        // Another 110 ms on the output side would make its start stale.
+        assert_eq!(monitor_age(-1, 7152), Duration::from_millis(149));
+        assert_eq!(monitor_age(-1, 480), Duration::from_millis(10));
+        // A valid microphone timestamp already includes the block.
+        assert_eq!(monitor_age(190_000, 7152), Duration::from_millis(190));
+    }
+
+    #[test]
+    fn stopping_a_late_pattern_from_its_first_picture_never_replays_the_debt() {
+        unsafe extern "C" {
+            fn sf_pattern_stop_selftest(
+                bus: *mut c_void,
+                master: *mut c_void,
+                late_us: i64,
+            ) -> bool;
+        }
+        let mut reference = None;
+        for late_us in [0, 120_000, 220_000] {
+            let dir = TempDir::new("monitor-stop");
+            let (mut mix, processor) = ready_programme();
+            let (master, owner) = Master::start(dir.path(), true, None, &mut mix).unwrap();
+            #[cfg(feature = "audit-encoder")]
+            let monitor = mix.audit_monitor().unwrap();
+            let mut bus = Bus {
+                mixer: processor,
+                raw: Vec::new(),
+                stereo: Vec::new(),
+            };
+            // SAFETY: The fixture borrows the bus on a serial queue,
+            // consumes the master on close and waits for capture to end.
+            let stopped = unsafe {
+                sf_pattern_stop_selftest(std::ptr::from_mut(&mut bus).cast(), owner, late_us)
+            };
+            #[cfg(feature = "audit-encoder")]
+            {
+                // 220 ms late plus a 33.3 ms block is already stale.
+                if late_us == 220_000 {
+                    let error = monitor.finish().expect_err("stale first sample");
+                    assert!(error.starts_with("Monitoring stopped"), "{error}");
+                } else {
+                    let report = monitor.finish().expect("fresh input remains safe");
+                    assert_eq!(report.queued_frames, 1600);
+                }
+            }
+            wait_wav(&master);
+            assert!(stopped, "wrote catch-up audio after stop at {late_us} us");
+            assert_eq!(master.status(), MasterStatus::Saved(1600));
+            let pcm = wav_pcm_bytes(dir.path());
+            assert_eq!(pcm.len(), 1600 * 6);
+            assert!(pcm.iter().any(|&b| b != 0));
+            assert_eq!(&pcm, reference.get_or_insert_with(|| pcm.clone()));
+            let clock = parse_clock_log(&dir.path().join(clock::FILE_NAME), &[dir.path()]);
+            assert_eq!(clock.last().unwrap()["microphone_delivery_buffers"], 0);
+        }
+    }
+
+    #[test]
     fn generated_overload_sheds_raw_pictures_and_preserves_every_pcm_sample() {
         let expected = pattern_clock(false, false);
         let actual = pattern_clock(true, false);
@@ -512,7 +586,8 @@ mod tests {
         assert_eq!(lines.len(), if jump { 4 } else { 2 });
         assert_eq!(lines.last().unwrap()["events_dropped"], 0);
         let delivery = lines.last().unwrap();
-        assert_eq!(delivery["microphone_delivery_buffers"], 120);
+        let observed = if jump_ns > 12_000_000 { 119 } else { 120 };
+        assert_eq!(delivery["microphone_delivery_buffers"], observed);
         assert_eq!(
             delivery["max_first_sample_age_us"],
             if delta < 0 { 862_000 } else { 12_000 }
@@ -532,6 +607,8 @@ mod tests {
 
     #[test]
     fn capture_clock_jump_is_audited_without_losing_camera_frames() {
+        // A future stamp cannot be measured on the microphone clock.
+        check_capture_clock(20_000_000, true, 960);
         check_capture_clock(-850_000_000, false, -40_800);
         check_capture_clock(-850_000_000, true, -40_800);
     }

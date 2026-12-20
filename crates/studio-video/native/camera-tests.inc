@@ -1542,7 +1542,7 @@ static BOOL sfTestConnectStopCloseSerialization(void) {
             return NO;
         }
         dispatch_sync(fixture->_queue, ^{
-            [fixture audio:badAudio];
+            [fixture audio:badAudio patternLateness:0.];
         });
         CFRelease(badAudio);
         SFStatus pending = [fixture read:NULL after:0];
@@ -1594,6 +1594,37 @@ static BOOL sfTestConnectStopCloseSerialization(void) {
     self.picture(n, reduced);
 }
 @end
+
+// A Stop pressed from the first picture callback invalidates this very
+// catch-up turn. The close block itself cannot execute until we return.
+bool sf_pattern_stop_selftest(void *bus, void *master, int64_t lateUs) {
+    @autoreleasepool {
+        SFTestSwitchCamera *desk = sfTestSwitchFixture(nil, NULL, NULL, NULL);
+        __block BOOL ok = NO;
+        dispatch_sync(desk->_queue, ^{
+            desk->_bus = bus;
+            SFTestPressureMovie *movie = [[SFTestPressureMovie alloc]
+                initAt:nil audio:YES queue:desk->_queue openingFault:SFHardware relay:nil];
+            desk->_movie = movie;
+            movie.master = master;
+            desk->_nextPatternTick = desk->_fakeTime - (double)lateUs / 1000000.;
+            __weak SFCamera *owner = desk;
+            movie.picture = ^(int64_t frame, BOOL reduced) {
+                if (!frame && !reduced)
+                    [owner close];
+            };
+            [desk deliverPatternAudio];
+            movie.picture = nil;
+            ok = desk->_testFrame == 1 && !desk->_patternSkipped && !movie.wrongClock &&
+                 movie.frames == 1 && movie.masterFrame == 0;
+            // Always consume the master, including on failure. The
+            // caller retains the bus through the last silent callback.
+            [desk close];
+            desk->_bus = NULL;
+        });
+        return sfTestClosed(desk) && ok;
+    }
+}
 
 bool sf_pattern_clock_selftest(void *bus, void *master, bool pressure, bool paced) {
     @autoreleasepool {

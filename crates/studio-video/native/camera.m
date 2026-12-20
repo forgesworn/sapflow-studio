@@ -267,7 +267,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 - (void)connect;
 - (void)observeVideoSession:(AVCaptureSession *)session;
 - (void)receiveOutput:(AVCaptureOutput *)output sample:(CMSampleBufferRef)sample;
-- (void)audio:(CMSampleBufferRef)sample;
+- (void)audio:(CMSampleBufferRef)sample patternLateness:(double)late;
 - (void)cameraDeviceDisconnected:(NSString *)deviceID;
 - (void)cameraDeviceConnected:(NSString *)deviceID;
 - (void)checkContinuity;
@@ -1900,6 +1900,12 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 // can reset the generated frame number but never this input clock.
 - (int64_t)deliverPatternAudio {
     for (int i = 0; i < 3 && !_closing; ++i) {
+        // Close invalidates immediately, but its owner-queue stop block
+        // can only run after this turn. Never replay debt after Stop.
+        @synchronized(self) {
+            if (_stopRequested)
+                break;
+        }
         double arrival = [self currentTime];
         double late = arrival - _nextPatternTick;
 #ifdef SF_AUDIT_ENCODER
@@ -1969,7 +1975,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                 [self stop:SFNoMedia];
                 return;
             }
-            [self audio:audio];
+            [self audio:audio patternLateness:late];
             CFRelease(audio);
             if (_closing)
                 return;
@@ -2021,7 +2027,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         else
             [self video:image time:pts duration:duration];
     } else if (output == _audioOutput) {
-        [self audio:sample];
+        [self audio:sample patternLateness:0.];
     }
 }
 
@@ -2062,7 +2068,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     return result;
 }
 
-- (void)audio:(CMSampleBufferRef)sample {
+- (void)audio:(CMSampleBufferRef)sample patternLateness:(double)late {
     if (_closing)
         return;
     _lastAudio = [self currentTime];
@@ -2105,6 +2111,11 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         [self stop:SFFormat];
         return;
     }
+    // A generated block is due when complete. Catch-up callbacks can
+    // arrive long after that deadline. Age the oldest sample for the
+    // headphone queue without moving the programme's 48 kHz timeline.
+    if (!_camera)
+        deliveryUs = llround((MAX(0., late) + (double)frames / 48000.) * 1000000.);
     __attribute__((objc_precise_lifetime)) NSMutableData *copy = nil;
     if (CMBlockBufferGetDataPointer(block, 0, &size, NULL, &data) || size < length) {
         copy = [NSMutableData dataWithLength:length];
