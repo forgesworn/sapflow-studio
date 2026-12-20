@@ -244,7 +244,9 @@ impl MonitorAudit {
         let control = feed.control.clone();
         let finish = Arc::new(AtomicBool::new(false));
         let done = finish.clone();
-        attach(feed)?;
+        // Do not expose the feed to capture until the callback clock
+        // is live. A recording may begin on the very next input block.
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("Silent monitor check".into())
             .spawn(move || {
@@ -265,6 +267,7 @@ impl MonitorAudit {
                     return Err(error);
                 }
                 output.control.enable();
+                ready.send(()).map_err(|_| STALE)?;
                 let mut next = Instant::now();
                 let mut previous = next;
                 while !done.load(Ordering::Acquire) && !output.control.stopped() {
@@ -330,6 +333,13 @@ impl MonitorAudit {
                 }
             })
             .map_err(|_| OPEN)?;
+        match started.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => attach(feed)?,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(worker.join().ok().and_then(Result::err).unwrap_or(OPEN));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(OPEN),
+        }
         Ok(Self {
             control,
             finish,
@@ -516,6 +526,27 @@ mod tests {
         assert_eq!(report.max_lateness, PERIOD * 5);
         assert_eq!(report.max_interval, PERIOD * 6);
         assert!(!report.verified(4000, 4000));
+    }
+
+    #[test]
+    fn capture_can_record_on_the_first_callback_after_attach() {
+        let format = Format {
+            rate: 48_000,
+            channels: 2,
+        };
+        let route = ChannelRoute::Pair { left: 1, right: 2 };
+        let mut keep = None;
+        let monitor = MonitorAudit::start(format, route, |mut feed| {
+            assert!(feed.control.ready.load(Ordering::Acquire));
+            feed.mark_recording();
+            feed.push(format, route, &[0.25; 2 * BLOCK]);
+            keep = Some(feed);
+            Ok(())
+        })
+        .unwrap();
+        let report = monitor.finish().unwrap();
+        assert_eq!(report.source_frames + report.queued_frames, BLOCK as u64);
+        drop(keep);
     }
 
     #[test]

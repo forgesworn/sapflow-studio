@@ -817,13 +817,15 @@ fn main() -> Result<(), &'static str> {
             complete
         };
         if !interrupt && complete && !session.stopping() {
+            // End input before snapshotting the monitor. A delayed
+            // capture callback may be working through several blocks.
+            session.stop();
             #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
             if desk {
                 let report = monitoring.take().unwrap().finish()?;
                 println!("Silent monitor {report:?}");
                 monitor_result = Some(report);
             }
-            session.stop();
             assert!(session.mark("Late cue").is_err());
         }
     }
