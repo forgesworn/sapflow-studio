@@ -196,5 +196,74 @@ fn ten_minute_headphone_drift() {
     for ppm in [-250, 250] {
         simulate(48000, 576, 512, 600, ppm);
         simulate(48000, 1536, 1024, 600, ppm);
+        simulate(48000, 1600, 480, 600, ppm);
+        simulate(48000, 2048, 480, 600, ppm);
     }
+}
+
+#[test]
+fn a_late_headphone_callback_does_not_stop_large_block_capture() {
+    let format = Format {
+        rate: 48_000,
+        channels: 2,
+    };
+    let route = ChannelRoute::Pair { left: 1, right: 2 };
+    for packet in [1600, 2048] {
+        for ppm in [-500_i64, 500] {
+            let (mut feed, mut output) = pair(format, route);
+            feed.control.enable();
+            let input = [0.5, -0.25].repeat(packet);
+            let mut sent = 0;
+            let mut started = false;
+            let mut high = 0;
+            let mut out = [0_f32; 960];
+            for tick in 0..1200 {
+                let now = feed.control.clock();
+                feed.control.checked.store(now, Ordering::Relaxed);
+                let due = ((tick * 480) as i64 * (1_000_000 + ppm) / 1_000_000) as usize;
+                while sent + packet <= due {
+                    feed.push(format, route, &input);
+                    sent += packet;
+                }
+                high = high.max(output.rx.slots());
+                // A 60 ms output scheduler stall does not delay input.
+                if (300..306).contains(&tick) {
+                    continue;
+                }
+                output.render(&mut out, now);
+                assert!(
+                    !feed.control.stopped(),
+                    "{packet} at {ppm} ppm stopped at tick {tick}"
+                );
+                if started {
+                    assert!(!output.buffering, "rebuffer at {tick}");
+                    assert!(out.chunks_exact(2).all(|p| p[0] > 0. && p[1] < 0.));
+                }
+                started |= !output.buffering;
+            }
+            assert!(started && sent > 570_000);
+            assert!(high < 48 * 220);
+            if packet == 1600 {
+                assert!(high > 48 * 150, "exercise the previous limit");
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_stalls_still_mute_at_the_ring_limit() {
+    let format = Format {
+        rate: 48_000,
+        channels: 2,
+    };
+    let route = ChannelRoute::Pair { left: 1, right: 2 };
+    let (mut feed, mut output) = pair(format, route);
+    feed.control.enable();
+    for _ in 0..7 {
+        feed.push(format, route, &[0.25, -0.25].repeat(1600));
+    }
+    let mut out = [1_f32; 960];
+    output.render(&mut out, feed.control.clock());
+    assert!(feed.control.stopped());
+    assert_eq!(out, [0.; 960]);
 }

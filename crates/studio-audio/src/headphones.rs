@@ -19,6 +19,9 @@ const CHANGED: &str = "Headphones changed or disconnected. Check the output and 
 const STALE: &str = "Monitoring stopped. Check the input and headphone connection.";
 const OPEN: &str = "Cannot start these headphones. Check their stereo format and sample rate.";
 const STALE_MS: u64 = 250;
+// Give a late playback callback room for a pair of large capture blocks.
+// The extra slots do not change the startup target or the stale mute.
+const BUFFER_MS: usize = 220;
 pub const START_PERCENT: u8 = 3;
 pub const MAX_PERCENT: u8 = 25;
 
@@ -214,6 +217,7 @@ impl Feed {
         let Some(tx) = &mut self.tx else { return };
         let channels = usize::from(format.channels);
         if !samples.len().is_multiple_of(channels)
+            || samples.len() / channels >= format.rate as usize * 150 / 1000
             || tx.slots() < samples.len() / channels
             || tx.is_abandoned()
         {
@@ -277,7 +281,7 @@ impl Output {
             // A camera can deliver two adjacent input blocks together
             // when a frame is late. Leave room for a full missed tick,
             // one output callback and jitter. Small mixer callbacks keep
-            // their normal 31 ms startup. The safety ring remains 150 ms.
+            // their normal 31 ms startup.
             let packet = self.control.input_frames.load(Ordering::Relaxed);
             let start = (2 * packet + frames + self.rate * 8 / 1000)
                 .clamp(self.rate / 32, self.rate * 80 / 1000);
@@ -381,7 +385,7 @@ impl Output {
 
 fn pair(format: Format, route: ChannelRoute) -> (Feed, Output) {
     let rate = format.rate as usize;
-    let (tx, rx) = RingBuffer::new(rate * 150 / 1000);
+    let (tx, rx) = RingBuffer::new(rate * BUFFER_MS / 1000);
     let control = Arc::new(Control {
         start: Instant::now(),
         stopped: AtomicBool::new(false),
