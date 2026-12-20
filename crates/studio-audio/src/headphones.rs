@@ -274,11 +274,12 @@ impl Output {
                 self.control.stop();
                 return;
             }
-            // One input burst, one output block and 8 ms of headroom.
-            // Keep the normal 31 ms startup on small callbacks. Large
-            // batches can still overrun the fixed 150 ms safety buffer.
+            // A camera can deliver two adjacent input blocks together
+            // when a frame is late. Leave room for a full missed tick,
+            // one output callback and jitter. Small mixer callbacks keep
+            // their normal 31 ms startup. The safety ring remains 150 ms.
             let packet = self.control.input_frames.load(Ordering::Relaxed);
-            let start = (packet + frames + self.rate * 8 / 1000)
+            let start = (2 * packet + frames + self.rate * 8 / 1000)
                 .clamp(self.rate / 32, self.rate * 80 / 1000);
             if available < start {
                 return;
@@ -414,6 +415,79 @@ pub struct Monitor {
     worker: Option<thread::JoinHandle<Result<(), &'static str>>>,
 }
 
+/// The generated desk exercises the actual headphone queue and renderer
+/// without selecting any device or producing audible output.
+#[cfg(feature = "audit-monitor")]
+pub struct MonitorAudit {
+    control: Arc<Control>,
+    worker: Option<thread::JoinHandle<(u64, u64, bool)>>,
+}
+
+#[cfg(feature = "audit-monitor")]
+impl MonitorAudit {
+    pub(crate) fn start(
+        format: Format,
+        route: ChannelRoute,
+        attach: impl FnOnce(Feed) -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
+        if format.rate != 48000 || format.channels != 2 {
+            return Err(STALE);
+        }
+        let (feed, mut output) = pair(format, route);
+        let control = feed.control.clone();
+        attach(feed)?;
+        let worker = thread::Builder::new()
+            .name("Silent monitor check".into())
+            .spawn(move || {
+                let mut next = Instant::now();
+                let mut stereo = false;
+                let mut played = 0;
+                let mut underruns = 0;
+                output.control.enable();
+                while !output.control.stopped() {
+                    let now = output.control.clock();
+                    output.control.checked.store(now, Ordering::Relaxed);
+                    let mut block = [0.0f32; 960];
+                    output.render(&mut block, now);
+                    if !output.buffering {
+                        played += 480;
+                        stereo |= block
+                            .chunks_exact(2)
+                            .any(|pair| pair[0] != 0. && pair[1] != 0. && pair[0] != pair[1]);
+                    } else if played > 0 {
+                        if underruns < 480 * 12 {
+                            println!("Monitor rebuffering at {now} ms, {} frames available, last input {} ms ago",
+                                output.rx.slots(), now.saturating_sub(output.control.written.load(Ordering::Relaxed)));
+                        }
+                        underruns += 480;
+                    }
+                    next += Duration::from_millis(10);
+                    thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+                (played, underruns, stereo)
+            })
+            .map_err(|_| OPEN)?;
+        Ok(Self {
+            control,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn finish(mut self) -> Result<(u64, u64, bool), &'static str> {
+        let stopped = self.control.stopped();
+        self.control.stop();
+        let counts = self.worker.take().unwrap().join().map_err(|_| STALE)?;
+        if stopped { Err(STALE) } else { Ok(counts) }
+    }
+}
+
+#[cfg(feature = "audit-monitor")]
+impl Drop for MonitorAudit {
+    fn drop(&mut self) {
+        self.control.stop();
+    }
+}
+
 impl Monitor {
     /// Call only after explicit operator selection and confirmation.
     pub fn start(session: &Session, endpoint: Endpoint) -> Result<Self, &'static str> {
@@ -544,6 +618,43 @@ mod tests {
                 InterfaceType::Usb
             ));
         }
+    }
+
+    #[test]
+    fn monitor_absorbs_a_late_video_callback_without_losing_the_mix() {
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let (mut feed, mut output) = pair(format, ROUTE);
+        feed.control.enable();
+        let input = [0.5, -0.25].repeat(1600);
+        let mut started = false;
+        for tick in 0..=15 {
+            // Skip the tick at 100 ms, deliver it with the next block.
+            let count = match tick {
+                0 | 4 | 7 => 1,
+                14 => 2,
+                _ => 0,
+            };
+            for _ in 0..count {
+                feed.push(format, ROUTE, &input);
+            }
+            let mut block = [0.0f32; 960];
+            output.render(&mut block, tick * 10);
+            if started {
+                assert!(!output.buffering, "underrun at tick {tick}");
+            }
+            if !output.buffering {
+                started = true;
+                assert!(
+                    block
+                        .chunks_exact(2)
+                        .all(|pair| pair[0] > 0. && pair[1] < 0.)
+                );
+            }
+        }
+        assert!(started && !feed.control.stopped());
     }
 
     #[test]

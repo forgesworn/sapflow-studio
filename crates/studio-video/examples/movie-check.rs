@@ -170,10 +170,22 @@ fn main() -> Result<(), &'static str> {
     let backup = std::env::var_os("STUDIO_CHECK_BACKUP")
         .map(|p| studio_audio::BackupFolder::select(p.into()))
         .transpose()?;
+    let desk = flag("--desk-check");
+    if desk
+        && !(cfg!(all(target_os = "macos", feature = "audit-encoder"))
+            && gig
+            && flag("--stems")
+            && backup.is_some()
+            && duration.is_some_and(|s| (75..=600).contains(&s)))
+    {
+        return Err("Use an audit build with --secure --gig --stems and a private backup volume.");
+    }
     if let Some(folder) = &backup {
         let loopback =
             local && flag("--long") && !secure && !rehearsal && drive.as_deref() == Some("low");
-        if !tone || !(loopback || rehearsal && duration.is_some_and(|s| (9..=30).contains(&s))) {
+        if !tone
+            || !(desk || loopback || rehearsal && duration.is_some_and(|s| (9..=30).contains(&s)))
+        {
             return Err("Use --rehearse --seconds=10 for a generated backup check.");
         }
         if flag("--audio-check") {
@@ -209,6 +221,19 @@ fn main() -> Result<(), &'static str> {
     let mut mix_selected = false;
     #[cfg(target_os = "macos")]
     let mut title_state = 0;
+    #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+    let mut monitor_result = None;
+    let card = if desk {
+        Some(studio_video::SceneCard::from_rgb(&vec![
+            240;
+            1280 * 720 * 3
+        ])?)
+    } else {
+        None
+    };
+    let mut cuts = 0;
+    #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+    let mut monitoring: Option<studio_audio::headphones::MonitorAudit> = None;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(28 + duration.unwrap_or(0) as u64) {
         std::thread::sleep(Duration::from_millis(15));
@@ -221,6 +246,15 @@ fn main() -> Result<(), &'static str> {
             } else if title_state == 1 && state.milliseconds >= 7000 {
                 session.set_lower_third("", "")?;
                 title_state = 2;
+            }
+        }
+        if desk && state.active() {
+            if cuts == 0 && state.milliseconds >= 24000 {
+                session.cut_card(card.as_ref())?;
+                cuts = 1;
+            } else if cuts == 1 && state.milliseconds >= 26500 {
+                session.cut_card(None)?;
+                cuts = 2;
             }
         }
         let alerts = session.alerts();
@@ -245,7 +279,17 @@ fn main() -> Result<(), &'static str> {
             assert!(second.as_deref() != Some("low") || b.drive.low_seconds.is_some());
             assert!(session.wav_frames() >= drive_seconds.unwrap() as u64 * 48000);
             assert!(session.wav_frames().abs_diff(state.soundcheck.frames) < 1601);
-            if local {
+            if desk {
+                assert_eq!(cuts, 2);
+                #[cfg(target_os = "macos")]
+                assert_eq!(title_state, 2);
+                #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+                {
+                    let (played, underruns, stereo) = monitor_result.unwrap();
+                    assert!(stereo && played >= duration.unwrap() as u64 * 48000 && underruns == 0);
+                }
+            }
+            if local || desk {
                 assert_eq!(session.stream_status(), Some(StreamStatus::Sent));
             } else {
                 assert!(matches!(session.stream_status(),Some(StreamStatus::Saved(n)) if n>0));
@@ -648,6 +692,11 @@ fn main() -> Result<(), &'static str> {
                     mix_selected = true;
                     continue;
                 }
+                #[cfg(feature = "audit-encoder")]
+                if desk && mix_selected && !status.pending && status.fresh() && monitoring.is_none()
+                {
+                    monitoring = Some(session.audit_monitor()?);
+                }
                 if !mix_selected || status.pending || status.preroll_frames < 48000 {
                     continue;
                 }
@@ -680,7 +729,11 @@ fn main() -> Result<(), &'static str> {
                 if gig {
                     server.secondary = test_secondary()?;
                 }
-                session.stream_and_record(&dest, Stream::Remote(server))?;
+                if desk {
+                    session.record_take(&dest, Some(Stream::Remote(server)), backup.as_ref())?;
+                } else {
+                    session.stream_and_record(&dest, Stream::Remote(server))?;
+                }
             } else if local {
                 let port = std::env::var("STUDIO_CHECK_PORT").unwrap().parse().unwrap();
                 let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
@@ -746,6 +799,14 @@ fn main() -> Result<(), &'static str> {
             complete
         };
         if !interrupt && complete && !session.stopping() {
+            #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+            if desk {
+                let (played, underruns, stereo) = monitoring.take().unwrap().finish()?;
+                println!(
+                    "Silent monitor rendered {played} frames, {underruns} rebuffering, stereo {stereo}"
+                );
+                monitor_result = Some((played, underruns, stereo));
+            }
             session.stop();
             assert!(session.mark("Late cue").is_err());
         }

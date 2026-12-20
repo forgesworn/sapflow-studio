@@ -34,6 +34,14 @@ impl Session {
         self.mix.select(mix)
     }
 
+    #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+    pub fn audit_monitor(&self) -> Result<studio_audio::headphones::MonitorAudit, &'static str> {
+        if !self.pattern {
+            return Err("Use the generated pattern for this check.");
+        }
+        self.mix.audit_monitor()
+    }
+
     pub fn can_monitor(&self) -> bool {
         !self.pattern && !self.stopping() && !self.status().finished() && self.mix_status().fresh()
     }

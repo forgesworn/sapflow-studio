@@ -262,7 +262,12 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 next_report = 300
                 bursts = [15 + lead + (12 if outage else 0)] + ([duration//2-3, duration-67] if duration >= 600 else [])
                 try:
-                    publisher = subprocess.Popen([exe, root, "--secure", "--gig", f"--seconds={duration}"], env=client,
+                    extra = []
+                    if "STUDIO_TEST_DESK" in client:
+                        assert audit and "STUDIO_CHECK_BACKUP" in client and 75 <= duration <= 600
+                        client["STUDIO_TEST_TITLE"] = "1"
+                        extra = ["--desk-check", "--stems"]
+                    publisher = subprocess.Popen([exe, root, "--secure", "--gig", f"--seconds={duration}", *extra], env=client,
                                                  stderr=diagnostics if audit else None)
                     try:
                         while publisher.poll() is None:
@@ -322,6 +327,18 @@ def run(exe, server, duration, root, outage=False, audience=None):
             verify_clock(take, sum(frames), "STUDIO_TEST_CLOCK_FAULT" in client)
             subprocess.run([verify, *wav], check=True, timeout=120, env=client)
             print("Local movie", report(take/"Video.mp4"), flush=True)
+            if "STUDIO_TEST_DESK" in client:
+                # Decode the actual programme on both sides of the card.
+                levels = []
+                for at in [23, 25, 28]:
+                    grey = subprocess.check_output([
+                        "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-ss", str(at),
+                        "-i", take/"Video.mp4", "-an", "-frames:v", "1", "-vf", "scale=1:1,format=gray",
+                        "-f", "rawvideo", "-"], timeout=15)
+                    assert len(grey) == 1
+                    levels.append(grey[0])
+                print("Decoded before, on and after the card", levels, flush=True)
+                assert levels[0] < 210 < levels[1] and levels[2] < 210
             recordings = sorted(root.glob("recordings/live/event-studio/*.mp4"))
             if audit:
                 verify_packets = runpy.run_path(str(Path(__file__).with_name("check-packets.py")))["verify"]

@@ -1696,7 +1696,16 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                               NSEC_PER_MSEC);
     __weak SFCamera *owner = self;
     dispatch_source_set_event_handler(_timer, ^{
-        [owner tick];
+        SFCamera *camera = owner;
+        if (!camera || !camera->_timer)
+            return;
+        // An encoder opening on this queue can coalesce timer events.
+        // Generated audio advances by one block per elapsed tick, just
+        // as hardware delivers queued input buffers after a late callback.
+        // Bound catch-up work and leave actual device input untouched.
+        unsigned long ticks = camera->_camera ? 1 : dispatch_source_get_data(camera->_timer);
+        for (unsigned long i = 0; i < MIN(ticks, 3ul) && !camera->_closing; ++i)
+            [camera tick];
     });
     dispatch_resume(_timer);
 }

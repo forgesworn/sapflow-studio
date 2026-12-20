@@ -171,6 +171,17 @@ impl Control {
         })
     }
 
+    #[cfg(feature = "audit-monitor")]
+    pub fn audit_monitor(&self) -> Result<crate::headphones::MonitorAudit, &'static str> {
+        let s = self.status();
+        if !s.fresh() {
+            return Err(WAIT);
+        }
+        crate::headphones::MonitorAudit::start(s.format(), s.mix.ok_or(WAIT)?.route, |feed| {
+            self.tx.try_send(Command::Listen(feed)).map_err(|_| CHANGED)
+        })
+    }
+
     pub fn monitor(&self, endpoint: Endpoint) -> Result<Monitor, &'static str> {
         let s = self.status();
         if !s.fresh() {
