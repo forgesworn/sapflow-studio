@@ -69,6 +69,62 @@ struct PublishGate {
     release: mpsc::Receiver<()>,
 }
 
+#[derive(Clone, Copy)]
+enum WireFault {
+    // Drop after one unit, optionally advertising the next SF1 count.
+    DropAfterOne(Option<u64>),
+    // Keep the socket healthy but set or suppress its terminal count.
+    Terminal(Option<u64>),
+    Legacy,
+}
+
+fn receipt(start: bool, count: u64, confirm: bool) -> Vec<u8> {
+    use sapflow_rtmp::{
+        amf0::{Value, encode},
+        chunk::ChunkWriter,
+    };
+    let (code, verb) = if start {
+        ("Start", "Started")
+    } else {
+        ("Notify", "Stopped")
+    };
+    let mut payload = Vec::new();
+    for value in [
+        Value::String("onStatus".into()),
+        Value::Number(0.),
+        Value::Null,
+        Value::Object(vec![
+            ("level".into(), Value::String("status".into())),
+            (
+                if start && confirm {
+                    "sf1Close"
+                } else {
+                    "unused"
+                }
+                .into(),
+                Value::Boolean(true),
+            ),
+            (
+                "code".into(),
+                Value::String(format!("NetStream.Publish.{code}")),
+            ),
+            (
+                "description".into(),
+                Value::String(format!("{verb} publishing. SF1:{:032x}:{count}", 99)),
+            ),
+        ]),
+    ] {
+        encode(&value, &mut payload);
+    }
+    let writer = ChunkWriter::default();
+    let mut out = Vec::new();
+    if start {
+        writer.write(&mut out, 2, 1, 0, 0, &128u32.to_be_bytes());
+    }
+    writer.write(&mut out, 3, 20, 1, 0, &payload);
+    out
+}
+
 struct MockRtmp {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -81,6 +137,13 @@ impl MockRtmp {
         Self::with_disconnect(gate, None)
     }
     fn with_disconnect(gate: Option<PublishGate>, break_before_accept: Option<usize>) -> Self {
+        Self::with_fault(gate, break_before_accept, None)
+    }
+    fn with_fault(
+        gate: Option<PublishGate>,
+        break_before_accept: Option<usize>,
+        fault: Option<WireFault>,
+    ) -> Self {
         use sapflow_rtmp::{Connection, Event};
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -88,7 +151,12 @@ impl MockRtmp {
 
         // Use the same RTMP parser as Sapflow. Stop a chosen publish at
         // the admission boundary without varying media timestamps.
-        fn serve(mut socket: TcpStream, mut gate: Option<PublishGate>) -> MockConn {
+        fn serve(
+            mut socket: TcpStream,
+            mut gate: Option<PublishGate>,
+            index: usize,
+            fault: Option<WireFault>,
+        ) -> MockConn {
             let mut received = MockConn::default();
             socket.set_nodelay(true).unwrap();
             socket
@@ -111,10 +179,33 @@ impl MockRtmp {
                                 g.arrived.send(()).unwrap();
                                 g.release.recv_timeout(Duration::from_secs(5)).unwrap();
                             }
-                            conn.accept_publish();
+                            let start = match fault {
+                                Some(WireFault::Legacy | WireFault::Terminal(_)) => Some(0),
+                                Some(WireFault::DropAfterOne(count)) => {
+                                    count.map(|n| if index == 0 { 0 } else { n })
+                                }
+                                None => None,
+                            };
+                            if let Some(count) = start {
+                                socket.write_all(&conn.take_output()).unwrap();
+                                conn.accept_publish();
+                                let _ = conn.take_output();
+                                socket
+                                    .write_all(&receipt(
+                                        true,
+                                        count,
+                                        !matches!(fault, Some(WireFault::Legacy)),
+                                    ))
+                                    .unwrap();
+                            } else {
+                                conn.accept_publish();
+                            }
                         }
                         Event::Audio { timestamp, data } if data.get(1) == Some(&1) => {
-                            received.audio.push((timestamp, data[2..].to_vec()))
+                            received.audio.push((timestamp, data[2..].to_vec()));
+                            if index == 0 && matches!(fault, Some(WireFault::DropAfterOne(_))) {
+                                return received;
+                            }
                         }
                         Event::Video { timestamp, data } if data.len() >= 5 => match data[1] {
                             0 => received.avcc.push(data[5..].to_vec()),
@@ -123,6 +214,17 @@ impl MockRtmp {
                         },
                         Event::Finished => {
                             received.finished = true;
+                            let count = match fault {
+                                Some(WireFault::Legacy) => None,
+                                Some(WireFault::Terminal(n)) => n,
+                                Some(WireFault::DropAfterOne(n)) => {
+                                    n.map(|before| before + received.audio.len() as u64)
+                                }
+                                None => None,
+                            };
+                            if let Some(n) = count {
+                                let _ = socket.write_all(&receipt(false, n, false));
+                            }
                             return received;
                         }
                         _ => {}
@@ -154,14 +256,18 @@ impl MockRtmp {
                     guard.push(MockConn::default());
                     idx
                 };
+                let conn_gate = pending_gate.take_if(|g| g.conn_index == index);
                 if break_before_accept == Some(index) {
+                    if let Some(g) = conn_gate {
+                        g.arrived.send(()).unwrap();
+                        g.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
                     drop(socket);
                     continue;
                 }
-                let conn_gate = pending_gate.take_if(|g| g.conn_index == index);
                 let slot = shared.clone();
                 workers.push(thread::spawn(move || {
-                    let result = serve(socket, conn_gate);
+                    let result = serve(socket, conn_gate, index, fault);
                     slot.lock().unwrap()[index] = result;
                 }));
             }
@@ -1203,4 +1309,233 @@ fn empty_or_short_audio_tail_when_a_restore_finishes_opening() {
             (0..next_i as u8).collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn failed_final_close_requires_evidence_even_if_the_replacement_is_empty() {
+    for count in [None, Some(0), Some(1)] {
+        let mock = MockRtmp::with_fault(None, None, Some(WireFault::DropAfterOne(count)));
+        let queue = Queue {
+            rescue_audio: true,
+            ..Default::default()
+        };
+        let progress = Progress::default();
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let dest = mock.server(true);
+        let audio = Some(AacRate::Hz48000);
+        let mut stream =
+            Broadcast::open_tracks(dest.clone(), audio, true, progress.clone()).unwrap();
+        stream.push(0, Packet::Sound(vec![55])).unwrap();
+        wait_until(Instant::now() + Duration::from_secs(3), || {
+            !mock.conns.lock().unwrap()[0].audio.is_empty()
+        });
+        let mut link = Link {
+            dest,
+            audio,
+            queue: &queue,
+            progress: &progress,
+            rx: &rx,
+            audio_only: true,
+            attempts: 0,
+            healthy: None,
+        };
+        let result = link.finish_music(stream, 0, &mut StopBudget::default());
+        let conns = mock.finish();
+        assert_eq!(conns.len(), 2, "{count:?} {result:?}");
+        assert!(conns[1].finished);
+        assert_eq!(conns[1].audio.len(), usize::from(count == Some(0)));
+        if count == Some(0) {
+            assert_eq!(conns[1].audio[0].1, [55]);
+        }
+        assert_eq!(result.is_ok(), count.is_some(), "{count:?} {result:?}");
+        assert_eq!(progress.read() == StreamStatus::Sent, count.is_some());
+        assert_eq!(progress.delivery().unverified, u32::from(count.is_none()));
+    }
+}
+
+#[test]
+fn encoder_eof_during_a_retry_keeps_the_unoffered_music() {
+    let (arrived, rx) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::sync_channel(1);
+    let mock = MockRtmp::with_disconnect(
+        Some(PublishGate {
+            conn_index: 1,
+            arrived,
+            release: gate,
+        }),
+        Some(1),
+    );
+    let dir = TestDir::new("eof-mid-retry");
+    let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+    let mut owner = owner.unwrap();
+    for i in 0..110u64 {
+        owner
+            .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    for i in 110..125u64 {
+        owner
+            .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    owner.end();
+    drop(owner);
+    release.send(()).unwrap();
+    wait_until(Instant::now() + Duration::from_secs(5), || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    let conns = mock.finish();
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    assert_eq!(conns.len(), 3);
+    assert!(conns[2].finished);
+    assert_eq!(
+        conns[2]
+            .audio
+            .iter()
+            .map(|(_, data)| data[0])
+            .collect::<Vec<_>>(),
+        (0..125u8).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn final_drain_owns_replacement_music_after_the_opening_allowance_expires() {
+    let mock = MockRtmp::start(None);
+    let progress = Progress::default();
+    let mut stream =
+        Broadcast::open(mock.server(true), Some(AacRate::Hz48000), progress.clone()).unwrap();
+    let sound = |i: u64| Packet::Sound(vec![i as u8]);
+    let picture = |i: u64| Packet::Picture {
+        avcc: (i == 0).then_some(vec![1, 2]),
+        data: vec![3],
+    };
+    for i in 0..96u64 {
+        stream.push(i * 1024 / 48, sound(i)).unwrap();
+    }
+    for i in 0..96u64 {
+        stream.push(i * 1024 / 48, picture(i)).unwrap();
+        stream.push((i + 96) * 1024 / 48, sound(i + 96)).unwrap();
+    }
+    stream.push(96 * 1024 / 48, picture(96)).unwrap();
+    progress.end_take();
+    stream
+        .push_closing(
+            192 * 1024 / 48,
+            sound(192),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+    assert!(stream.finish().is_err());
+    let conns = mock.finish();
+    assert_eq!(conns.len(), 1);
+    assert!(conns[0].finished);
+    assert_eq!(
+        conns[0]
+            .audio
+            .iter()
+            .map(|(_, data)| data[0])
+            .collect::<Vec<_>>(),
+        (0..193u8).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn authorisation_cannot_restart_a_short_closing_deadline() {
+    let (arrived, rx) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::sync_channel(1);
+    let mock = MockRtmp::start(Some(PublishGate {
+        conn_index: 0,
+        arrived,
+        release: gate,
+    }));
+    let now = Instant::now();
+    let result = Broadcast::open_tracks_until(
+        mock.server(true),
+        Some(AacRate::Hz48000),
+        true,
+        Progress::default(),
+        Some(now + Duration::from_millis(350)),
+    );
+    let elapsed = now.elapsed();
+    rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    release.send(()).unwrap();
+    assert!(
+        result.is_err() && elapsed < Duration::from_secs(1),
+        "{elapsed:?}"
+    );
+    assert!(mock.finish()[0].audio.is_empty());
+}
+
+#[test]
+fn negotiated_sapflow_stop_requires_the_exact_packet_count() {
+    for count in [None, Some(1), Some(2), Some(3)] {
+        let mock = MockRtmp::with_fault(None, None, Some(WireFault::Terminal(count)));
+        let progress = Progress::default();
+        let mut stream = Broadcast::open_tracks(
+            mock.server(true),
+            Some(AacRate::Hz48000),
+            true,
+            progress.clone(),
+        )
+        .unwrap();
+        stream.push(0, Packet::Sound(vec![43])).unwrap();
+        stream.push(21, Packet::Sound(vec![44])).unwrap();
+        progress.end_take();
+        let result = stream.finish();
+        assert_eq!(result.is_ok(), count == Some(2), "{count:?} {result:?}");
+        assert_eq!(progress.read() == StreamStatus::Sent, count == Some(2));
+        let conns = mock.finish();
+        assert_eq!(conns.len(), 1);
+        assert!(conns[0].finished);
+        assert_eq!(conns[0].audio.len(), 2);
+    }
+}
+
+#[test]
+fn disappearing_encoder_never_opens_a_replacement_after_a_failed_retry() {
+    let (arrived, rx) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::sync_channel(1);
+    let mock = MockRtmp::with_disconnect(
+        Some(PublishGate {
+            conn_index: 1,
+            arrived,
+            release: gate,
+        }),
+        Some(1),
+    );
+    let dir = TestDir::new("abandoned-retry");
+    let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+    let mut owner = owner.unwrap();
+    for i in 0..110u64 {
+        owner
+            .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    drop(owner);
+    release.send(()).unwrap();
+    wait_until(Instant::now() + Duration::from_secs(5), || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    assert!(matches!(progress.read(), StreamStatus::Failed(_)));
+    assert_eq!(mock.finish().len(), 2);
+}
+
+#[test]
+fn legacy_sf1_does_not_promise_a_reply_to_a_normal_stop() {
+    let mock = MockRtmp::with_fault(None, None, Some(WireFault::Legacy));
+    let progress = Progress::default();
+    let mut stream = Broadcast::open_tracks(
+        mock.server(true),
+        Some(AacRate::Hz48000),
+        true,
+        progress.clone(),
+    )
+    .unwrap();
+    stream.push(0, Packet::Sound(vec![1])).unwrap();
+    progress.end_take();
+    stream.finish().unwrap();
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    assert!(mock.finish()[0].finished);
 }

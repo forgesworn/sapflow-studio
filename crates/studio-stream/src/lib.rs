@@ -427,7 +427,14 @@ impl Wire {
     ) -> Result<Self> {
         let endpoint = socket.peer_addr().map_err(|_| CONNECTION)?;
         let config = PublisherConfig::new("live".into(), key, format!("rtmp://{endpoint}/live"));
-        Self::new(Transport::plain(socket)?, config, audio, false, progress)
+        Self::new(
+            Transport::plain(socket)?,
+            config,
+            audio,
+            false,
+            progress,
+            None,
+        )
     }
     fn new(
         socket: Transport,
@@ -435,6 +442,7 @@ impl Wire {
         audio: Option<AacRate>,
         audio_only: bool,
         progress: Progress,
+        closing: Option<Instant>,
     ) -> Result<Self> {
         if audio_only {
             socket.audio_buffer()?;
@@ -461,7 +469,8 @@ impl Wire {
             tail: Tail::default(),
             progress,
         };
-        wire.pump(true)?;
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        wire.pump_until(true, closing.unwrap_or(deadline).min(deadline))?;
         if let Some(opening) = &wire.opening {
             wire.tail = opening.finish();
         }
@@ -556,6 +565,7 @@ impl Wire {
 
     // Service acknowledgement windows and deadlines even when the peer stops
     // reading. Bound both retained wire bytes and time outside the publisher.
+    #[cfg(test)]
     fn pump(&mut self, opening: bool) -> Result<()> {
         self.pump_until(opening, Instant::now() + DRAIN_TIMEOUT)
     }
@@ -701,7 +711,11 @@ impl Ordered {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, ms: u64, packet: Packet) -> Result<()> {
+        self.enqueue(ms, packet, false)
+    }
+    fn enqueue(&mut self, ms: u64, packet: Packet, flushing: bool) -> Result<()> {
         let track = usize::from(matches!(packet, Packet::Sound(_)));
         let size = match &packet {
             Packet::Picture { avcc, data } => {
@@ -732,7 +746,7 @@ impl Ordered {
         }
         // The extra slots are for the native encoder's bounded AAC
         // packets only. Leave eight slots between handover and refusal.
-        let limit = if track == 1 && size <= 8192 && self.opening_audio() {
+        let limit = if track == 1 && size <= 8192 && (self.opening_audio() || flushing) {
             112
         } else {
             48
@@ -826,7 +840,21 @@ impl Broadcast {
         audio_only: bool,
         progress: Progress,
     ) -> Result<Self> {
+        Self::open_tracks_until(destination, audio, audio_only, progress, None)
+    }
+
+    /// Carry the original EOF deadline through DNS, TLS and RTMP admission.
+    pub fn open_tracks_until(
+        destination: Destination,
+        audio: Option<AacRate>,
+        audio_only: bool,
+        progress: Progress,
+        closing: Option<Instant>,
+    ) -> Result<Self> {
         progress.check()?;
+        if closing.is_some_and(|d| Instant::now() >= d) {
+            return Err(SLOW);
+        }
         progress.activity().authorised_fallback = false;
         if audio_only && (audio.is_none() || matches!(destination, Destination::Rehearsal(_))) {
             return Err(MEDIA);
@@ -842,8 +870,13 @@ impl Broadcast {
             }
             Destination::Local(target) => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target.port));
-                let socket =
-                    TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|_| transport::REACH)?;
+                let socket = TcpStream::connect_timeout(
+                    &addr,
+                    closing.map_or(TIMEOUT, |d| {
+                        TIMEOUT.min(d.saturating_duration_since(Instant::now()))
+                    }),
+                )
+                .map_err(|_| transport::REACH)?;
                 let config =
                     PublisherConfig::new("live".into(), target.key, format!("rtmp://{addr}/live"));
                 (
@@ -853,16 +886,17 @@ impl Broadcast {
                         audio,
                         audio_only,
                         progress.clone(),
+                        closing,
                     )?,
                     None,
                 )
             }
             Destination::Remote(target) => {
-                let socket = target.endpoint.connect(&progress)?;
+                let socket = target.endpoint.connect(&progress, closing)?;
                 let config =
                     PublisherConfig::new(target.endpoint.app, target.key, target.endpoint.url);
                 (
-                    Wire::new(socket, config, audio, audio_only, progress.clone())?,
+                    Wire::new(socket, config, audio, audio_only, progress.clone(), closing)?,
                     None,
                 )
             }
@@ -968,7 +1002,10 @@ impl Broadcast {
         if self.picture_config_changed(&packet) {
             return Err(FORMAT_CHANGED);
         }
-        self.pending.push(ms, packet)?;
+        // The opening allowance may have expired with up to 103
+        // replacement units still held. Admit the last bounded AAC
+        // before flushing so a failed write leaves it recoverable.
+        self.pending.enqueue(ms, packet, self.picture_ended)?;
         self.drain(
             self.audio_only || self.picture_ended,
             deadline.min(Instant::now() + DRAIN_TIMEOUT),
@@ -1034,6 +1071,15 @@ impl Broadcast {
         std::mem::take(&mut self.wire.tail)
     }
 
+    /// Empty recovery data can mean either delivery or no evidence.
+    /// A clean release from a legacy peer remains valid unless a
+    /// receiver receipt explicitly contradicts it.
+    pub fn previous_delivered(&self, previous: &Tail, released: bool) -> bool {
+        previous
+            .missing(&self.wire.tail)
+            .map_or_else(|| previous.terminal().unwrap_or(released), |n| n == 0)
+    }
+
     pub fn missing_sound(&self, previous: Tail) -> VecDeque<(u64, Packet)> {
         previous.reconcile(&self.wire.tail, &self.progress)
     }
@@ -1051,12 +1097,17 @@ impl Broadcast {
     /// End a deliberate track change. The caller already holds the
     /// pending music. Never let queued pictures delay its next connection.
     pub fn handover(&mut self) -> Result<()> {
+        self.handover_until(None)
+    }
+
+    pub fn handover_until(&mut self, closing: Option<Instant>) -> Result<()> {
         if self.receiver.is_some() || !self.pending.queues[1].is_empty() {
             return Err(MEDIA);
         }
         // Writing deleteStream competes with the closing receipt for
         // one budget. A full send buffer must not cost a media timeout.
         let deadline = Instant::now() + Duration::from_millis(450);
+        let deadline = deadline.min(closing.unwrap_or(deadline));
         self.wire.publisher.finish().map_err(protocol)?;
         let release = self
             .wire
@@ -1080,14 +1131,21 @@ impl Broadcast {
     /// A restore can complete its handshake after the very last AAC
     /// unit was sent on the previous connection. Close that unused
     /// publication, requiring the peer to release it before reporting Sent.
-    pub fn finish_unused_restore(mut self) -> Result<()> {
+    pub fn finish_unused_restore(
+        mut self,
+        delivered: bool,
+        closing: Option<Instant>,
+    ) -> Result<()> {
         if self.receiver.is_some()
             || self.pending.latest != [None, None]
             || !matches!(self.progress.read(), Status::Reconnecting { .. })
         {
             return Err(MEDIA);
         }
-        self.handover()?;
+        self.handover_until(closing)?;
+        if !delivered {
+            return Err("Last sound delivery unconfirmed. Check the local take.");
+        }
         self.progress.set(Status::Sent);
         Ok(())
     }
@@ -1097,6 +1155,32 @@ impl Broadcast {
     }
 
     pub fn finish_until(mut self, until: Instant) -> Result<()> {
+        let sync = self.close_media(until)?;
+        drop(self.wire);
+        let done = match self.receiver {
+            Some(handle) => Status::Saved(rehearsal::saved(
+                handle,
+                until.min(Instant::now() + DRAIN_TIMEOUT),
+            )?),
+            None => Status::Sent,
+        };
+        Self::verify_sync(sync)?;
+        self.progress.set(done);
+        Ok(())
+    }
+
+    /// A failed write at EOF still owns the interleaver and receiver
+    /// evidence. The caller may recover those once, then drop this wire.
+    pub fn finish_live(&mut self, until: Instant) -> Result<()> {
+        if self.receiver.is_some() {
+            return Err(MEDIA);
+        }
+        Self::verify_sync(self.close_media(until)?)?;
+        self.progress.set(Status::Sent);
+        Ok(())
+    }
+
+    fn close_media(&mut self, until: Instant) -> Result<bool> {
         // The camera can stop before the microphone. Finish the accepted
         // AAC tail and the RTMP stream before reporting the sync fault.
         if self.unstarted_music() {
@@ -1112,20 +1196,33 @@ impl Broadcast {
         let deadline = until.min(Instant::now() + DRAIN_TIMEOUT);
         self.drain(true, deadline)?;
         self.wire.publisher.finish().map_err(protocol)?;
-        self.wire.pump_until(false, deadline)?;
+        let close = self.wire.pump_until(false, deadline);
+        if self.wire.tail.terminal().is_some() {
+            // A final socket write can succeed even when the receiver
+            // loses the last AAC packet. Preserve the original deadline
+            // and any early terminal notice read while finishing.
+            if close.is_ok() && self.wire.tail.terminal() == Some(false) {
+                self.wire.wait_for_release(deadline)?;
+            }
+            if self.wire.tail.terminal() != Some(true) {
+                return Err(close.err().unwrap_or(CONNECTION));
+            }
+            if let Err(error) = close
+                && !retryable(error)
+            {
+                return Err(error);
+            }
+        } else {
+            close?;
+        }
         self.wire.socket.close();
-        drop(self.wire);
-        let done = match self.receiver {
-            Some(handle) => Status::Saved(rehearsal::saved(
-                handle,
-                until.min(Instant::now() + DRAIN_TIMEOUT),
-            )?),
-            None => Status::Sent,
-        };
-        if out_of_sync || self.picture_ended {
+        Ok(!out_of_sync && !self.picture_ended)
+    }
+
+    fn verify_sync(in_sync: bool) -> Result<()> {
+        if !in_sync {
             return Err("Stream picture and sound ended out of sync. Check the local take.");
         }
-        self.progress.set(done);
         Ok(())
     }
 }

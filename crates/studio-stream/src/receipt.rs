@@ -47,6 +47,7 @@ pub(super) struct Opening {
     stream: Option<u32>,
     receipt: Option<Receipt>,
     stopped: Option<Receipt>,
+    confirm_close: bool,
 }
 
 impl Opening {
@@ -58,6 +59,7 @@ impl Opening {
             used: 0,
             stream: None,
             receipt: None,
+            confirm_close: false,
             stopped: None,
         }
     }
@@ -106,6 +108,9 @@ impl Opening {
                                 }
                                 self.receipt =
                                     Some(Receipt::parse(status.get("description")?.as_str()?)?);
+                                // Earlier SF1 releases only acknowledged a server shutdown.
+                                self.confirm_close =
+                                    matches!(status.get("sf1Close"), Some(Value::Boolean(true)));
                             }
                             "onStatus"
                                 if Some(msg.stream_id) == self.stream
@@ -159,6 +164,7 @@ impl Opening {
         if let Some(stop) = self.stopped {
             if tail.receipt.is_none() && !tail.attempted {
                 tail.receipt = self.receipt;
+                tail.confirm_close = self.confirm_close;
             }
             tail.stopped = Some(stop);
             true
@@ -171,6 +177,7 @@ impl Opening {
         Tail {
             receipt: self.receipt,
             stopped: self.stopped,
+            confirm_close: self.confirm_close,
             ..Default::default()
         }
     }
@@ -189,6 +196,7 @@ const MAX_BYTES: usize = 1 << 20;
 pub struct Tail {
     receipt: Option<Receipt>,
     stopped: Option<Receipt>,
+    confirm_close: bool,
     bytes: usize,
     units: VecDeque<(u64, Vec<u8>)>,
     attempted: bool,
@@ -217,7 +225,15 @@ impl Tail {
         }
     }
 
-    fn missing(&self, next: &Self) -> Option<u64> {
+    // After a Sapflow admission only that publication's own matching
+    // terminal count can confirm a clean stop without a successor.
+    pub(super) fn terminal(&self) -> Option<bool> {
+        self.receipt
+            .filter(|_| self.attempted && self.confirm_close)
+            .map(|sent| self.stopped == Some(sent))
+    }
+
+    pub(super) fn missing(&self, next: &Self) -> Option<u64> {
         let (Some(sent), Some(heard)) = (self.receipt, next.receipt) else {
             return None;
         };

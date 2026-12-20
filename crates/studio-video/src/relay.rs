@@ -59,6 +59,7 @@ struct Queue {
     encoded: std::sync::OnceLock<EncodedAudio>,
     sealed: std::sync::OnceLock<()>,
     ended: AtomicBool,
+    abandoned: AtomicBool,
     bytes: AtomicUsize,
 }
 impl Queue {
@@ -376,10 +377,11 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         let _ = self.queue.sealed.set(());
-        if !self.queue.ended.swap(true, Relaxed)
-            && let Some(sender) = &self.secondary
-        {
-            sender.source_lost();
+        if !self.queue.ended.load(Relaxed) {
+            self.queue.abandoned.store(true, Relaxed);
+            if let Some(sender) = &self.secondary {
+                sender.source_lost();
+            }
         }
     }
 }

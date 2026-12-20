@@ -824,6 +824,7 @@ fn open_test_tls_broadcast(addr: SocketAddr, progress: Progress) -> Result<Broad
         Some(AacRate::Hz48000),
         true,
         progress.clone(),
+        None,
     )?;
     Ok(Broadcast {
         wire,

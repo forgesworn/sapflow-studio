@@ -129,12 +129,12 @@ impl Endpoint {
 
     /// TLS handshake only, with no application bytes. Call on a worker thread.
     pub fn check(&self) -> Result<()> {
-        let mut socket = self.connect(&Progress::default())?;
+        let mut socket = self.connect(&Progress::default(), None)?;
         socket.close();
         Ok(())
     }
 
-    fn addresses(&self) -> Result<Vec<SocketAddr>> {
+    fn addresses(&self, deadline: Instant) -> Result<Vec<SocketAddr>> {
         if let Ok(ip) = self.host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, self.port)]);
         }
@@ -158,13 +158,18 @@ impl Endpoint {
             RESOLVING.store(false, Ordering::Release);
             return Err(REACH);
         }
-        rx.recv_timeout(TIMEOUT)
+        rx.recv_timeout(TIMEOUT.min(deadline.saturating_duration_since(Instant::now())))
             .map_err(|_| REACH)?
             .map_err(|_| REACH)
     }
 
-    pub(super) fn connect(&self, progress: &Progress) -> Result<Transport> {
+    pub(super) fn connect(
+        &self,
+        progress: &Progress,
+        closing: Option<Instant>,
+    ) -> Result<Transport> {
         let deadline = Instant::now() + Duration::from_millis(2500);
+        let deadline = deadline.min(closing.unwrap_or(deadline));
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         if roots.is_empty() {
@@ -179,7 +184,10 @@ impl Endpoint {
         let mut tls = ClientConnection::new(Arc::new(config), name).map_err(|_| CERT)?;
         tls.set_buffer_limit(Some(65536));
         let mut stream = None;
-        for addr in self.addresses()? {
+        if Instant::now() >= deadline {
+            return Err(REACH);
+        }
+        for addr in self.addresses(deadline)? {
             progress.check()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
