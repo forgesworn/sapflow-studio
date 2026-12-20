@@ -55,21 +55,37 @@ pub(super) fn show(ui: &mut Ui, b: &BackupStatus, stopping: bool) {
         .on_hover_text(b.directory.display().to_string());
 }
 
+// A clock incident stays on the report. During capture, show a drive
+// warning first while the operator can still act on it.
+pub(super) fn drive_warning(b: &BackupStatus) -> Option<&'static str> {
+    if b.result.is_some() {
+        None
+    } else if b.drive.failed || b.drive.overflow {
+        Some("Failed")
+    } else if b.drive.low_seconds.is_some() {
+        Some("Low space")
+    } else if b.drive.slow() {
+        Some("Slow")
+    } else if b.drive.pending_ms >= 1000 {
+        Some("Behind")
+    } else {
+        None
+    }
+}
+
 fn state(b: &BackupStatus, stopping: bool) -> (&'static str, Color32) {
     if b.failed() {
         ("Failed", GOLD)
+    } else if let Some(warning) = drive_warning(b) {
+        (warning, GOLD)
     } else if b.check_timing && (b.saved() || b.result.is_none()) {
         ("Check timing", GOLD)
     } else if b.saved() {
         ("Saved", TEAL)
     } else if b.result.is_some() {
         ("Interrupted", GOLD)
-    } else if b.drive.pending_ms >= 1000 {
-        ("Behind", GOLD)
     } else if stopping {
         ("Saving…", DIM)
-    } else if b.drive.low_seconds.is_some() {
-        ("Low space", GOLD)
     } else if b.frames == 0 {
         ("Starting…", DIM)
     } else {
@@ -93,6 +109,19 @@ mod tests {
             check_timing: true,
         };
         assert!(b.saved());
+        assert_eq!(state(&b, true), ("Check timing", GOLD));
+        b.result = None;
+        assert_eq!(state(&b, false), ("Check timing", GOLD));
+        b.drive.pending_ms = 1000;
+        assert_eq!(state(&b, false), ("Behind", GOLD));
+        b.drive.pending_ms = 5000;
+        assert_eq!(state(&b, false), ("Slow", GOLD));
+        b.drive.low_seconds = Some(30);
+        assert_eq!(state(&b, true), ("Low space", GOLD));
+        b.drive.failed = true;
+        assert_eq!(state(&b, false), ("Failed", GOLD));
+        b.drive.failed = false;
+        b.result = Some(Ok(48000));
         assert_eq!(state(&b, true), ("Check timing", GOLD));
         b.result = Some(Err("full"));
         assert_eq!(state(&b, true), ("Failed", GOLD));

@@ -573,8 +573,7 @@ impl Session {
                     .is_some_and(Progress::report_pending)
                 || self.take.as_ref().is_some_and(Take::saving_cues)
                 || self.mix_status().saving
-                || self.progress().is_some_and(|p| !p.finished())
-                || self.master_status() == Some(MasterStatus::Writing))
+                || self.master.as_ref().is_some_and(Master::pending))
         {
             status.done = 0;
         }

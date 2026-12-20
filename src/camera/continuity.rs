@@ -187,12 +187,13 @@ impl Camera {
         let backup = match session.backup() {
             None => ("Off", DIM),
             Some(b) if b.failed() || (self.status.finished() && !b.saved()) => ("Failed", GOLD),
-            Some(b) if b.check_timing => ("Timing", GOLD),
-            Some(b) if b.saved() => ("Saved", TEAL),
-            Some(b) if b.drive.low_seconds.is_some() => ("Low space", GOLD),
-            Some(b) if b.drive.slow() => ("Slow", GOLD),
-            Some(b) if b.frames == 0 => ("Starting", DIM),
-            Some(_) => ("Writing", TEAL),
+            Some(b) => match crate::backup::drive_warning(&b) {
+                Some(message) => (message, GOLD),
+                None if b.check_timing => ("Timing", GOLD),
+                None if b.saved() => ("Saved", TEAL),
+                None if b.frames == 0 => ("Starting", DIM),
+                None => ("Writing", TEAL),
+            },
         };
         let (source, returned) = if let Some(listener) = &self.listener {
             use ListenState::*;

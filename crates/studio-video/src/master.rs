@@ -197,8 +197,17 @@ impl Master {
         self.clock.backup_warning()
     }
 
+    // Finalisation covers both WAVs and both reports. An error on the
+    // primary must be visible before the independent backup closes.
+    pub fn pending(&self) -> bool {
+        !self.progress.finished() || self.clock.pending()
+    }
+
     pub fn poll_status(&self) -> MasterStatus {
-        if !self.progress.finished() || self.clock.pending() {
+        if let Some(Err(message)) = self.progress.result() {
+            return MasterStatus::Failed(message);
+        }
+        if self.pending() {
             MasterStatus::Writing
         } else {
             self.status()

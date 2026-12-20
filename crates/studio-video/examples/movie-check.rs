@@ -758,6 +758,19 @@ fn main() -> Result<(), &'static str> {
             && state.milliseconds >= 8000
             && !later_cue
         {
+            #[cfg(target_os = "macos")]
+            if drive.as_deref() == Some("failed") && backup.is_some() {
+                assert!(
+                    matches!(session.master_status(), Some(MasterStatus::Failed(_))),
+                    "primary failure hidden until backup closes"
+                );
+                let copy = session.backup().unwrap();
+                assert!(copy.frames > 240000 && copy.result.is_none() && !copy.failed());
+                println!(
+                    "Primary failed while the independent copy was still advancing at {} frames",
+                    copy.frames
+                );
+            }
             session.mark("After drive incident")?;
             later_cue = true;
         }
