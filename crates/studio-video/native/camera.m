@@ -284,7 +284,12 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     _audioClockPts = _audioClockEnd = _nextHoldPts = _lastVideoPts = kCMTimeInvalid;
     _videoPtsOffset = kCMTimeZero;
     _cameraWork = dispatch_group_create();
-    _queue = dispatch_queue_create("studio.camera", DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL);
+    // This serial queue receives the live mic buffers and feeds headphones.
+    // Do not inherit background priority from a timer or video callback.
+    // Device setup, file sinks and the network keep separate queues.
+    dispatch_queue_attr_t capture = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INTERACTIVE, 0);
+    _queue = dispatch_queue_create("studio.camera", capture);
     dispatch_queue_set_specific(_queue, &kSFOwnerQueueKey, (void *)1, NULL);
     if (_camera) {
         _cameraSetupQueue = dispatch_queue_create("studio.camera.session",

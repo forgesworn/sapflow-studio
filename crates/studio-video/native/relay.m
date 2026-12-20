@@ -150,8 +150,8 @@ static OSStatus pull(AudioConverterRef converter, UInt32 *count, AudioBufferList
 // Keep one complete AAC access unit for the decoder's overlap window.
 enum {
     SFOverlap = 1024,
-    // Whole milliseconds covering the AAC overlap on the FLV clock.
-    SFOverlapMs = (SFOverlap + 47) / 48,
+    // Until the converter opens use the measured Apple AAC-LC lead.
+    SFOverlapMs = (SFOverlap + 2112 % 1024 + 24) / 48,
     SFMaxAudioBlockBytes = 384000,
     // Two seconds or 1,024 callbacks can arrive together from SFMovie.
     // Allow live input behind that burst, bounding payload and objects.
@@ -164,10 +164,14 @@ enum {
 
 // Preflight and the encoder callback must agree on rounding. Two distinct
 // opening pictures can arrive within the first half millisecond.
-static int64_t relayPictureTime(int64_t elapsed, BOOL audio, BOOL started, int64_t previous) {
-    if (!audio)
-        return elapsed;
-    return elapsed + SFOverlapMs + (started && previous == SFOverlapMs && elapsed == 0);
+static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64_t previous) {
+    int64_t picture = elapsed + lead;
+    // A third frame at 1 ms must clear the second frame nudged to 1 ms.
+    // Bound the nudge to the opening pair of intervals. Do not retime a
+    // duplicate or a stalled stream to manufacture a new frame.
+    if (lead && newer && elapsed <= 1 && picture <= previous && previous < lead + 2)
+        return previous + 1;
+    return picture;
 }
 
 // A stuck VideoToolbox service must not retain a take, a camera surface
@@ -245,6 +249,7 @@ static int64_t relayPictureTime(int64_t elapsed, BOOL audio, BOOL started, int64
     int64_t _lastVideoInputMs;
     BOOL _sentVideo;
     int64_t _lastVideoMs;
+    CMTime _lastVideoPts;
     AudioConverterRef _aac;
     SFSource _source;
     BOOL _audioFinished;
@@ -490,13 +495,18 @@ static int64_t relayPictureTime(int64_t elapsed, BOOL audio, BOOL started, int64
         return NO;
     // Pass presentation time to the publisher even for the opening IDR.
     // Its decode time can be earlier to accommodate unmodified leading AAC.
-    int64_t ms = relayPictureTime(scaled.value, _hasAudio, _sentVideo, _lastVideoMs);
-    if (_sentVideo && ms <= _lastVideoMs)
+    // Both tracks run on the serial relay queue. The sample position
+    // of PCM zero includes the retained converter priming remainder.
+    int64_t lead = _aac ? (_packetOrigin - _first + 24) / 48 : SFOverlapMs;
+    BOOL newer = _sentVideo && CMTimeCompare(elapsed, _lastVideoPts) > 0;
+    int64_t ms = relayPictureTime(scaled.value, _hasAudio ? lead : 0, newer, _lastVideoMs);
+    if (_sentVideo && (!newer || ms <= _lastVideoMs))
         return NO;
     uint32_t target = _sink->offer(_owner, false, ms, bytes, length, config.bytes, config.length);
     if (target) {
         _sentVideo = YES;
         _lastVideoMs = ms;
+        _lastVideoPts = elapsed;
         atomic_store(&_requested, target);
     }
     return target != 0;
@@ -694,7 +704,8 @@ static int64_t relayPictureTime(int64_t elapsed, BOOL audio, BOOL started, int64
         // Only the owning queue resumes from the interrupted (odd) state.
         state = atomic_fetch_add(&_videoState, 1) + 1;
     }
-    int64_t expectedMs = relayPictureTime(scaled.value, _hasAudio, _hasSubmittedVideo, _lastVideoInputMs);
+    int64_t expectedMs = relayPictureTime(scaled.value, _hasAudio ? SFOverlapMs : 0,
+                                           _hasSubmittedVideo, _lastVideoInputMs);
     // Only skip raw pictures. Discarding an encoded reference frame
     // could leave viewers unable to decode the pictures that follow it.
     if ((_hasSubmittedVideo &&
@@ -702,6 +713,15 @@ static int64_t relayPictureTime(int64_t elapsed, BOOL audio, BOOL started, int64
         full || _simulateBusy) {
         _skipped++;
         return;
+    }
+    // Rehearsal normally shares the movie encoder. It can need its
+    // own encoder for the first time halfway through a take.
+    if (!_video && _hasAudio && !_adaptive) {
+        if (![self retryReady]) {
+            _skipped++;
+            return;
+        }
+        atomic_store(&_keyframe, true);
     }
     if (!_video) {
         _flights = [SFFlightGroup new];
@@ -1271,7 +1291,7 @@ static void testVideoAtFrame(SFRelay *relay, CVPixelBufferRef pixel, int64_t fra
         [relay video:pixel time:pts duration:duration origin:kCMTimeZero];
 }
 
-static BOOL testBlockedOpeningRetry(CVPixelBufferRef pixel) {
+static BOOL testBlockedOpeningRetry(CVPixelBufferRef pixel, BOOL adaptive) {
     SFTestSinkState *sink = [SFTestSinkState new];
     SFFakeVideoState *video = [SFFakeVideoState new];
     video.createStarted = dispatch_semaphore_create(0);
@@ -1280,9 +1300,9 @@ static BOOL testBlockedOpeningRetry(CVPixelBufferRef pixel) {
     SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
                                                sink:&SFTestSink videoOps:&SFFakeVideoOps
                                            videoCtx:(__bridge void *)video];
-    relay.adaptive = YES;
+    relay.adaptive = adaptive;
     relay.hasAudio = YES;
-    BOOL ok = ![relay adoptOpeningEncoder:NULL];
+    BOOL ok = !adaptive || ![relay adoptOpeningEncoder:NULL];
     CMTime duration = CMTimeMake(1, 30);
     [relay video:pixel time:kCMTimeZero duration:duration origin:kCMTimeZero];
     [relay video:pixel time:CMTimeMake(2, 1) duration:duration origin:kCMTimeZero];
@@ -1300,7 +1320,7 @@ static BOOL testBlockedOpeningRetry(CVPixelBufferRef pixel) {
         [relay video:pixel time:CMTimeMake(i + 61, 30) duration:duration origin:kCMTimeZero];
     }
     [relay drainQueueForTest];
-    ok = ok && relay.videoInterruptedForTest && sink.audioCount && !sink.videoCount;
+    ok = ok && relay.videoInterruptedForTest == adaptive && sink.audioCount && !sink.videoCount;
     [relay finish:YES];
     [relay drainQueueForTest];
     dispatch_semaphore_signal(video.allowCreate);
@@ -1317,7 +1337,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
         CVPixelBufferRef pixel = SFPattern(0);
         if (!pixel)
             return 1;
-        if (!testBlockedOpeningRetry(pixel)) {
+        if (!testBlockedOpeningRetry(pixel, YES) || !testBlockedOpeningRetry(pixel, NO)) {
             CVPixelBufferRelease(pixel);
             return 23;
         }
@@ -1864,18 +1884,28 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
                     CFRelease(v2);
                 return 3;
             }
+            CMSampleBufferRef early = makeTestH264Sample(CMTimeMake(10, 10000), NO, 48);
+            if (!early) {
+                CFRelease(v0);
+                CFRelease(v1);
+                CFRelease(v2);
+                return 3;
+            }
             [relay offer:v0 audio:NO origin:kCMTimeZero];
             [relay offer:v1 audio:NO origin:kCMTimeZero];
+            [relay offer:early audio:NO origin:kCMTimeZero];
+            CFRelease(early);
             [relay offer:v2 audio:NO origin:kCMTimeZero];
             CFRelease(v0);
             CFRelease(v1);
             CFRelease(v2);
             [relay finish:YES];
             [relay drainQueueForTest];
-            if (sink.videoCount != 3 || !sink.endComplete ||
+            if (sink.videoCount != 4 || SFOverlapMs != 23 || !sink.endComplete ||
                 sink.videoTimestamps[0].longLongValue != SFOverlapMs ||
                 sink.videoTimestamps[1].longLongValue != SFOverlapMs + 1 ||
-                sink.videoTimestamps[2].longLongValue != 33 + SFOverlapMs)
+                sink.videoTimestamps[2].longLongValue != SFOverlapMs + 2 ||
+                sink.videoTimestamps[3].longLongValue != 33 + SFOverlapMs)
                 return 4;
         }
 

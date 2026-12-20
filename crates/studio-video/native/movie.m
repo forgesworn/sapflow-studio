@@ -570,7 +570,10 @@ bool sf_movie_flight_selftest(void) {
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done {
     [self cancelOpening];
     if (_encoder) {
-        if (VTCompressionSessionCompleteFrames(_encoder, kCMTimeInvalid) && !_problem)
+        // A failed generation may have stopped returning callbacks.
+        // Its movie is already marked incomplete. Never wait for its
+        // missing pictures before flushing the independent AAC relay.
+        if (!_encoderFailed && VTCompressionSessionCompleteFrames(_encoder, kCMTimeInvalid) && !_problem)
             [self encoderFailed:SFHardware];
         VTCompressionSessionInvalidate(_encoder);
         CFRelease(_encoder);
