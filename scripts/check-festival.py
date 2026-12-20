@@ -1,4 +1,5 @@
-"""Four real-time two-hour sets. The changeovers include independent decoding."""
+"""Four real-time sets with independent decoding. Select the duration explicitly."""
+import argparse
 import os
 from pathlib import Path
 import runpy
@@ -20,7 +21,10 @@ def programme():
         yield settings
 
 
-def festival(movie, server, run):
+def festival(movie, server, run, *, quick):
+    seconds = 92 if quick else 7200
+    scope = "Short fault rehearsal only" if quick else "Full-day endurance"
+    print(f"{scope}, four sets of {seconds} seconds each", flush=True)
     failures = []
     for number, settings in enumerate(programme(), 1):
         print(f"Set {number} starting at {time.asctime(time.gmtime())} UTC", flush=True)
@@ -29,7 +33,7 @@ def festival(movie, server, run):
             os.environ.pop("STUDIO_TEST_DRAIN_CUT", None)
             os.environ.update(settings)
             with tempfile.TemporaryDirectory(prefix="studio-festival-") as tmp:
-                run(movie, server, 7200, Path(tmp), "--retained")
+                run(movie, server, seconds, Path(tmp), "--retained")
         except Exception:
             failures.append(number)
             traceback.print_exc()
@@ -41,7 +45,8 @@ def festival(movie, server, run):
                     os.environ.pop(key, None)
         print(f"Set {number} {'FAILED' if number in failures else 'passed'}", flush=True)
     if failures:
-        raise SystemExit(f"Failed sets {failures}")
+        raise SystemExit(f"{scope} failed sets {failures}")
+    print(f"{scope} passed", flush=True)
 
 
 def desk_set(movie, server, seconds, root, mode):
@@ -54,13 +59,21 @@ def desk_set(movie, server, seconds, root, mode):
     subprocess.run(["bash", script, movie, server, str(seconds)], check=True, env=env)
 
 
-if __name__ == "__main__":
-    args = sys.argv[1:]
-    desk = args[:1] == ["--desk"]
-    if desk:
-        args = args[1:]
-    if not __debug__ or len(args) != 2:
-        sys.exit("Usage without -O: check-festival.py [--desk] AUDIT_MOVIE_CHECK SAPFLOW")
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    duration = parser.add_mutually_exclusive_group(required=True)
+    duration.add_argument("--quick", action="store_true", help="four 92-second fault checks")
+    duration.add_argument("--full-day", action="store_true", help="four two-hour sets plus decoding")
+    parser.add_argument("--desk", action="store_true", help="test the production desk with a second APFS volume")
+    parser.add_argument("movie", type=Path)
+    parser.add_argument("server", type=Path)
+    args = parser.parse_args(argv)
+    if not __debug__:
+        parser.error("Run without -O so recording checks are active")
     script = Path(__file__).with_name("check-gig.py")
-    festival(*(str(Path(p).resolve(strict=True)) for p in args),
-             desk_set if desk else runpy.run_path(str(script))["run"])
+    festival(str(args.movie.resolve(strict=True)), str(args.server.resolve(strict=True)),
+             desk_set if args.desk else runpy.run_path(str(script))["run"], quick=args.quick)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

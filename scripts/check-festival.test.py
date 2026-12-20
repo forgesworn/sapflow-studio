@@ -11,10 +11,32 @@ festival = script["festival"]
 
 
 class Sets(unittest.TestCase):
+    def test_no_accidental_day_or_ambiguous_selection(self):
+        with patch("subprocess.run") as run, self.assertRaises(TypeError):
+            festival("movie", "server", script["desk_set"])
+        run.assert_not_called()
+        for flags in ([], ["--full"], ["--full-day", "--quick"]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), \
+                    patch("subprocess.run") as run, self.assertRaises(SystemExit) as error:
+                script["main"]([*flags, "--desk", __file__, __file__])
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
+    def test_explicit_profiles_preserve_the_same_four_opening_cuts(self):
+        for option, seconds, label in [("--quick", "92", "Short fault rehearsal only"),
+                                       ("--full-day", "7200", "Full-day endurance")]:
+            with self.subTest(option=option), contextlib.redirect_stdout(io.StringIO()) as log, \
+                    patch("subprocess.run") as run:
+                script["main"](["--desk", option, __file__, __file__])
+                self.assertEqual([call.args[0][-1] for call in run.call_args_list], [seconds] * 4)
+                self.assertEqual([call.kwargs["env"]["STUDIO_TEST_CUT_OFFSET_MS"]
+                                  for call in run.call_args_list], ["91", "481", "807", "791"])
+                self.assertTrue(log.getvalue().endswith(f"{label} passed\n"))
+
     def test_desk_checks_four_independent_sets_with_the_declared_faults(self):
         before = os.environ.copy()
-        with patch("subprocess.run") as run:
-            festival("movie", "server", script["desk_set"])
+        with contextlib.redirect_stdout(io.StringIO()), patch("subprocess.run") as run:
+            festival("movie", "server", script["desk_set"], quick=False)
         self.assertEqual(os.environ.copy(), before)
         self.assertEqual(run.call_count, 4)
         roots = set()
@@ -43,8 +65,9 @@ class Sets(unittest.TestCase):
             if len(seen) == 2:
                 raise RuntimeError("simulated failure")
 
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(SystemExit, r"\[2\]"):
-            festival("movie", "server", fail_once)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, r"\[2\]"):
+            festival("movie", "server", fail_once, quick=False)
         self.assertEqual(len(seen), 4)
         self.assertFalse(any(path.exists() for path in seen))
         self.assertEqual(os.environ.copy(), before)

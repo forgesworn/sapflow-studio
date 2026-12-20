@@ -102,7 +102,7 @@ platform, frame range, symptom and reproduction steps privately. Keep
 the original take and both copies. Release and venue acceptance are
 separate decisions.
 
-## Run the full desk rehearsal on a Mac
+## Choose a desk rehearsal on a Mac
 
 Use private scratch on a local disk with at least 30 GB free per concurrent
 set. Close unnecessary encoders and set `SAPFLOW` to the absolute path of a
@@ -117,10 +117,23 @@ python3 -B scripts/check-picture-clock.test.py
 python3 -B scripts/check-festival.test.py
 export STUDIO_TEST_MUSIC=1 STUDIO_TEST_PICTURE_CLOCK=1 STUDIO_TEST_TS_CONCERT=1
 export STUDIO_TEST_SEPARATE_SYNC=1
-export STUDIO_TEST_CUT_OFFSET_MS=791 STUDIO_TEST_BLACKOUT_SECONDS=10
-bash scripts/check-desk-gig.sh "$movie" "$SAPFLOW" 1805
-caffeinate -i python3 -B scripts/check-festival.py --desk "$movie" "$SAPFLOW"
+caffeinate -i python3 -B scripts/check-festival.py --desk --quick "$movie" "$SAPFLOW"
 ```
+
+The short check records four 92-second sets, plus time for independent
+decoding. It exercises the opening 7, 10, 8 and 10 second blackouts,
+including two cuts during recovery. It cannot qualify long-term drift,
+rollovers, later cuts or resource growth. Both schedules require an
+explicit selection. Update existing command lines before running them.
+
+For one half-hour test, set `STUDIO_TEST_CUT_OFFSET_MS=791` and
+`STUDIO_TEST_BLACKOUT_SECONDS=10` in the environment and run
+`bash scripts/check-desk-gig.sh "$movie" "$SAPFLOW" 1800`. A take that
+ends exactly at the file boundary may use only one WAV per drive.
+Verify rollover separately by recording past the boundary and checking
+both files on each drive.
+Only select `--full-day` in place of `--quick` for a planned endurance
+exercise. It takes over eight hours and includes the later cuts.
 
 The score rehearsal uses a 3 kHz cue with the same 100 ms duration and
 level as the standard 1 kHz cue. The standard cue can leak into the 880 Hz
@@ -130,7 +143,7 @@ noise. It must reproduce leakage at 1 kHz and pass at 3 kHz. The 440 and
 880 Hz pilots retain their original levels and channel separation limits.
 Check the encoder digests before diagnosing any pilot failure.
 
-Allow more than eight hours. Each two-hour set has a new temporary APFS
+Each desk set has a new temporary APFS
 volume for the second WAV, a private RTMPS path and an independent
 passphrase-protected SRT audio path. Both volumes share a physical disk.
 An early failure is reported again at the end. Do not discard failed sets.
