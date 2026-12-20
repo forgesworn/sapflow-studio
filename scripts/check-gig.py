@@ -226,6 +226,7 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 SAPFLOW_HTTP_ADDR=f"{host}:{secondary_http}", SAPFLOW_HTTP_THREADS="2",
                 SAPFLOW_RTMP_ADDR="off", SAPFLOW_SRT_ADDR=f"{host}:{srt}",
                 SAPFLOW_SRT_PASSPHRASE=secret, SAPFLOW_SRT_ENCRYPTION="required",
+                **({"SAPFLOW_TS_CONCERT_AUDIO": "1"} if "STUDIO_TEST_TS_CONCERT" in client else {}),
                 SAPFLOW_RECONNECT_GRACE="1", SAPFLOW_RECORDINGS=str(root / "spare")))
             scope.callback(stop, secondary)
             def spare_ready():

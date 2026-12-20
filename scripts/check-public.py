@@ -101,6 +101,32 @@ def verify_crash(packets, trace, frames, files, interrupted, spare, report, kill
           "Original retained as incomplete.", flush=True)
 
 
+def recover_copy(viewer, take, files, spare, frames, source, root):
+    # Verify on the actual V4V editing path. Move only the missing region
+    # and reopen the assembled private file with an independent demuxer.
+    tool = viewer / "scripts/recover-studio-audio.mjs"
+    def command(action, *args):
+        return json.loads(subprocess.check_output(
+            ["node", tool, action, take / "Stream-check.json", *args], timeout=90))
+
+    order = [*files[0], "--after", *files[1]]
+    plan = command("plan", *order)
+    assert not plan["verified"] and plan["clock"]["frames"] == frames
+    window = plan["window"]
+    patch, copy = root / "missing.m4a", root / "recovered.m4a"
+    proof = command("pack", spare, str(window["from"]), str(window["until"]), window["confirmation"], patch)
+    assert proof["units"] == window["until"] - window["from"]
+    assert patch.stat().st_size < spare.stat().st_size
+    proof = command("assemble", patch, window["confirmation"], copy, *order)
+    assert proof["requiresReview"] and proof["encoded"] == plan["clock"]["digest"]
+    assert proof["decoded"]["stereoFrames"] == proof["units"] * 1024
+    assert proof["decoded"]["programmeFrames"] == frames
+    packets = script("check-packets.py")
+    packets["verify"](source, [copy], frames)
+    print(f'Recovered private AAC using {patch.stat().st_size} of {spare.stat().st_size} spare bytes, '
+          f'master range [{window["firstFrame"]}, {window["endFrame"]}), all {proof["units"]} units match', flush=True)
+
+
 def run(root, exe, server, viewer, bundle):
     verifier = root / "verify"
     subprocess.run(["cc", "-O2", "-Wall", "-Werror", Path(__file__).with_name("check-gig.c"), "-o", verifier],
@@ -199,12 +225,17 @@ def run(root, exe, server, viewer, bundle):
         report = json.loads((take / "Stream-check.json").read_text())
         print("Primary reconnect report", report, flush=True)
         assert report["scope"] == "primary-aac-reconnect" and report["sender_finished_normally"]
+        packets["verify_receipt"](trace, frames, report)
         if crash:
             row = events.events.get(timeout=4)
             assert row["recordingState"] == "incomplete" and row["recordingReason"] == "server-interrupted"
             interrupted = Path(row["segmentPath"])
             assert interrupted in files[0]
             verify_crash(packets, trace, frames, files[0], interrupted, recording, report, killed)
+            # Crash recovery deliberately reopens the original storage root.
+            # The interruption callback identifies the boundary, not a change of directory.
+            before, after = [interrupted], [file for file in files[0] if file != interrupted]
+            recover_copy(viewer, take, (before, after), recording, frames, trace, root)
         else:
             assert all(files)
             packets["verify"](trace, files[0]+files[1], frames)
