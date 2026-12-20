@@ -544,12 +544,26 @@ fn delayed_aac_releases_all_dependent_pictures_or_rescues_on_the_picture_limit()
     restore_after_pair(PairTail::Full);
 }
 
+#[test]
+fn a_burst_after_the_first_restored_aac_sheds_only_video() {
+    restore_after_pair(PairTail::Burst);
+}
+
+#[test]
+fn duplicate_or_oversize_picture_after_restore_keeps_every_aac_unit() {
+    restore_after_pair(PairTail::Duplicate);
+    restore_after_pair(PairTail::Oversize);
+}
+
 #[derive(PartialEq)]
 enum PairTail {
     End,
     Stall,
     LateAudio,
     Full,
+    Burst,
+    Duplicate,
+    Oversize,
 }
 
 fn restore_after_pair(tail: PairTail) {
@@ -627,12 +641,18 @@ fn restore_after_pair(tail: PairTail) {
         }
     ));
 
+    let after_audio = matches!(
+        tail,
+        PairTail::Burst | PairTail::Duplicate | PairTail::Oversize
+    );
     // A stalled third frame or a full opening must fall back without
     // sending an incomplete dependency chain. Otherwise keep every frame.
     if tail != PairTail::End {
         let (count, step) = match tail {
             PairTail::Full => (MAX_OPENING_PICTURES - 1, 1),
             PairTail::Stall => (1, 1000),
+            PairTail::Burst => (38, 1),
+            PairTail::Duplicate | PairTail::Oversize => (0, 1),
             _ => (1, 33),
         };
         for n in 1..=count {
@@ -645,6 +665,38 @@ fn restore_after_pair(tail: PairTail) {
                     },
                 )
                 .unwrap();
+        }
+        if after_audio {
+            // This AAC precedes both pictures. With 40 opening pictures
+            // it leaves 38 queued, so the eleventh new picture overflows
+            // Ordered unless the publisher hands over before admission.
+            owner
+                .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+                .unwrap();
+            next_i += 1;
+            wait_until(deadline, || progress.read() == StreamStatus::Sending);
+            let burst = if tail == PairTail::Burst { 11 } else { 1 };
+            for n in 1..=burst {
+                let ms = if tail == PairTail::Duplicate {
+                    open2_ms
+                } else {
+                    open2_ms + count as u64 + n
+                };
+                let size = if tail == PairTail::Oversize {
+                    (1 << 20) - 4
+                } else {
+                    1
+                };
+                owner
+                    .offer(
+                        ms,
+                        Packet::Picture {
+                            avcc: None,
+                            data: vec![5; size],
+                        },
+                    )
+                    .unwrap();
+            }
         }
         for _ in 0..10 {
             owner
@@ -674,14 +726,19 @@ fn restore_after_pair(tail: PairTail) {
     assert_eq!(progress.read(), StreamStatus::Sent);
     assert_eq!(
         conns.len(),
-        if matches!(tail, PairTail::Stall | PairTail::Full) {
+        if after_audio || matches!(tail, PairTail::Stall | PairTail::Full) {
             4
         } else {
             3
         }
     );
     assert!(conns.iter().all(|c| c.finished));
-    if tail == PairTail::LateAudio {
+    if after_audio {
+        assert_eq!(conns[2].video.len(), 2);
+        assert_eq!(conns[2].audio.len(), 1);
+        assert!(conns[3].video.is_empty());
+        assert_eq!(conns[3].audio.len(), 15);
+    } else if tail == PairTail::LateAudio {
         assert_eq!(
             conns[2].video.iter().map(|(_, d)| d[0]).collect::<Vec<_>>(),
             [3, 3, 4]

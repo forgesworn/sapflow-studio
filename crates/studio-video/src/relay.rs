@@ -47,6 +47,10 @@ const PICTURE_LIMIT: usize = 124;
 const MEDIA_SLOTS: usize = PICTURE_LIMIT + 448;
 const QUEUE_BYTES: usize = 4 << 20;
 const PICTURE_BYTES: usize = 3 << 20;
+// Ordered reserves the five FLV header bytes in every media packet.
+const MAX_PACKET_BYTES: usize = (1 << 20) - 5;
+const MAX_CONFIG_BYTES: usize = 65536;
+const INVALID_PICTURE: &str = "Stream picture exceeds the encoder limits.";
 const FULL: &str = "Stream fell behind. Check the receiver.";
 #[cfg(target_os = "macos")]
 const AUDIO_FULL: &str = "Stream audio queue filled. Check the computer load.";
@@ -327,6 +331,21 @@ impl Owner {
         let bytes = match &packet {
             Packet::Sound(data) => data.len(),
             Packet::Picture { avcc, data } => {
+                // Portable encoders feed this queue directly. Reject the
+                // entire GOP here, before the interleaver owns any AAC
+                // that an unpublishable picture would otherwise strand.
+                if data.is_empty()
+                    || data.len() > MAX_PACKET_BYTES
+                    || avcc
+                        .as_ref()
+                        .is_some_and(|v| v.is_empty() || v.len() > MAX_CONFIG_BYTES)
+                {
+                    if self.queue.rescue_audio {
+                        return Ok(self.shed_picture());
+                    }
+                    self.queue.progress.fail(INVALID_PICTURE);
+                    return Err(INVALID_PICTURE);
+                }
                 // Measure only work already offered to the publisher. Counting
                 // this picture too would mistake a slow camera, skipped frame
                 // or AAC encoder delay for congestion even on an empty queue.
@@ -345,12 +364,7 @@ impl Owner {
                 || self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
                 || self.queue.bytes.load(Relaxed).saturating_add(bytes) > QUEUE_BYTES)
         {
-            // Dropping one reference picture invalidates further inter
-            // frames. Do not let another through until the network worker
-            // has switched to audio and asked for a fresh keyframe.
-            self.queue.discarding.store(true, Relaxed);
-            self.queue.shed.store(true, Relaxed);
-            return Ok(self.video.target());
+            return Ok(self.shed_picture());
         }
         // There is a single producer. The other thread only releases space.
         if self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
@@ -385,6 +399,15 @@ impl Owner {
             return Err(FULL);
         }
         Ok(self.video.target())
+    }
+
+    fn shed_picture(&self) -> u32 {
+        // Dropping one reference picture invalidates further inter
+        // frames. Do not let another through until the network worker
+        // has switched to audio and asked for a fresh keyframe.
+        self.queue.discarding.store(true, Relaxed);
+        self.queue.shed.store(true, Relaxed);
+        self.video.target()
     }
 
     pub(crate) fn end(&self) {
@@ -441,8 +464,8 @@ unsafe extern "C" fn studio_offer(
         || data.is_null()
         || ms < 0
         || size == 0
-        || size > 1 << 20
-        || config_size > 65536
+        || size > MAX_PACKET_BYTES
+        || config_size > MAX_CONFIG_BYTES
         || (config_size > 0 && config.is_null())
     {
         return 0;
@@ -595,6 +618,61 @@ fn a_full_video_only_queue_cannot_silently_drop_the_gop() {
     }
     assert_eq!(owner.offer(MEDIA_SLOTS as u64 * 33, frame()), Err(FULL));
     assert_eq!(owner.queue.progress.read(), StreamStatus::Failed(FULL));
+}
+
+#[test]
+fn picture_limit_reserves_the_flv_header_without_charging_the_config_twice() {
+    for rescue_audio in [false, true] {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut owner = Owner {
+            secondary: None,
+            tx,
+            queue: Arc::new(Queue {
+                rescue_audio,
+                ..Queue::default()
+            }),
+            video: VideoBudget::default(),
+            newest: 0,
+            rate: Arc::default(),
+        };
+        let picture = |size| Packet::Picture {
+            avcc: Some(vec![1; 65536]),
+            data: vec![2; size],
+        };
+        owner.offer(0, picture((1 << 20) - 5)).unwrap();
+        let result = owner.offer(33, picture((1 << 20) - 4));
+        if rescue_audio {
+            result.unwrap();
+            assert!(owner.queue.shed.load(Relaxed));
+            owner
+                .offer(
+                    66,
+                    Packet::Picture {
+                        avcc: None,
+                        data: vec![3],
+                    },
+                )
+                .unwrap();
+            owner.offer(70, Packet::Sound(vec![4])).unwrap();
+        } else {
+            assert_eq!(result, Err(INVALID_PICTURE));
+            assert_eq!(
+                owner.queue.progress.read(),
+                StreamStatus::Failed(INVALID_PICTURE)
+            );
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Message::Sample(_, 0, _, Packet::Picture { .. }))
+        ));
+        if rescue_audio {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Message::Sample(_, 70, _, Packet::Sound(_)))
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 #[cfg(target_os = "macos")]
