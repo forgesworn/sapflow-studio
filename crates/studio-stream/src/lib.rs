@@ -532,6 +532,13 @@ impl Wire {
     // already decrypted bytes. A timeout is a transport failure and pays
     // the usual retry delay. Only a receipt can attest media delivery.
     fn wait_for_release(&mut self, deadline: Instant) -> Result<()> {
+        self.read_release(deadline, true)
+    }
+
+    // Re-enter TLS service between records, including after a failed
+    // write. A control record can precede the final SF1 count. A legacy
+    // close needs only the evidence already available, never a new wait.
+    fn read_release(&mut self, deadline: Instant, wait: bool) -> Result<()> {
         let mut buf = [0; 16384];
         while Instant::now() < deadline {
             self.progress.check()?;
@@ -555,6 +562,12 @@ impl Wire {
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) =>
                 {
+                    if self.socket.read_pending() {
+                        continue;
+                    }
+                    if !wait {
+                        return Ok(());
+                    }
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(_) => return Err(CONNECTION),
@@ -594,7 +607,11 @@ impl Wire {
             };
             if let Err(err) = service {
                 if err == CONNECTION {
-                    let _ = self.drain_reads(&mut buf, deadline);
+                    if closing {
+                        let _ = self.read_release(deadline, false);
+                    } else {
+                        let _ = self.drain_reads(&mut buf, deadline);
+                    }
                 }
                 return Err(err);
             }
@@ -1221,14 +1238,32 @@ impl Broadcast {
         self.drain(true, deadline)?;
         self.wire.publisher.finish().map_err(protocol)?;
         let close = self.wire.pump_until(false, deadline);
-        if self.wire.tail.terminal().is_some() {
+        self.wire.verify_close(close, deadline)?;
+        self.wire.socket.close();
+        Ok(!out_of_sync && !self.picture_ended)
+    }
+
+    fn verify_sync(in_sync: bool) -> Result<()> {
+        if !in_sync {
+            return Err("Stream picture and sound ended out of sync. Check the local take.");
+        }
+        Ok(())
+    }
+}
+
+impl Wire {
+    fn verify_close(&mut self, close: Result<()>, deadline: Instant) -> Result<()> {
+        if close.is_ok() && self.tail.terminal().is_none() && self.opening.is_some() {
+            self.read_release(deadline, false)?;
+        }
+        if self.tail.terminal().is_some() {
             // A final socket write can succeed even when the receiver
             // loses the last AAC packet. Preserve the original deadline
             // and any early terminal notice read while finishing.
-            if close.is_ok() && self.wire.tail.terminal() == Some(false) {
-                self.wire.wait_for_release(deadline)?;
+            if close.is_ok() && self.tail.terminal() == Some(false) {
+                self.wait_for_release(deadline)?;
             }
-            if self.wire.tail.terminal() != Some(true) {
+            if self.tail.terminal() != Some(true) {
                 return Err(close.err().unwrap_or(CONNECTION));
             }
             if let Err(error) = close
@@ -1238,14 +1273,6 @@ impl Broadcast {
             }
         } else {
             close?;
-        }
-        self.wire.socket.close();
-        Ok(!out_of_sync && !self.picture_ended)
-    }
-
-    fn verify_sync(in_sync: bool) -> Result<()> {
-        if !in_sync {
-            return Err("Stream picture and sound ended out of sync. Check the local take.");
         }
         Ok(())
     }

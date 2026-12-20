@@ -943,7 +943,12 @@ fn an_expired_batch_does_not_gain_another_write_or_lose_unsent_aac() {
 
 #[test]
 fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
-    for close_notify in [true, false] {
+    for (close_notify, path) in [
+        (true, "sending"),
+        (false, "sending"),
+        (true, "legacy"),
+        (true, "failed write"),
+    ] {
         let epoch1 = 0x11u128;
         let epoch2 = 0x22u128;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1029,10 +1034,28 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
         ready_tx.send(()).unwrap();
         done_rx.recv_timeout(TIMEOUT).unwrap();
         transport::test_tls::wait_readable(&live.wire.socket);
-        assert_eq!(live.push(105, Packet::Sound(vec![15])), Err(CONNECTION));
-        let unsent = live.take_sound();
-        assert_eq!(unsent.len(), 1);
-        assert_eq!(unsent[0].0, 105);
+        match path {
+            "legacy" => {
+                assert_eq!(live.wire.tail.terminal(), None);
+                assert_eq!(
+                    live.wire.verify_close(Ok(()), Instant::now() + TIMEOUT),
+                    Err(CONNECTION)
+                );
+                assert_eq!(live.wire.tail.terminal(), Some(false));
+            }
+            "failed write" => {
+                transport::test_tls::fail_writes(&mut live.wire.socket);
+                live.wire.publisher.finish().unwrap();
+                assert_eq!(live.wire.pump(false), Err(CONNECTION));
+                assert_eq!(live.wire.tail.terminal(), Some(false));
+            }
+            _ => {
+                assert_eq!(live.push(105, Packet::Sound(vec![15])), Err(CONNECTION));
+                let unsent = live.take_sound();
+                assert_eq!(unsent.len(), 1);
+                assert_eq!(unsent[0].0, 105);
+            }
+        }
         let tail1 = live.take_tail();
         drop(live);
         server1.join().unwrap();

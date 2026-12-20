@@ -216,6 +216,7 @@ pub(super) struct Transport {
     socket: TcpStream,
     tls: Option<Box<ClientConnection>>,
     read_closed: bool,
+    read_error: Option<io::ErrorKind>,
     write_failed: bool,
     app_buffered: bool,
     read_more: bool,
@@ -236,6 +237,7 @@ impl Transport {
             socket,
             tls: None,
             read_closed: false,
+            read_error: None,
             write_failed: false,
             app_buffered: false,
             read_more: false,
@@ -309,7 +311,10 @@ impl Transport {
                 {
                     return Ok(ReadStep::Idle);
                 }
-                Err(_) => {
+                Err(error) => {
+                    // Preserve a reset through the last plaintext read.
+                    // A broken connection is not an orderly release.
+                    self.read_error = Some(error.kind());
                     self.read_closed = true;
                     return Ok(ReadStep::Idle);
                 }
@@ -402,7 +407,9 @@ impl Transport {
     pub(super) fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match &mut self.tls {
             Some(t) => match t.reader().read(b) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && self.read_closed => Ok(0),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && self.read_closed => {
+                    self.read_error.map_or(Ok(0), |kind| Err(kind.into()))
+                }
                 other => other,
             },
             None => self.socket.read(b),
@@ -464,6 +471,10 @@ pub(super) mod test_tls {
                 other => panic!("expected pending TLS data: {other:?}"),
             }
         }
+    }
+
+    pub(crate) fn fail_writes(transport: &mut Transport) {
+        transport.write_failed = true;
     }
 
     #[derive(Debug)]
@@ -692,6 +703,37 @@ mod tests {
         assert_eq!(err, CERT);
         assert!(!retryable(err));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn reset_after_tls_plaintext_does_not_count_as_orderly_eof() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let peer = thread::spawn(move || {
+            let (mut conn, mut tcp) = test_tls::accept(&listener);
+            test_tls::write_all(&mut conn, &mut tcp, b"control");
+            let _ = done_rx.recv_timeout(TIMEOUT);
+        });
+        let mut socket = test_tls::connect(addr, true, &Progress::default()).unwrap();
+        test_tls::wait_readable(&socket);
+        let mut b = [0; 32];
+        let until = Instant::now() + TIMEOUT;
+        // Account for TLS tickets preceding the application record.
+        while !matches!(socket.service_read().unwrap(), ReadStep::Plaintext) {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        socket.read_error = Some(io::ErrorKind::ConnectionReset);
+        socket.read_closed = true;
+        assert_eq!(socket.read(&mut b).unwrap(), 7);
+        assert_eq!(&b[..7], b"control");
+        assert_eq!(
+            socket.read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        done_tx.send(()).unwrap();
+        peer.join().unwrap();
     }
 
     #[test]
