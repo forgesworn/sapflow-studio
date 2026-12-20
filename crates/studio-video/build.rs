@@ -9,7 +9,11 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=native");
-    cc::Build::new()
+    let mut native = cc::Build::new();
+    if std::env::var_os("CARGO_FEATURE_AUDIT_ENCODER").is_some() {
+        native.define("SF_AUDIT_ENCODER", None);
+    }
+    native
         .flag("-fobjc-arc")
         .flag("-fblocks")
         .file("native/camera.m")

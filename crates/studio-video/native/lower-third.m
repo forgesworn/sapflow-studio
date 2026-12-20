@@ -163,19 +163,52 @@ static CTLineRef createFittedLine(NSString *text, CTFontRef font, CGColorRef col
     return line;
 }
 
+@implementation SFTitleTally {
+    atomic_uint_fast64_t _word;
+}
+
+- (instancetype)init {
+    if ((self = [super init]))
+        atomic_init(&_word, SFTitleQueued);
+    return self;
+}
+
+// One writer on the serial movie queue. Advance even for repeated states so
+// the operator can distinguish a composited picture from a stalled picture.
+- (void)update:(SFTitleState)state {
+    uint64_t next = ([self snapshot] & ~7ULL) + 8;
+    atomic_store_explicit(&_word, next | state, memory_order_relaxed);
+}
+
+- (uint64_t)snapshot {
+    return atomic_load_explicit(&_word, memory_order_relaxed);
+}
+@end
+
+uint64_t sf_title_snapshot(void *tally) {
+    return [(__bridge SFTitleTally *)tally snapshot];
+}
+
+void sf_title_release(void *tally) {
+    (void)CFBridgingRelease(tally);
+}
+
 @implementation SFLowerThird {
     dispatch_source_t _pressureSource;
     atomic_bool _memoryPressure;
     CVPixelBufferPoolRef _pool;
     NSDictionary *_auxAttributes;
     NSString *_title, *_detail;
-    NSMutableData *_overlay;
+    NSMutableData *_overlay, *_fadeOverlay;
+    CMTime _fadeStart;
+    BOOL _fading;
     NSUInteger _maxSurfaces;
     BOOL _active;
     size_t _overlayX, _overlayY, _overlayWidth, _overlayHeight;
 }
 
 @synthesize active = _active;
+@synthesize fading = _fading;
 @synthesize maxSurfaces = _maxSurfaces;
 @synthesize overlayX = _overlayX;
 @synthesize overlayY = _overlayY;
@@ -249,6 +282,7 @@ static CTLineRef createFittedLine(NSString *text, CTFontRef font, CGColorRef col
 }
 
 - (void)purgeSurfaces {
+    _fadeOverlay = nil;
     _overlay = nil;
     _overlayX = _overlayY = _overlayWidth = _overlayHeight = 0;
     if (_pool) {
@@ -259,6 +293,7 @@ static CTLineRef createFittedLine(NSString *text, CTFontRef font, CGColorRef col
 }
 
 - (void)clear {
+    _fading = NO;
     _active = NO;
     _title = nil;
     _detail = nil;
@@ -432,6 +467,13 @@ static CTLineRef createFittedLine(NSString *text, CTFontRef font, CGColorRef col
 }
 
 - (void)setTitle:(NSString *)title detail:(NSString *)detail {
+    [self setTitle:title detail:detail fade:NO];
+}
+
+- (void)setTitle:(NSString *)title detail:(NSString *)detail fade:(BOOL)fade {
+    _fading = fade;
+    _fadeStart = kCMTimeInvalid;
+    _fadeOverlay = nil;
     NSString *normTitle = normaliseText(title, SFLowerThirdMaxTitleChars);
     if (!normTitle) {
         [self clear];
@@ -451,7 +493,38 @@ static CTLineRef createFittedLine(NSString *text, CTFontRef font, CGColorRef col
         [self renderOverlay];
 }
 
+// Scale all four premultiplied components together, once per output picture.
+// The temporary surface is only the title rectangle, at most 960 x 160 x 4.
+// Picture timestamps keep the fade duration fixed when frames are skipped.
+- (const void *)overlayAt:(CMTime)pts {
+    if (!_fading)
+        return _overlay.bytes;
+    if (!CMTIME_IS_NUMERIC(_fadeStart))
+        _fadeStart = pts;
+    double elapsed = CMTimeGetSeconds(CMTimeSubtract(pts, _fadeStart));
+    if (!isfinite(elapsed) || elapsed < 0 || elapsed >= 0.2) {
+        _fading = NO;
+        _fadeOverlay = nil;
+        return _overlay.bytes;
+    }
+    size_t count = _overlay.length;
+    if (!_fadeOverlay)
+        _fadeOverlay = [NSMutableData dataWithLength:count];
+    if (_fadeOverlay.length != count)
+        return NULL;
+    const uint8_t *source = _overlay.bytes;
+    uint8_t *dest = _fadeOverlay.mutableBytes;
+    uint32_t level = (uint32_t)lround(elapsed * 256.0 / 0.2);
+    for (size_t i = 0; i < count; ++i)
+        dest[i] = (uint8_t)((source[i] * level + 128) >> 8);
+    return dest;
+}
+
 - (CVPixelBufferRef)composite:(CVPixelBufferRef)pixel {
+    return [self composite:pixel at:kCMTimeInvalid];
+}
+
+- (CVPixelBufferRef)composite:(CVPixelBufferRef)pixel at:(CMTime)pts {
     if (!pixel || !_active || _simulateMemoryPressure || atomic_load(&_memoryPressure))
         return NULL;
     if (CVPixelBufferIsPlanar(pixel) || CVPixelBufferGetWidth(pixel) != SFWidth ||
@@ -464,6 +537,9 @@ static CTLineRef createFittedLine(NSString *text, CTFontRef font, CGColorRef col
         _overlayY + _overlayHeight > SFHeight)
         return NULL;
     if (!_pool && ![self ensurePool])
+        return NULL;
+    const void *overlay = [self overlayAt:pts];
+    if (!overlay)
         return NULL;
 
     CVPixelBufferRef out = NULL;
@@ -488,7 +564,7 @@ static CTLineRef createFittedLine(NSString *text, CTFontRef font, CGColorRef col
                         memcpy(dstBase + y * dstStride, srcBase + y * srcStride, rowBytes);
                 }
                 vImage_Buffer top = {
-                    .data = (void *)_overlay.bytes,
+                    .data = (void *)overlay,
                     .height = (vImagePixelCount)_overlayHeight,
                     .width = (vImagePixelCount)_overlayWidth,
                     .rowBytes = _overlayWidth * 4
@@ -601,6 +677,50 @@ static BOOL checkCompositedRegion(CVPixelBufferRef output, NSData *baseline, siz
     }
     CVPixelBufferUnlockBaseAddress(output, kCVPixelBufferLock_ReadOnly);
     return outsideClean && changedInside > (ow * oh / 2) && brightTextPixels > 20;
+}
+
+// Deliberately skip frames and use a non-zero time origin. Check the entire
+// premultiplied blend at halfway, including text, accents and antialiased edges.
+static BOOL checkFade(SFLowerThird *lt, CVPixelBufferRef input, NSData *baseline) {
+    [lt setTitle:@"Encore" detail:@"Final song"];
+    CVPixelBufferRef cut = [lt composite:input];
+    NSData *full = snapshotPixels(cut);
+    if (cut)
+        CVPixelBufferRelease(cut);
+    if (!full || lt.fading || [full isEqualToData:baseline])
+        return NO;
+
+    [lt setTitle:@"Encore" detail:@"Final song" fade:YES];
+    for (int i = 0; i < 3; ++i) {
+        CVPixelBufferRef out = [lt composite:input at:CMTimeMake(1000 + i, 10)];
+        if (!out)
+            return NO;
+        BOOL ok = lt.fading == (i < 2);
+        if (i == 1) {
+            NSData *half = snapshotPixels(out);
+            const uint8_t *before = baseline.bytes, *after = full.bytes, *mid = half.bytes;
+            size_t count = full.length;
+            ok = ok && half.length == count;
+            for (size_t b = 0; ok && b < count; ++b)
+                ok = abs(2 * mid[b] - before[b] - after[b]) <= 4;
+        } else {
+            ok = ok && pixelsEqualData(out, i ? full : baseline);
+        }
+        CVPixelBufferRelease(out);
+        if (!ok)
+            return NO;
+    }
+
+    [lt setTitle:@"Interrupted" detail:nil fade:YES];
+    lt.simulateMemoryPressure = YES;
+    CVPixelBufferRef skipped = [lt composite:input at:kCMTimeZero];
+    lt.simulateMemoryPressure = NO;
+    if (skipped) {
+        CVPixelBufferRelease(skipped);
+        return NO;
+    }
+    [lt clear];
+    return !lt.fading && !lt.active;
 }
 
 int sf_lower_third_selftest(void) {
@@ -758,9 +878,14 @@ int sf_lower_third_selftest(void) {
             CVPixelBufferRelease(input);
             return 16;
         }
+        BOOL fadeOk = checkFade(lt, input, baseline);
         [lt invalidate];
 
         BOOL inputIntact = pixelsEqualData(input, baseline);
+        if (!fadeOk) {
+            CVPixelBufferRelease(input);
+            return 18;
+        }
         CVPixelBufferRelease(input);
         return inputIntact ? 0 : 17;
     }

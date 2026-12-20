@@ -21,8 +21,12 @@ typedef struct {
     uint64_t frames;
     int64_t peaks[2];
     double energy[3];
-    uint64_t inWindow, history[4], activeChannels;
+    uint64_t inWindow;
+    uint32_t history[4];
+    double sums[2];
+    uint32_t activeChannels, dcHistory;
 } SFSoundcheck;
+_Static_assert(sizeof(SFSoundcheck) == 96, "Rust soundcheck snapshot size");
 extern bool studio_measure(SFSoundcheck *check, const uint8_t *data, size_t bytes, int64_t *peaks);
 
 typedef struct {
@@ -33,11 +37,16 @@ typedef struct {
     uint64_t movieSkipped, streamSkipped;
     int64_t cameraAbsent;
     uint64_t cameraLosses, holdingFrames;
+    int64_t masterFrame, videoPending;
 } SFStatus;
-_Static_assert(sizeof(SFStatus) == 248, "Rust camera snapshot size");
+_Static_assert(sizeof(SFStatus) == 264, "Rust camera snapshot size");
 
 enum { SFMusicRate = 320000, SFVideoRate = 4000000 };
 typedef NS_ENUM(uint8_t, SFPCMResult) { SFPCMFailed, SFPCMOK, SFPCMSlow, SFPCMLow };
+// Borrowed stereo floats are valid until the next serial mix or release.
+extern const float *studio_mix(void *bus, void *master, bool recording, const void *data,
+                               uint32_t channels, size_t frames, bool *reset);
+extern void studio_mix_end(void *bus);
 extern SFPCMResult studio_pcm(void *input, int64_t pts, const void *data, size_t bytes);
 extern void studio_pcm_end(void *input, bool clean);
 VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
@@ -54,19 +63,30 @@ VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
 - (void)finish:(BOOL)clean;
 @end
 
+// A per-title status word only. It never retains a camera, movie or frame.
+typedef NS_ENUM(uint8_t, SFTitleState) {
+    SFTitleQueued, SFTitleFading, SFTitleApplied, SFTitleBypassed, SFTitleEnded
+};
+@interface SFTitleTally : NSObject
+- (void)update:(SFTitleState)state;
+- (uint64_t)snapshot;
+@end
+
 // Optional programme lower-third compositor. Pre-renders text off-frame and
 // blends onto bounded reusable BGRA surfaces, passing through untouched under
 // memory pressure or when cleared. Never retains raw camera pixel buffers.
 @interface SFLowerThird : NSObject
 @property(nonatomic) BOOL simulateMemoryPressure;
 @property(nonatomic) NSUInteger maxSurfaces;
-@property(readonly) BOOL active;
+@property(readonly) BOOL active, fading;
 @property(readonly) size_t overlayX, overlayY, overlayWidth, overlayHeight;
 - (instancetype)initWithQueue:(dispatch_queue_t)queue;
 - (void)setTitle:(NSString *)title detail:(NSString *)detail;
+- (void)setTitle:(NSString *)title detail:(NSString *)detail fade:(BOOL)fade;
 - (void)clear;
 - (void)invalidate;
 - (CVPixelBufferRef)composite:(CVPixelBufferRef)pixel CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)composite:(CVPixelBufferRef)pixel at:(CMTime)pts CF_RETURNS_RETAINED;
 @end
 
 int sf_lower_third_selftest(void);
@@ -75,16 +95,20 @@ int sf_lower_third_selftest(void);
 @property(nonatomic, strong) SFRelay *relay;
 @property(nonatomic) void *master;
 - (void)finishMaster:(BOOL)clean;
+- (void)setSceneCard:(id)card;
 @property(readonly) SFProblem problem;
 @property(readonly) int64_t movieIssue;
 @property(nonatomic) BOOL simulateMovieFailure;
+@property(nonatomic) BOOL simulateEncoderFailure;
 @property(nonatomic) BOOL simulateBusy;
 @property(readonly) uint64_t skipped;
-@property(readonly) int64_t frames, milliseconds, audioBuffers;
+@property(readonly) int64_t frames, milliseconds, audioBuffers, masterFrame, videoPending;
 @property(readonly) CMTime origin;
 @property(readonly) BOOL hardware;
-- (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue;
-- (void)setTitle:(NSString *)title detail:(NSString *)detail;
+- (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue
+         openingFault:(SFProblem)fault;
+- (void)setTitle:(NSString *)title detail:(NSString *)detail fade:(BOOL)fade
+           tally:(SFTitleTally *)tally;
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration;
 - (void)audio:(CMSampleBufferRef)sample;
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done;

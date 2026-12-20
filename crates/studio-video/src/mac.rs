@@ -37,6 +37,8 @@ pub struct Status {
     camera_absent: i64,
     pub camera_losses: u64,
     pub holding_frames: u64,
+    master_frame: i64,
+    video_pending: i64,
 }
 
 // SAFETY: SFCamera serialises calls. The block contains interleaved,
@@ -111,6 +113,7 @@ impl Status {
             0 => None,
             2 => Some(crate::SLOW_MOVIE),
             3 => Some(crate::LOW_MOVIE),
+            4 => Some("Local H.264 encoder failed. Check the MP4 and WAV separately."),
             _ => Some(crate::FAILED_MOVIE),
         }
     }
@@ -220,7 +223,12 @@ unsafe extern "C" {
     fn sf_recover(source: *const c_char, destination: *const c_char) -> i64;
     fn sf_devices() -> *mut c_char;
     fn sf_free(text: *mut c_char);
-    fn sf_open(camera: *const c_char, mic: *const c_char, tone: bool) -> *mut c_void;
+    fn sf_open(
+        camera: *const c_char,
+        mic: *const c_char,
+        tone: bool,
+        bus: *mut c_void,
+    ) -> *mut c_void;
     fn sf_record(
         session: *mut c_void,
         path: *const c_char,
@@ -230,9 +238,13 @@ unsafe extern "C" {
     );
     fn sf_read(session: *mut c_void, bytes: *mut u8, after: i64) -> Status;
     fn sf_reset_soundcheck(session: *mut c_void);
+    fn sf_cut_card(session: *mut c_void, bgra: *const u8, len: usize) -> bool;
     fn sf_switch_camera(session: *mut c_void, camera: *const c_char) -> i64;
-    fn sf_switch_status(session: *mut c_void) -> NativeSwitchSnapshot;
-    fn sf_active_camera(session: *mut c_void) -> *mut c_char;
+    fn sf_switch_snapshot(
+        session: *mut c_void,
+        known_seq: u64,
+        active_camera: *mut *mut c_char,
+    ) -> NativeSwitchSnapshot;
     fn sf_stop(session: *mut c_void);
     fn sf_release(session: *mut c_void);
 }
@@ -344,7 +356,8 @@ pub struct Session {
     master: Option<Master>,
     rate: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     stopping: bool,
-    pattern: bool,
+    pub(crate) pattern: bool,
+    pub(crate) mix: studio_audio::programme::Control,
     active_camera: Option<String>,
     switch_target: Option<String>,
     switch_seq: u64,
@@ -366,10 +379,12 @@ impl Session {
                 )
             }
         };
-        // SAFETY: sf_open copies both strings during this call and returns
-        // one retained, non-shared handle owned by this Rust session.
-        let native =
-            NonNull::new(unsafe { sf_open(camera, audio, tone) }).ok_or("Cannot start preview.")?;
+        let (mix, processor) = studio_audio::programme::programme();
+        let bus = crate::master::Bus::into_owner(processor);
+        // SAFETY: sf_open copies both strings and consumes the bus even on
+        // failure. Its retained session serialises all mixer callbacks.
+        let native = NonNull::new(unsafe { sf_open(camera, audio, tone, bus) })
+            .ok_or("Cannot start preview.")?;
         Ok(Self {
             id: NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             native,
@@ -379,6 +394,7 @@ impl Session {
             rate: None,
             stopping: false,
             pattern: camera.is_null(),
+            mix,
             active_camera,
             switch_target: None,
             switch_seq: 0,
@@ -389,30 +405,59 @@ impl Session {
         self.id
     }
 
+    pub(crate) fn select_card(
+        &self,
+        card: Option<&crate::SceneCard>,
+    ) -> Result<(), &'static str> {
+        let (data, len) = card.map_or((ptr::null(), 0), |c| (c.0.as_ptr(), c.0.len()));
+        // SAFETY: this live session owns its handle. Native copies the exact
+        // 720p BGRA frame before returning. No Rust reference escapes.
+        unsafe { sf_cut_card(self.native.as_ptr(), data, len) }
+            .then_some(())
+            .ok_or("Could not change the picture. Check the take and try again.")
+    }
+
     /// Queue a programme title on the current movie. Empty lines clear it.
     pub fn set_lower_third(&self, title: &str, detail: &str) -> Result<(), &'static str> {
         // SAFETY: self owns a live camera session and the native call copies both strings.
         unsafe { crate::lower_third::set_on_session(self.native, title, detail) }
     }
 
+    /// Queue a non-empty programme title and monitor its local compositing status.
+    /// A fade, when requested, lasts 200 ms of picture time. Clearing is immediate.
+    pub fn show_lower_third(
+        &self,
+        title: &str,
+        detail: &str,
+        fade_in: bool,
+    ) -> Result<crate::lower_third::TitleTally, &'static str> {
+        let title = crate::lower_third::LowerThird::new(title, Some(detail))?;
+        // SAFETY: this live camera copies both strings before the call returns.
+        unsafe { crate::lower_third::show_on_session(self.native, &title, fade_in) }
+    }
+
     fn sync_switch_state(&mut self) -> NativeSwitchSnapshot {
-        // SAFETY: self owns the live native camera handle.
-        let snap = unsafe { sf_switch_status(self.native.as_ptr()) };
-        if snap.seq != self.switch_seq {
-            self.switch_seq = snap.seq;
-            // SAFETY: sf_active_camera returns a malloc-owned NUL-terminated UTF-8 string or NULL.
+        let mut active_ptr: *mut c_char = ptr::null_mut();
+        // SAFETY: self owns the live native camera handle. Native reads both the
+        // switch snapshot and matching active camera ID under one lock, returning
+        // a malloc-owned NUL-terminated UTF-8 string only when seq advances.
+        let snap =
+            unsafe { sf_switch_snapshot(self.native.as_ptr(), self.switch_seq, &mut active_ptr) };
+        if !active_ptr.is_null() {
+            // SAFETY: active_ptr was allocated with strdup by native and is freed once here.
             let current = unsafe {
-                let ptr = sf_active_camera(self.native.as_ptr());
-                if ptr.is_null() {
-                    None
-                } else {
-                    let value = CStr::from_ptr(ptr).to_str().ok().map(str::to_owned);
-                    sf_free(ptr);
-                    value
-                }
+                let value = CStr::from_ptr(active_ptr).to_str().ok().map(str::to_owned);
+                sf_free(active_ptr);
+                value
             };
             if current.is_some() {
                 self.active_camera = current;
+            }
+        }
+        if snap.seq != self.switch_seq {
+            self.switch_seq = snap.seq;
+            if snap.outcome == 0 {
+                self.switch_target = None;
             }
         }
         snap
@@ -464,6 +509,7 @@ impl Session {
 
     pub fn reset_soundcheck(&mut self) {
         if self.take.is_none() && !self.stopping {
+            self.mix.reset_meters();
             // SAFETY: the session owns the live camera. Reset runs on its serial queue.
             unsafe { sf_reset_soundcheck(self.native.as_ptr()) }
         }
@@ -520,6 +566,7 @@ impl Session {
             && (self.stream_status().is_some_and(|s| !s.finished())
                 || self.secondary_status().is_some_and(|s| !s.finished())
                 || self.take.as_ref().is_some_and(Take::saving_cues)
+                || self.mix_status().saving
                 || self.progress().is_some_and(|p| !p.finished()))
         {
             status.done = 0;
@@ -569,9 +616,11 @@ impl Session {
         {
             return Err("Wait for a picture before recording.");
         }
-        // SAFETY: sf_switch_status returns a by-value snapshot from the owned native session.
-        if s.camera_switching() || unsafe { sf_switch_status(self.native.as_ptr()).outcome == 1 } {
+        if s.camera_switching() || self.sync_switch_state().outcome == 1 {
             return Err("Wait for the camera switch to finish before recording.");
+        }
+        if s.has_audio() {
+            self.mix.ready()?;
         }
         studio_audio::check_movie_space(parent, s.audio_format())?;
         let take = Take::prepare(parent, self.pattern, s.has_audio(), backup)?;
@@ -583,7 +632,12 @@ impl Session {
         )
         .map_err(|_| "Invalid folder name.")?;
         let master = if s.has_audio() {
-            let (writer, input) = Master::start(&take.dir, self.pattern, take.backup.as_deref())?;
+            let (writer, input) = Master::start(
+                &take.dir,
+                self.pattern,
+                take.backup.as_deref(),
+                &mut self.mix,
+            )?;
             self.master = Some(writer);
             input
         } else {
@@ -594,7 +648,7 @@ impl Session {
             .is_some_and(|s| !matches!(s, Stream::Rehearsal));
         let owner = if let Some(stream) = stream {
             let dest = stream.destination(&take.dir);
-            let (progress, rate, owner) = relay::start(dest, s.has_audio());
+            let (progress, rate, owner) = relay::start(dest, &take.dir, s.has_audio());
             self.rate = adaptive.then_some(rate);
             self.stream = Some(progress);
             owner
@@ -618,10 +672,13 @@ impl Session {
         {
             return Err("Wait for recording to start, then name the cue.");
         }
-        self.take
-            .as_mut()
-            .ok_or("No take selected.")?
-            .mark(title, s.milliseconds, s.frames)?;
+        self.take.as_mut().ok_or("No take selected.")?.mark(
+            title,
+            s.milliseconds,
+            s.frames,
+            s.video_pending,
+            s.has_audio().then_some((s.master_frame as u64, 48000)),
+        )?;
         Ok(s.milliseconds as u64)
     }
 
@@ -651,8 +708,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stop_invalidates_queued_camera_setup_and_waits_for_cleanup() {
+        unsafe extern "C" {
+            fn sf_setup_cancel_selftest() -> bool;
+        }
+        // SAFETY: self-contained native fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_setup_cancel_selftest() });
+    }
+
+    #[test]
+    fn native_switch_keeps_old_camera_live_and_cuts_on_first_suitable_frame() {
+        unsafe extern "C" {
+            fn sf_switch_first_frame_cut_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_switch_first_frame_cut_selftest() });
+    }
+
+    #[test]
+    fn native_switch_ignores_stale_callbacks_and_stays_live_on_unsuitable_or_timeout() {
+        unsafe extern "C" {
+            fn sf_switch_stale_callbacks_and_unsuitable_frames_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_switch_stale_callbacks_and_unsuitable_frames_selftest() });
+    }
+
+    #[test]
+    fn native_switch_falls_back_to_single_session_and_handles_rollback() {
+        unsafe extern "C" {
+            fn sf_switch_legacy_fallback_and_rollback_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_switch_legacy_fallback_and_rollback_selftest() });
+    }
+
+    #[test]
+    fn native_switch_handles_camera_loss_during_warmup_and_target_disconnect() {
+        unsafe extern "C" {
+            fn sf_switch_camera_loss_during_warmup_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_switch_camera_loss_during_warmup_selftest() });
+    }
+
+    #[test]
+    fn native_switch_closing_cancels_warmup_and_stops_dual_sessions() {
+        unsafe extern "C" {
+            fn sf_switch_closing_mid_flight_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_switch_closing_mid_flight_selftest() });
+    }
+
+    #[test]
+    fn native_lifecycle_serializes_connect_stop_and_close_off_output_queue() {
+        unsafe extern "C" {
+            fn sf_connect_stop_close_serialization_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_connect_stop_close_serialization_selftest() });
+    }
+
+    #[test]
+    fn native_switch_recording_verifies_origin_and_rebases_skewed_target() {
+        unsafe extern "C" {
+            fn sf_switch_recording_timing_and_skew_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_switch_recording_timing_and_skew_selftest() });
+    }
+
+    #[test]
+    fn native_switch_preserves_stalled_live_handles_starvation_refusal_and_adoption() {
+        unsafe extern "C" {
+            fn sf_switch_stall_starvation_refusal_and_adoption_selftest() -> bool;
+        }
+        // SAFETY: self-contained native no-device fixture. No arguments, devices or retained pointers.
+        assert!(unsafe { sf_switch_stall_starvation_refusal_and_adoption_selftest() });
+    }
+
+    #[test]
     fn native_snapshot_layout_and_error_states() {
-        assert_eq!(std::mem::size_of::<Status>(), 248);
+        assert_eq!(std::mem::size_of::<Status>(), 264);
         assert_eq!(std::mem::size_of::<NativeSwitchSnapshot>(), 24);
         let mut s = Status {
             recording: 1,

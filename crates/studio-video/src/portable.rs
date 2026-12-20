@@ -20,7 +20,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use studio_audio::{Format, Source, WavProgress, WavQueue};
+use studio_audio::{
+    Format, Source, WavProgress, WavQueue,
+    programme::{Control, Extras, Mixer},
+};
 
 const MAX_JPEG: usize = 4 * 1024 * 1024;
 const DISK: &str = "WAV interrupted. Check the disk and recover the last part.";
@@ -64,6 +67,7 @@ pub struct Status {
     pub preview: i64,
     pub frames: i64,
     pub milliseconds: i64,
+    master_frame: u64,
     pub dropped: i64,
     pub stream_skipped: u64,
     pub peak: i64,
@@ -123,6 +127,7 @@ struct Frame {
 #[derive(Default)]
 struct Snapshot {
     status: Status,
+    card: Option<Arc<[u8]>>,
     pixels: Vec<u8>,
 }
 type Shared = Arc<Mutex<Snapshot>>;
@@ -130,6 +135,7 @@ type Shared = Arc<Mutex<Snapshot>>;
 struct Recording {
     movie: mkv::Movie,
     wav: Option<WavQueue>,
+    extras: Option<Extras>,
     rehearsal: bool,
     simulate_movie_failure: bool,
     stream: Option<stream::Feed>,
@@ -141,7 +147,8 @@ enum Command {
 }
 
 pub struct Session {
-    pattern: bool,
+    pub(crate) pattern: bool,
+    pub(crate) mix: Control,
     take: Option<Take>,
     shared: Shared,
     commands: mpsc::Sender<Command>,
@@ -172,8 +179,9 @@ impl Session {
         let shared = Shared::default();
         let state = shared.clone();
         let (commands, rx) = mpsc::channel();
+        let (mix, processor) = studio_audio::programme::programme();
         let worker = thread::spawn(move || {
-            let result = run(camera, source, rx, &state);
+            let result = run(camera, source, rx, &state, processor);
             let mut state = state.lock().unwrap();
             state.status.error = result
                 .err()
@@ -183,6 +191,7 @@ impl Session {
         });
         Self {
             pattern,
+            mix,
             take: None,
             shared,
             commands,
@@ -191,6 +200,18 @@ impl Session {
             monitor: None,
             master: None,
         }
+    }
+
+    pub(crate) fn select_card(
+        &self,
+        card: Option<&crate::SceneCard>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.snapshot();
+        if !state.status.active() || state.status.video_error.is_some() {
+            return Err("Could not change the picture. Check the take and try again.");
+        }
+        state.card = card.map(|c| c.0.clone());
+        Ok(())
     }
 
     fn snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {
@@ -229,6 +250,7 @@ impl Session {
 
     pub fn reset_soundcheck(&mut self) {
         if self.take.is_none() && !self.stopping {
+            self.mix.reset_meters();
             self.snapshot().status.clear_levels();
         }
     }
@@ -262,6 +284,7 @@ impl Session {
             && (self.stream_status().is_some_and(|s| !s.finished())
                 || self.secondary_status().is_some_and(|s| !s.finished())
                 || self.take.as_ref().is_some_and(Take::saving_cues)
+                || self.mix_status().saving
                 || self.progress().is_some_and(|p| !p.finished()))
         {
             status.done = false;
@@ -320,20 +343,19 @@ impl Session {
         {
             return Err(issue);
         }
+        if status.has_audio() {
+            self.mix.ready()?;
+        }
         studio_audio::check_movie_space(parent, status.format)?;
         let take = Take::prepare(parent, self.pattern, status.has_audio(), backup)?;
         let movie = mkv::Movie::new(&take.dir, status.format).map_err(|_| output::MOVIE)?;
-        let wav = if let Some(format) = status.format {
-            let (queue, progress) = WavQueue::camera_with_backup(
-                &take.dir,
-                format,
-                self.pattern,
-                take.backup.as_deref(),
-            )?;
-            self.master = Some(progress);
-            Some(queue)
+        let (wav, progress, extras) = if status.has_audio() {
+            let (queue, progress, extras) =
+                self.mix
+                    .open_recording(&take.dir, self.pattern, take.backup.as_deref())?;
+            (Some(queue), Some(progress), extras)
         } else {
-            None
+            (None, None, None)
         };
         let rehearsal = matches!(stream, Some(Stream::Rehearsal));
         let feed = stream.and_then(|stream| {
@@ -345,12 +367,14 @@ impl Session {
             .send(Command::Start(Box::new(Recording {
                 movie,
                 wav,
+                extras,
                 stream: feed,
                 rehearsal,
                 simulate_movie_failure: self.pattern
                     && std::env::var("STUDIO_TEST_DRIVE").as_deref() == Ok("movie"),
             })))
             .map_err(|_| WAIT)?;
+        self.master = progress;
         self.take = Some(take);
         Ok(())
     }
@@ -364,10 +388,13 @@ impl Session {
         {
             return Err("Wait for recording to start, then name the cue.");
         }
-        self.take
-            .as_mut()
-            .ok_or("No take selected.")?
-            .mark(title, s.milliseconds, s.frames)?;
+        self.take.as_mut().ok_or("No take selected.")?.mark(
+            title,
+            s.milliseconds,
+            s.frames,
+            0,
+            s.format.map(|f| (s.master_frame, f.rate)),
+        )?;
         Ok(s.milliseconds as u64)
     }
     pub fn stop(&mut self) {
@@ -436,13 +463,19 @@ fn run(
     source: Option<Source>,
     rx: mpsc::Receiver<Command>,
     shared: &Shared,
+    mut processor: Mixer,
 ) -> Result<(), &'static str> {
     let mut pattern = camera.is_none().then(Pattern::new);
     let previews = picture::previews(shared.clone());
     let source_is_tone = source == Some(Source::Tone);
     let test_loss = std::env::var_os("STUDIO_TEST_LOSS").is_some();
     let mut input = source.map(studio_audio::Input::open).transpose()?;
-    let format = input.as_ref().map(|i| i.format);
+    // Use one stereo programme at the device rate for movie, WAV and AAC.
+    // Incompatible AAC rates retain the existing local recording path.
+    let format = input.as_ref().map(|i| Format {
+        rate: i.format.rate,
+        channels: 2,
+    });
     shared.lock().unwrap().status.format = format;
     let mut clock = Clock::default();
     let mut started = Instant::now();
@@ -450,6 +483,8 @@ fn run(
     let mut last_preview = started;
     let mut last_clip = None;
     let mut samples = Vec::new();
+    let mut raw = Vec::new();
+    let mut extras: Option<Extras> = None;
     let mut wav: Option<WavQueue> = None;
     let mut rehearsal = false;
     let mut simulate_movie_failure = false;
@@ -462,8 +497,43 @@ fn run(
     let result = loop {
         let cmd = rx.recv_timeout(Duration::from_millis(8));
         if let Some(input) = input.as_mut() {
-            if input.read(&mut samples).is_err() {
-                break Err(SOUND);
+            let recording = output.is_some();
+            let processed = if source_is_tone {
+                // Pulse the synthetic pair before routing. Never alter a device signal.
+                if input.read(&mut raw).is_err() {
+                    break Err(SOUND);
+                }
+                for (i, pair) in raw.chunks_exact_mut(2).enumerate() {
+                    let frame = clock.frames + i as u64;
+                    if frame % 48000 < 4800 {
+                        pair[0] *= 3.;
+                        pair[1] *= 3.;
+                    }
+                    if pattern.is_some() && test_loss {
+                        match frame / 24000 {
+                            2..=5 => pair[1] = 0.,
+                            8..=11 | 20 => pair.fill(0.),
+                            14..=17 => pair[0] = 0.,
+                            _ => {}
+                        }
+                    }
+                }
+                if raw.is_empty() {
+                    samples.clear();
+                    Ok(false)
+                } else {
+                    processor.process(&raw, 2, 48000, &mut samples, recording, extras.as_mut())
+                }
+            } else {
+                processor.read_device(input, &mut samples, recording, extras.as_mut())
+            };
+            match processed {
+                Ok(true) => {
+                    shared.lock().unwrap().status.clear_levels();
+                    last_clip = None;
+                }
+                Ok(false) => (),
+                Err(_) => break Err(SOUND),
             }
             if samples.is_empty() {
                 if last_audio.elapsed() > Duration::from_secs(3) {
@@ -471,26 +541,14 @@ fn run(
                 }
             } else {
                 last_audio = Instant::now();
-                // Pulse on each white flash. Never alter device samples.
-                if pattern.is_some() && source_is_tone {
-                    for (i, pair) in samples.chunks_exact_mut(2).enumerate() {
-                        let frame = clock.frames + i as u64;
-                        if frame % 48000 < 4800 {
-                            pair[0] *= 3.;
-                            pair[1] *= 3.;
-                        }
-                        if test_loss {
-                            match frame / 24000 {
-                                2..=5 => pair[1] = 0.,
-                                8..=11 | 20 => pair.fill(0.),
-                                14..=17 => pair[0] = 0.,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
                 if let Some(queue) = &mut wav {
-                    match queue.push(samples.clone()) {
+                    let pushed = queue.push(samples.clone());
+                    if let Ok(drive) = pushed
+                        && let Some(extra) = extras.as_mut()
+                    {
+                        extra.accepted(drive, 0, samples.len() / 2);
+                    }
+                    match pushed {
                         Ok(drive) if drive.low_seconds.is_some() => {
                             movie_error = Some(crate::LOW_MOVIE);
                             if rehearsal && let Some(private) = feed.take() {
@@ -504,12 +562,17 @@ fn run(
                         Err(_) => {
                             // The movie may now be our only local sound copy.
                             wav.take().unwrap().close(false);
+                            extras = None;
                         }
                     }
                 }
                 let mut snapshot = shared.lock().unwrap();
-                if let Err(e) = meters(&mut snapshot.status, &samples, input.format, &mut last_clip)
-                {
+                if let Err(e) = meters(
+                    &mut snapshot.status,
+                    &samples,
+                    format.unwrap(),
+                    &mut last_clip,
+                ) {
                     break Err(e);
                 }
             }
@@ -549,6 +612,13 @@ fn run(
                 && video_error.is_none()
                 && (format.is_none() || !samples.is_empty())
             {
+                // Replace only an outgoing frame, after the independent
+                // preview tap. The prepared JPEG goes to both encoders.
+                if let Some(frame) = &mut held
+                    && let Some(card) = &shared.lock().unwrap().card
+                {
+                    frame.jpeg = card.clone();
+                }
                 if let Some(feed) = &mut feed {
                     feed.push(us, held.as_ref(), &samples);
                 }
@@ -592,6 +662,7 @@ fn run(
         if output.is_some() {
             let mut state = shared.lock().unwrap();
             state.status.milliseconds = (clock.us / 1000) as i64;
+            state.status.master_frame = clock.frames;
             state.status.dropped = missed;
             state.status.movie_error = movie_error;
         }
@@ -599,6 +670,7 @@ fn run(
             Ok(Command::Start(files)) => {
                 feed = files.stream;
                 wav = files.wav;
+                extras = files.extras;
                 rehearsal = files.rehearsal;
                 simulate_movie_failure = files.simulate_movie_failure;
                 output = Some(Output::start(files.movie, shared.clone()));
@@ -627,6 +699,9 @@ fn run(
     drop(input);
     if let Some(wav) = wav {
         wav.close(result.is_ok());
+    }
+    if let Some(mut extras) = extras {
+        extras.close(result.is_ok());
     }
     let movie_result = output.map_or(Ok(()), Output::finish);
     result.and(movie_result)

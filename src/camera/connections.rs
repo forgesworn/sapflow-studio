@@ -4,7 +4,7 @@ use super::*;
 use std::{fs::File, io::Read, path::Path};
 
 const INVALID: &str = "Choose an unmodified Studio connection file from your event.";
-const PASSWORD: &str = "srt-audio-passphrase";
+pub(super) const PASSWORD: &str = "srt-audio-passphrase";
 
 pub(super) fn event(path: &Path) -> Result<(String, String), &'static str> {
     let mut data = Vec::new();
@@ -50,6 +50,16 @@ pub(super) struct Extra {
 }
 
 impl Extra {
+    #[cfg(test)]
+    pub(super) fn enabled_for_test(address: &str, path: &str, passphrase: &str) -> Self {
+        Self {
+            enabled: true,
+            address: address.into(),
+            path: path.into(),
+            passphrase: passphrase.into(),
+        }
+    }
+
     pub(super) fn clear(&mut self, ctx: &Context) {
         *self = Self::default();
         ctx.data_mut(|data| data.remove::<text_edit::TextEditState>(Id::new(PASSWORD)));
@@ -73,7 +83,7 @@ impl Extra {
         if self.enabled {
             ui.colored_label(GOLD, format!("Second audio feed · SRT to {}", self.address));
             ui.label(format!("Public path · {}", self.path));
-            ui.label("The receiver can publish this mix separately. No automatic audience switch.");
+            ui.label("Check failover at the receiver. Studio cannot switch the audience.");
         }
     }
     pub(super) fn edit(&mut self, ui: &mut Ui) {
@@ -97,6 +107,7 @@ impl Extra {
                     .hint_text("Receiver IP address and port")
                     .desired_width(f32::INFINITY),
             )
+            .spoken("Secondary receiver IP address and port")
             .changed();
         if ui
             .add(
@@ -104,6 +115,7 @@ impl Extra {
                     .hint_text("live/event-backup")
                     .desired_width(f32::INFINITY),
             )
+            .spoken("Public SRT stream path")
             .changed()
             || changed
         {
@@ -117,13 +129,71 @@ impl Extra {
                 .password(true)
                 .hint_text("SRT passphrase · optional on loopback")
                 .desired_width(f32::INFINITY),
-        );
+        )
+        .spoken("SRT passphrase");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accesskit_secondary_controls_mask_the_srt_passphrase() {
+        use crate::accesskit_tests::{SAMPLE, checkbox, control, field, password, render};
+
+        let mut extra = Extra::default();
+        let collapsed = render(|ctx| {
+            CentralPanel::default().show(ctx, |ui| extra.edit(ui));
+        });
+        checkbox(
+            &collapsed,
+            "Also send audio to a separate SRT receiver",
+            false,
+        );
+        assert!(
+            !collapsed
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("SRT passphrase"))
+        );
+
+        extra.enabled = true;
+        let empty = render(|ctx| {
+            CentralPanel::default().show(ctx, |ui| extra.edit(ui));
+        });
+        checkbox(&empty, "Also send audio to a separate SRT receiver", true);
+        control(
+            &empty,
+            accesskit::Role::TextInput,
+            "Secondary receiver IP address and port",
+        );
+        control(&empty, accesskit::Role::TextInput, "Public SRT stream path");
+        control(&empty, accesskit::Role::PasswordInput, "SRT passphrase");
+
+        extra.address = "127.0.0.1:9000".into();
+        extra.path = "live/backup".into();
+        extra.passphrase = SAMPLE.into();
+        let tree = render(|ctx| {
+            CentralPanel::default().show(ctx, |ui| extra.edit(ui));
+        });
+        checkbox(&tree, "Also send audio to a separate SRT receiver", true);
+        field(
+            &tree,
+            "Secondary receiver IP address and port",
+            &extra.address,
+        );
+        field(&tree, "Public SRT stream path", &extra.path);
+        password(&tree, "SRT passphrase");
+
+        let review = render(|ctx| {
+            CentralPanel::default().show(ctx, |ui| extra.review(ui));
+        });
+        let dump = format!("{review:?}");
+        assert!(dump.contains("Second audio feed · SRT to 127.0.0.1:9000"));
+        assert!(dump.contains("Public path · live/backup"));
+        assert!(!dump.contains(SAMPLE));
+    }
 
     #[test]
     fn only_a_public_event_connection_can_be_imported() {
@@ -154,7 +224,17 @@ mod tests {
         extra.path = "live/event-backup".into();
         assert!(extra.destination("event-backup?token=x").is_err());
         assert!(extra.destination("event-main").unwrap().is_some());
-        extra.clear(&Context::default());
+        let ctx = Context::default();
+        ctx.data_mut(|data| {
+            data.insert_temp(Id::new(PASSWORD), text_edit::TextEditState::default())
+        });
+        extra.passphrase = "srtpassphrase12345".into();
+        extra.clear(&ctx);
         assert!(extra.destination("event-main").unwrap().is_none());
+        assert!(extra.passphrase.is_empty());
+        assert!(
+            ctx.data_mut(|data| data.get_temp::<text_edit::TextEditState>(Id::new(PASSWORD)))
+                .is_none()
+        );
     }
 }

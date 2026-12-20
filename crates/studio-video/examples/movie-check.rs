@@ -148,12 +148,14 @@ fn main() -> Result<(), &'static str> {
                 .parse::<i64>()
                 .ok()
                 .filter(|s| {
-                    (6..=5400).contains(s)
+                    (6..=43200).contains(s)
                         && (!local || viewer_loss)
                         && (!secure || gig)
                         && !interrupt
                 })
-                .ok_or("Choose 6 to 5400 seconds for a local recording, rehearsal or loopback gig.")
+                .ok_or(
+                    "Choose 6 to 43200 seconds for a local recording, rehearsal or loopback gig.",
+                )
         })
         .transpose()?;
     let losses = std::env::var_os("STUDIO_TEST_LOSS").is_some();
@@ -343,7 +345,12 @@ fn main() -> Result<(), &'static str> {
             session.stream_status(),
             Some(StreamStatus::Reconnecting { .. })
         );
-        if !fail && let Some(StreamStatus::Failed(reason)) = session.stream_status() {
+        // A failed primary still fails the final Sent assertion. Give the
+        // independent master and backup their complete scheduled run first.
+        if !gig
+            && !fail
+            && let Some(StreamStatus::Failed(reason)) = session.stream_status()
+        {
             return Err(reason);
         }
         if let Some(rate) = session.video_target() {
@@ -449,6 +456,7 @@ fn main() -> Result<(), &'static str> {
                 assert!(min_video < 4_000_000);
                 assert!(session.video_target().unwrap() > min_video);
             }
+            println!("Primary delivery {:?}", session.stream_delivery());
             let result = session.stream_status();
             println!("Stream result {result:?} (in progress before stop: {receiving})");
             if flag("--expect-retry") {
@@ -546,6 +554,10 @@ fn main() -> Result<(), &'static str> {
                 };
                 if gig {
                     assert!(state.movie_skipped >= skipped && state.stream_skipped >= skipped);
+                    if std::env::var_os("STUDIO_TEST_RELAY_FAULT").is_some() {
+                        assert!(state.stream_skipped >= skipped + 60);
+                        assert!(session.stream_recoveries() >= 6);
+                    }
                 } else {
                     assert_eq!(state.movie_skipped, skipped);
                     assert_eq!(
@@ -591,21 +603,15 @@ fn main() -> Result<(), &'static str> {
                 let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
                 let mut server = endpoint.with_key(&key)?;
                 server.audio_fallback = gig;
+                if gig {
+                    server.secondary = test_secondary()?;
+                }
                 session.stream_and_record(&dest, Stream::Remote(server))?;
             } else if local {
                 let port = std::env::var("STUDIO_CHECK_PORT").unwrap().parse().unwrap();
                 let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
                 let mut server = LocalServer::new(port, &key)?;
-                if let Ok(srt) = std::env::var("STUDIO_TEST_SECONDARY_PORT") {
-                    let srt = srt.parse::<u16>().map_err(|_| "Invalid test SRT port")?;
-                    let secret = std::env::var("STUDIO_TEST_SECONDARY_PASSPHRASE")
-                        .map_err(|_| "Missing test SRT passphrase")?;
-                    server.secondary = Some(studio_video::Secondary::new(
-                        &format!("127.0.0.1:{srt}"),
-                        "live/event-backup",
-                        &secret,
-                    )?);
-                }
+                server.secondary = test_secondary()?;
                 session.record_take(&dest, Some(Stream::Server(server)), backup.as_ref())?;
             } else {
                 session.record(&dest)?;
@@ -753,4 +759,15 @@ fn audio_check(
         }
     }
     Err("Timed out waiting for WAV copies")
+}
+
+fn test_secondary() -> Result<Option<studio_video::Secondary>, &'static str> {
+    let Ok(port) = std::env::var("STUDIO_TEST_SECONDARY_PORT") else {
+        return Ok(None);
+    };
+    let port = port.parse::<u16>().map_err(|_| "Invalid test SRT port")?;
+    let secret = std::env::var("STUDIO_TEST_SECONDARY_PASSPHRASE")
+        .map_err(|_| "Missing test SRT passphrase")?;
+    studio_video::Secondary::new(&format!("127.0.0.1:{port}"), "live/event-backup", &secret)
+        .map(Some)
 }

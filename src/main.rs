@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod accesskit_tests;
 mod alerts;
 mod art;
 mod audio;
@@ -8,6 +10,7 @@ mod camera;
 mod headphones;
 mod monitor;
 mod repair;
+mod start;
 use art::*;
 use eframe::egui::*;
 use monitor::Monitor;
@@ -15,7 +18,22 @@ use sapflow_studio::obs::Switch;
 use std::time::{Duration, Instant};
 use studio_core::{Kind, Log, Show, clock};
 
+/// Keep the accessible name after a hint disappears during editing.
+/// Use a static name even when the field contains a private destination.
+trait NamedControl {
+    fn spoken(self, label: &'static str) -> Self;
+}
+
+impl NamedControl for Response {
+    fn spoken(self, label: &'static str) -> Self {
+        self.ctx
+            .accesskit_node_builder(self.id, |node| node.set_label(label));
+        self
+    }
+}
+
 enum Dialog {
+    Start,
     Repair,
     Audio,
     StopAudio,
@@ -99,6 +117,21 @@ impl Studio {
         }
         if studio.capture.is_some() && std::env::var_os("STUDIO_DEMO_CAMERA").is_some() {
             studio.camera = Some(camera::Camera::new(true));
+        }
+        if studio.capture.is_some() {
+            for (screen, dialog) in [
+                ("START", Dialog::Start),
+                ("REPAIR", Dialog::Repair),
+                ("CONNECT", Dialog::Connect),
+                ("NEW", Dialog::New),
+                ("ADD", Dialog::Add),
+                ("CLEAR", Dialog::Clear),
+                ("EXIT", Dialog::Exit),
+            ] {
+                if std::env::var_os(format!("STUDIO_DEMO_{screen}")).is_some() {
+                    studio.dialog = Some(dialog);
+                }
+            }
         }
         studio
     }
@@ -309,34 +342,17 @@ impl Studio {
             if attached {
                 tag(ui, "OBS LINK", TEAL);
             } else {
-                ui.add_enabled_ui(
+                if primary(
+                    ui,
+                    "Start a session",
                     self.audio.session.is_none()
                         && !self.audio.recovering()
                         && self.capture.is_none(),
-                    |ui| {
-                        ui.menu_button("Start a session", |ui| {
-                            ui.set_min_width(290.);
-                            if ui.button("Gig  ·  Check the mix and both drives").clicked() {
-                                self.camera = Some(camera::Camera::for_mode(camera::Mode::Gig));
-                                ui.close();
-                            }
-                            if ui.button("Podcast  ·  Record audio and chapters").clicked() {
-                                self.dialog = Some(Dialog::Audio);
-                                ui.close();
-                            }
-                            if ui.button("Broadcast  ·  Set up a live stream").clicked() {
-                                self.camera =
-                                    Some(camera::Camera::for_mode(camera::Mode::Broadcast));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Repair WAV…").clicked() {
-                                self.dialog = Some(Dialog::Repair);
-                                ui.close();
-                            }
-                        });
-                    },
-                );
+                )
+                .clicked()
+                {
+                    self.dialog = Some(Dialog::Start);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if attached {
@@ -350,7 +366,7 @@ impl Studio {
                             "Disconnected. OBS and any local audio continue independently.".into();
                     }
                 } else {
-                    if primary(ui, "Connect OBS", true).clicked() {
+                    if ui.button("Connect OBS").clicked() {
                         self.field.clear();
                         self.dialog = Some(Dialog::Connect);
                     }
@@ -454,74 +470,87 @@ impl Studio {
         });
     }
 
-    fn transport(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            if let Some(m) = &self.monitor {
-                if let Some(s) = m.model.as_ref() {
-                    let fresh = m.fresh() && !m.switching;
-                    tag(
-                        ui,
-                        if m.switching {
-                            "SWITCHING"
-                        } else if !fresh {
-                            "OBS STALE"
-                        } else if s.reconnecting {
-                            "RECONNECTING"
-                        } else if s.streaming {
-                            "STREAMING"
-                        } else {
-                            "STREAM IDLE"
-                        },
-                        if fresh && s.streaming && !s.reconnecting {
-                            TEAL
-                        } else {
-                            GOLD
-                        },
-                    );
-                    let record = match (fresh, s.recording_ms, s.paused) {
-                        (false, _, _) => "Recording unknown".into(),
-                        (_, Some(ms), true) => format!("Paused   {}", clock(ms)),
-                        (_, Some(ms), _) => format!("REC   {}", clock(ms)),
-                        _ => "Recording off".into(),
-                    };
-                    ui.monospace(format!("OBS {record}"));
-                    if primary(
-                        ui,
-                        "Switch in OBS…",
-                        fresh && s.switch.is_some() && m.pending.is_none() && m.images[0].is_some(),
-                    )
-                    .clicked()
+    fn transport(&mut self, ui: &mut Ui, stacked: bool) {
+        let width = ui.available_width();
+        ui.allocate_ui(vec2(width, if stacked { 36. } else { 52. }), |ui| {
+            ui.horizontal_centered(|ui| {
+                if let Some(m) = &self.monitor {
+                    if let Some(s) = m.model.as_ref() {
+                        let fresh = m.fresh() && !m.switching;
+                        tag(
+                            ui,
+                            if m.switching {
+                                "SWITCHING"
+                            } else if !fresh {
+                                "OBS STALE"
+                            } else if s.reconnecting {
+                                "RECONNECTING"
+                            } else if s.streaming {
+                                "STREAMING"
+                            } else {
+                                "STREAM IDLE"
+                            },
+                            if fresh && s.streaming && !s.reconnecting {
+                                TEAL
+                            } else {
+                                GOLD
+                            },
+                        );
+                        let record = match (fresh, s.recording_ms, s.paused) {
+                            (false, _, _) => "Recording unknown".into(),
+                            (_, Some(ms), true) => format!("Paused   {}", clock(ms)),
+                            (_, Some(ms), _) => format!("REC   {}", clock(ms)),
+                            _ => "Recording off".into(),
+                        };
+                        ui.monospace(format!("OBS {record}"));
+                        if primary(
+                            ui,
+                            "Switch in OBS…",
+                            fresh
+                                && s.switch.is_some()
+                                && m.pending.is_none()
+                                && m.images[0].is_some(),
+                        )
+                        .clicked()
+                        {
+                            self.dialog = s.switch.clone().map(Dialog::Confirm);
+                        }
+                    }
+                } else {
+                    if ui
+                        .add_enabled(
+                            self.audio.session.is_none()
+                                && !self.audio.recovering()
+                                && self.capture.is_none(),
+                            Button::new(camera::VIDEO_LABEL),
+                        )
+                        .on_hover_text(camera::VIDEO_HINT)
+                        .clicked()
                     {
-                        self.dialog = s.switch.clone().map(Dialog::Confirm);
+                        self.camera = Some(camera::Camera::new(false));
+                    }
+                    let enabled = self.local.preview != self.local.programme;
+                    ui.add_space((ui.available_width() * 0.5 - 208.).clamp(0., 125.));
+                    if primary(ui, "Cut    SPACE", enabled).clicked() {
+                        self.cut(false);
+                    }
+                    if ui
+                        .add_enabled(enabled, Button::new("Fade    350 ms"))
+                        .clicked()
+                    {
+                        self.cut(true);
                     }
                 }
-            } else {
-                if ui
-                    .add_enabled(
-                        self.audio.session.is_none()
-                            && !self.audio.recovering()
-                            && self.capture.is_none(),
-                        Button::new(camera::VIDEO_LABEL),
-                    )
-                    .on_hover_text(camera::VIDEO_HINT)
-                    .clicked()
-                {
-                    self.camera = Some(camera::Camera::new(false));
+                if !stacked {
+                    self.audio_controls(ui);
                 }
-                let enabled = self.local.preview != self.local.programme;
-                ui.add_space((ui.available_width() * 0.5 - 208.).clamp(0., 125.));
-                if primary(ui, "Cut    SPACE", enabled).clicked() {
-                    self.cut(false);
-                }
-                if ui
-                    .add_enabled(enabled, Button::new("Fade    350 ms"))
-                    .clicked()
-                {
-                    self.cut(true);
-                }
-            }
-            self.audio_controls(ui);
+            });
         });
+        if stacked {
+            ui.allocate_ui(vec2(width, 36.), |ui| {
+                ui.horizontal_centered(|ui| self.audio_controls(ui));
+            });
+        }
     }
 
     fn scenes(&mut self, ui: &mut Ui) {
@@ -650,6 +679,7 @@ impl Studio {
                         .desired_width((ui.available_width() - 102.).max(70.))
                         .hint_text("Act or cue name"),
                 )
+                .spoken("Act or cue name")
                 .lost_focus()
                 && ui.input(|i| i.key_pressed(Key::Enter));
             let ready = self.scene_is_current() || self.audio.armed();
@@ -690,6 +720,9 @@ impl Studio {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
+        if matches!(dialog, Dialog::Start) {
+            return self.choose_session(ctx);
+        }
         if matches!(dialog, Dialog::Repair) {
             if !self.repair.show(ctx) {
                 self.dialog = Some(Dialog::Repair);
@@ -704,7 +737,7 @@ impl Studio {
         let res=Modal::new(Id::new("modal")).show(ctx,|ui| {
             ui.set_width(390.);
             let (heading,explain,action) = match &dialog {
-                Dialog::Audio | Dialog::Repair => unreachable!(),
+                Dialog::Start | Dialog::Audio | Dialog::Repair => unreachable!(),
                 Dialog::StopAudio => ("Finish the audio take?", "Studio will save the WAV and its cues, then close the audio input. OBS will continue independently.","Stop and save"),
                 Dialog::Connect => ("Connect to OBS","On this laptop open OBS → Tools → WebSocket Server Settings. Enable the server and enter its password. Studio reads scene names, sources, stills and output status. Each programme switch needs confirmation.","Connect"),
                 Dialog::New => ("New rehearsal","Name your show. Start with a local opening card and add more scenes from the desk.","Create show"),
@@ -712,7 +745,23 @@ impl Studio {
                 Dialog::Confirm(_) => ("Switch the OBS programme?","This changes the picture and potentially the sound in OBS, including any active streams, recordings or virtual camera. Check your audience before switching.","Switch now"),
                 Dialog::Clear => ("Clear the cue log?","This clears the desk and resets the clock. Export first to keep a copy. Cues saved with a WAV stay in the take folder.","Clear log"),
                 Dialog::Replace(_) => ("Replace your rehearsal?","Unsaved scenes will be lost. Cancel and choose Save copy to keep them. The cue log will stay open.","Replace"),
-                Dialog::Exit => ("Leave Studio?","Unsaved scene edits or cues will be lost. Cancel to save your show and export the cue log.","Discard and exit"),
+                Dialog::Exit => (
+                    "Leave Studio?",
+                    if self
+                        .camera
+                        .as_ref()
+                        .is_some_and(camera::Camera::has_preroll)
+                    {
+                        if self.dirty || self.log_dirty {
+                            "Buffered private pre-roll and unsaved scene edits or cues will be lost. Cancel to keep them."
+                        } else {
+                            "Buffered private pre-roll will be lost. Cancel to keep the preview open."
+                        }
+                    } else {
+                        "Unsaved scene edits or cues will be lost. Cancel to save your show and export the cue log."
+                    },
+                    "Discard and exit",
+                ),
                 Dialog::Message(msg) => ("Sapflow Studio",msg.as_str(),"OK"),
             };
             ui.heading(heading);
@@ -723,12 +772,12 @@ impl Studio {
                 Dialog::Connect => {
                     ui.horizontal(|ui| {
                         ui.label("Port");
-                        ui.add(TextEdit::singleline(&mut self.port).char_limit(5).desired_width(72.));
+                        ui.add(TextEdit::singleline(&mut self.port).char_limit(5).desired_width(72.)).spoken("OBS WebSocket port");
                     });
-                    ui.add(TextEdit::singleline(&mut self.field).password(true).hint_text("WebSocket password").desired_width(f32::INFINITY));
+                    ui.add(TextEdit::singleline(&mut self.field).password(true).hint_text("WebSocket password").desired_width(f32::INFINITY)).spoken("OBS WebSocket password");
                 }
                 Dialog::Add | Dialog::New => {
-                    ui.add(TextEdit::singleline(&mut self.field).char_limit(96).hint_text("Name").desired_width(f32::INFINITY));
+                    ui.add(TextEdit::singleline(&mut self.field).char_limit(96).hint_text("Name").desired_width(f32::INFINITY)).spoken("Name");
                 }
                 Dialog::Confirm(target) => { ui.strong(target.label()); }
                 _ => {}
@@ -747,7 +796,7 @@ impl Studio {
         });
         if go {
             match dialog {
-                Dialog::Audio | Dialog::Repair => unreachable!(),
+                Dialog::Start | Dialog::Audio | Dialog::Repair => unreachable!(),
                 Dialog::StopAudio => {
                     if let Some(s) = &mut self.audio.session
                         && let Err(e) = s.stop()
@@ -778,6 +827,7 @@ impl Studio {
                 }
                 Dialog::Exit => {
                     self.closing = true;
+                    self.camera = None;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Dialog::Connect => {
@@ -832,24 +882,53 @@ fn primary(ui: &mut Ui, caption: &str, enabled: bool) -> Response {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if let Some(camera) = &mut self.camera {
+        if self.camera.is_some() {
             let close = ctx.input(|i| i.viewport().close_requested());
-            let leave = camera.update(ctx);
-            if leave || (close && !camera.busy() && (self.dirty || self.log_dirty)) {
+            let leave = self.camera.as_mut().unwrap().update(ctx);
+            let (busy, has_preroll) = {
+                let camera = self.camera.as_ref().unwrap();
+                (camera.busy(), camera.has_preroll())
+            };
+            if leave && self.dialog.is_none() {
                 self.camera = None;
-                if close {
+                if close && !self.closing && (self.dirty || self.log_dirty) {
                     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                     self.dialog = Some(Dialog::Exit);
                 }
                 ctx.request_repaint();
-            } else if self.capture.is_some() && camera.demo_ready() {
+                return;
+            }
+            if close
+                && !self.closing
+                && (self.dialog.is_some()
+                    || (!busy && (self.dirty || self.log_dirty || has_preroll)))
+            {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if self.dialog.is_none() {
+                    self.dialog = Some(Dialog::Exit);
+                }
+                ctx.request_repaint();
+            }
+            if self.dialog.is_some() {
+                self.modal(ctx);
+            }
+            if self.capture.is_some()
+                && self.camera.as_ref().is_some_and(camera::Camera::demo_ready)
+            {
                 self.demo_image(ctx);
             }
             return;
         }
-        if self.repair.busy() && ctx.input(|i| i.viewport().close_requested()) {
+        let close = ctx.input(|i| i.viewport().close_requested());
+        let audio_preroll = matches!(self.dialog, Some(Dialog::Audio))
+            && self
+                .audio
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.armed() && s.status().preroll_frames > 0);
+        if (self.repair.busy() || audio_preroll) && close {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        } else if ctx.input(|i| i.viewport().close_requested())
+        } else if close
             && !self.closing
             && (self.dirty || self.log_dirty || self.audio.armed() || self.audio.recovering())
         {
@@ -904,16 +983,17 @@ impl eframe::App for Studio {
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
+                let stacked = self.audio.armed() && ui.available_width() < 1200.;
+                ui.spacing_mut().item_spacing = vec2(12., 0.);
                 if self.monitor.as_ref().is_some_and(|m| m.model.is_none()) {
-                    ui.allocate_ui(vec2(ui.available_width(), 52.), |ui| self.transport(ui));
+                    self.transport(ui, stacked);
                     ui.centered_and_justified(|ui| ui.heading("Connecting to local OBS…"));
                     return;
                 }
-                ui.spacing_mut().item_spacing = vec2(12., 0.);
-                let tall = (ui.available_height() - 282.)
+                let tall = (ui.available_height() - if stacked { 302. } else { 282. })
                     .clamp(174., (ui.available_width() * 9. / 32. + 32.).max(174.));
                 self.screens(ui, tall);
-                ui.allocate_ui(vec2(ui.available_width(), 52.), |ui| self.transport(ui));
+                self.transport(ui, stacked);
                 let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
                 let width = (r.width() - 24.) / 10.;
                 for (i, (x, w)) in [(0., 3.), (3., 3.), (6., 4.)].into_iter().enumerate() {
@@ -941,10 +1021,7 @@ impl eframe::App for Studio {
 impl Studio {
     // Capture only the generated demonstration, never the desktop or OBS.
     fn demo_image(&mut self, ctx: &Context) {
-        if self.capture.is_some()
-            && self.audio.session.is_some()
-            && self.opened.elapsed() < Duration::from_millis(750)
-        {
+        if self.capture.is_some() && self.opened.elapsed() < Duration::from_millis(750) {
             ctx.request_repaint_after(Duration::from_millis(40));
             return;
         }
@@ -980,7 +1057,11 @@ impl Studio {
 
 fn main() -> eframe::Result {
     let size = if std::env::var_os("STUDIO_DEMO_SCREENSHOT").is_some() {
-        [1024., 640.]
+        match std::env::var("STUDIO_DEMO_VIEWPORT").as_deref() {
+            Ok("short") => [930., 580.],
+            Ok("wide") => [1920., 1080.],
+            _ => [1024., 640.],
+        }
     } else {
         [1170., 736.]
     };
@@ -1074,5 +1155,212 @@ mod tests {
         assert!(app.fade.is_none());
         app.cut(false);
         assert_eq!(app.local.programme, 0);
+    }
+
+    #[test]
+    fn cancelling_exit_from_camera_preserves_preroll_and_prepared_cards() {
+        use eframe::App;
+
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(930., 580.));
+        let step = |app: &mut Studio, mut input: RawInput| -> FullOutput {
+            input.screen_rect = Some(screen);
+            ctx.run(input, |ctx| {
+                app.update(ctx, &mut eframe::Frame::_new_kittest());
+            })
+        };
+        let close_input = || {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(ViewportEvent::Close);
+            input
+        };
+        let click = |app: &mut Studio, caption: &str| -> FullOutput {
+            for _ in 0..3 {
+                let _ = step(app, RawInput::default());
+            }
+            let out = step(app, RawInput::default());
+            let pos = out
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|shape| {
+                    let Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    (text.galley.text() == caption)
+                        .then(|| Rect::from_min_size(text.pos, text.galley.size()).center())
+                })
+                .unwrap_or_else(|| panic!("Missing button {caption}"));
+            let _ = step(
+                app,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            );
+            let _ = step(
+                app,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+            );
+            step(
+                app,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+
+        app.dirty = true;
+        app.camera = Some(camera::Camera::new(true));
+        app.camera.as_mut().unwrap().demo_cards();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .camera
+            .as_ref()
+            .is_some_and(|c| c.demo_ready() && c.has_prepared_cards())
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = step(&mut app, RawInput::default());
+        }
+        app.camera.as_mut().unwrap().close_cards();
+        app.camera.as_mut().unwrap().enable_test_preroll();
+        while !app.camera.as_ref().is_some_and(camera::Camera::has_preroll) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = step(&mut app, RawInput::default());
+        }
+
+        // Requesting close opens Dialog::Exit without dropping the camera first.
+        let out = step(&mut app, close_input());
+        assert!(
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.dialog, Some(Dialog::Exit)));
+        assert!(app.camera.is_some());
+        assert!(app.camera.as_ref().unwrap().has_preroll());
+        assert!(app.camera.as_ref().unwrap().has_prepared_cards());
+
+        // Cancelling keeps the camera session, pre-roll and prepared cards intact.
+        let _ = click(&mut app, "Cancel");
+        assert!(app.dialog.is_none());
+        assert!(!app.closing);
+        assert!(app.camera.is_some());
+        assert!(app.camera.as_ref().unwrap().has_preroll());
+        assert!(app.camera.as_ref().unwrap().has_prepared_cards());
+
+        // Buffered private pre-roll alone also guards window close; Escape cancels safely.
+        app.dirty = false;
+        app.log_dirty = false;
+        let out = step(&mut app, close_input());
+        assert!(
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.dialog, Some(Dialog::Exit)));
+        let _ = step(
+            &mut app,
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(app.dialog.is_none());
+        assert!(app.camera.is_some());
+        assert!(app.camera.as_ref().unwrap().has_preroll());
+        assert!(app.camera.as_ref().unwrap().has_prepared_cards());
+
+        // Confirming exit drops the camera and closes the viewport.
+        let _ = step(&mut app, close_input());
+        assert!(matches!(app.dialog, Some(Dialog::Exit)));
+        let out = click(&mut app, "Discard and exit");
+        assert!(app.closing);
+        assert!(app.camera.is_none());
+        assert!(
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::Close)
+        );
+    }
+
+    #[test]
+    fn closing_window_during_audio_preroll_cancels_close_without_stopping_session() {
+        use eframe::App;
+
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx);
+        app.dirty = true;
+        app.demo_levels();
+        app.audio
+            .session
+            .as_mut()
+            .unwrap()
+            .set_preroll(studio_audio::PreRoll::Seconds60)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app
+            .audio
+            .session
+            .as_ref()
+            .is_none_or(|s| s.status().preroll_frames == 0)
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(930., 580.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        let out = ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest());
+        });
+        assert!(
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.dialog, Some(Dialog::Audio)));
+        assert!(
+            app.audio
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.stopping() && s.status().preroll_frames > 0)
+        );
+        let _ = app.audio.session.as_mut().unwrap().stop();
     }
 }

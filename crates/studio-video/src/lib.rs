@@ -1,5 +1,7 @@
 //! Native camera and local movie capture. Media and permission prompts are
 //! controlled by the selected platform adapter, independently of OBS.
+mod card;
+pub use card::{CARD_SIZE, SceneCard};
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
@@ -19,6 +21,33 @@ mod portable;
 pub use portable::*;
 
 impl Session {
+    pub fn mix_status(&self) -> studio_audio::programme::Status {
+        self.mix.status()
+    }
+
+    /// Change the programme only in preview. The recording, backup and
+    /// broadcast share the same selection for the entire take.
+    pub fn set_mix(&mut self, mix: studio_audio::programme::Mix) -> Result<(), &'static str> {
+        if self.folder().is_some() || self.stopping() || self.status().finished() {
+            return Err("Select the programme mix before recording.");
+        }
+        self.mix.select(mix)
+    }
+
+    pub fn can_monitor(&self) -> bool {
+        !self.pattern && !self.stopping() && !self.status().finished() && self.mix_status().fresh()
+    }
+
+    pub fn monitor(
+        &self,
+        endpoint: studio_audio::headphones::Endpoint,
+    ) -> Result<studio_audio::headphones::Monitor, &'static str> {
+        if !self.can_monitor() {
+            return Err("Check a live mixer before starting headphones.");
+        }
+        self.mix.monitor(endpoint)
+    }
+
     pub fn restore_wait(&self) -> std::time::Duration {
         self.publisher_progress()
             .map_or(std::time::Duration::ZERO, |p| p.restore_wait())
@@ -28,6 +57,12 @@ impl Session {
         if let Some(p) = self.publisher_progress() {
             p.restore_video();
         }
+    }
+
+    pub fn stream_delivery(&self) -> studio_stream::Delivery {
+        self.publisher_progress()
+            .map(|p| p.delivery())
+            .unwrap_or_default()
     }
 
     pub fn stream_recoveries(&self) -> u32 {
@@ -197,10 +232,22 @@ impl CueLog {
 }
 
 impl Take {
-    fn mark(&mut self, title: &str, milliseconds: i64, frames: i64) -> Result<(), &'static str> {
-        let mut line =
-            json!({"title":title.trim(),"movie_ms":milliseconds,"frames_written":frames})
-                .to_string();
+    fn mark(
+        &mut self,
+        title: &str,
+        milliseconds: i64,
+        frames: i64,
+        pending: i64,
+        clock: Option<(u64, u32)>,
+    ) -> Result<(), &'static str> {
+        // Keep the audio position separate from asynchronous picture
+        // completion. A submitted picture is never evidence of a disk write.
+        let mut cue = json!({"title":title.trim(),"movie_ms":milliseconds,"frames_written":frames,"video_pending":pending});
+        if let Some((at, rate)) = clock {
+            cue["master_frame"] = json!(at);
+            cue["sample_rate"] = json!(rate);
+        }
+        let mut line = cue.to_string();
         line.push('\n');
         let mut result = Ok(());
         for log in &self.logs {
@@ -233,5 +280,230 @@ impl Session {
     }
     pub fn backup(&self) -> Option<studio_audio::BackupStatus> {
         self.progress()?.backup()
+    }
+}
+
+#[cfg(test)]
+mod programme_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use studio_audio::{Audience, ChannelRoute, PreRoll, Tracks, programme::Mix};
+
+    struct Local(PathBuf);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn samples(dir: &Path) -> Vec<i32> {
+        let bytes = fs::read(dir.join("Audio-001.wav")).unwrap();
+        let size = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        bytes[60..60 + size]
+            .chunks_exact(3)
+            .map(|b| i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8)
+            .collect()
+    }
+
+    // Optional independent decoder for this generated fixture only. It is
+    // never invoked by Studio. Check both published pilots after AAC delay.
+    #[cfg(target_os = "macos")]
+    fn verify_aac(path: &Path, master_frames: u64, gain: f64) {
+        let playback = readback(path, true).unwrap();
+        assert!(playback.peak.is_some_and(|peak| peak > 4000));
+        if std::env::var_os("STUDIO_TEST_DECODE_MIX").is_none() {
+            return;
+        }
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:a:0", "-t", "4", "-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        let frames = decoded.stdout.len() / 8;
+        assert!(
+            master_frames.abs_diff(frames as u64) <= 3072,
+            "Unexpected AAC duration, {frames} decoded, {master_frames} on master"
+        );
+        let mut pilot = [[(0., 0.); 2]; 2];
+        for (i, pair) in decoded
+            .stdout
+            .chunks_exact(8)
+            .skip(4800)
+            .take(96000)
+            .enumerate()
+        {
+            for (side, sample) in pair.chunks_exact(4).enumerate() {
+                let value = f64::from(f32::from_le_bytes(sample.try_into().unwrap()));
+                for (bin, hz) in [440., 880.].into_iter().enumerate() {
+                    let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / 48000.).sin_cos();
+                    pilot[side][bin].0 += value * sin;
+                    pilot[side][bin].1 += value * cos;
+                }
+            }
+        }
+        for side in pilot {
+            let [audience, main] = side.map(|(x, y)| x.hypot(y) / 48000.);
+            assert!(
+                (main - 0.04 / (1. + gain)).abs() < 0.005,
+                "Main pilot {main}"
+            );
+            let ratio = audience / main;
+            assert!((ratio - gain).abs() < 0.03, "Audience/main ratio {ratio}");
+            println!(
+                "{} · {frames} decoded frames · audience {:.2} dB",
+                path.file_name().unwrap().to_string_lossy(),
+                20. * ratio.log10()
+            );
+        }
+    }
+
+    fn wait(session: &Session, ready: impl Fn(&Session) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(14);
+        while !ready(session) {
+            let s = session.status();
+            assert!(s.error().is_none() && Instant::now() < deadline, "{s:?}");
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "requires a hardware H.264 encoder on macOS"
+    )]
+    fn rehearsal_shares_the_selected_master_clock_and_keeps_preview_private() {
+        let path = std::env::temp_dir().join(format!("studio-mix-check-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let local = Local(path);
+        let mut session = Session::open(Input::Pattern { tone: true }).unwrap();
+        wait(&session, |s| {
+            s.status().preview > 0 && s.mix_status().mix.is_some()
+        });
+        let mix = Mix {
+            route: ChannelRoute::Mono(2),
+            tracks: Tracks {
+                dry: [1, 2, 0, 0],
+                audience: Some(Audience {
+                    channel: 1,
+                    db: -12,
+                }),
+            },
+            preroll: PreRoll::Seconds15,
+        };
+        session.set_mix(mix).unwrap();
+        wait(&session, |s| {
+            !s.mix_status().pending && s.mix_status().preroll_frames >= 4800
+        });
+        assert!(!session.can_monitor());
+        assert_eq!(fs::read_dir(&local.0).unwrap().count(), 0);
+        session
+            .stream_and_record(&local.0, Stream::Rehearsal)
+            .unwrap();
+        assert!(session.set_mix(Mix::new(2).unwrap()).is_err());
+        wait(&session, |s| s.status().milliseconds >= 2300);
+        session.stop();
+        wait(&session, |s| s.status().finished());
+        assert_eq!(session.status().error(), None);
+        assert!(
+            matches!(session.stream_status(), Some(StreamStatus::Saved(n)) if n>0),
+            "{:?}",
+            session.stream_status()
+        );
+        let Some(MasterStatus::Saved(frames)) = session.master_status() else {
+            panic!("Missing WAV master")
+        };
+        let dir = session.folder().unwrap();
+        let s = session.mix_status();
+        assert_eq!(s.tracks.saved, 2);
+        assert!(!s.tracks.report_failed);
+        assert_eq!(s.preroll_saved, Some(true));
+        let private = samples(&dir.join("Pre-roll"));
+        assert_eq!(private.len() as u64, 2 * s.preroll_frames);
+        let master = samples(dir);
+        let left = samples(&dir.join("Dry channel 01"));
+        let right = samples(&dir.join("Dry channel 02"));
+        assert_eq!(left.len() as u64, frames);
+        assert_eq!(left.len(), right.len());
+        assert_ne!(left, right);
+        assert_eq!(master.len(), left.len() * 2);
+        #[cfg(target_os = "macos")]
+        assert_eq!(frames, session.status().frames as u64 * 1600);
+        let gain = 10f64.powf(-12. / 20.);
+        #[cfg(target_os = "macos")]
+        for file in ["Video.mp4", "Stream.mp4"] {
+            verify_aac(&dir.join(file), frames, gain);
+        }
+        for ((pair, l), r) in master.chunks_exact(2).zip(left).zip(right) {
+            assert_eq!(pair[0], pair[1]);
+            let expected = (f64::from(r) + gain * f64::from(l)) / (1. + gain);
+            assert!((f64::from(pair[0]) - expected).abs() <= 2.);
+        }
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("Channels.json")).unwrap()).unwrap();
+        assert_eq!(report["private_pre_roll"]["complete"], true);
+        assert_eq!(
+            report["private_pre_roll"]["expected_frames"],
+            s.preroll_frames
+        );
+        assert_eq!(report["pre_roll_frames"], 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a hardware H.264 encoder on macOS"]
+    fn local_movie_faults_leave_the_wav_and_rehearsal_running_until_stopped() {
+        const FAULTS: [&str; 4] = ["encoder-open", "writer-open", "encoder", "movie"];
+        let Ok(fault) = std::env::var("STUDIO_MOVIE_FAULT_CHILD") else {
+            // Give each generated session its own environment without changing
+            // a process-wide simulation flag under other tests.
+            for fault in FAULTS {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact",
+                        "programme_tests::local_movie_faults_leave_the_wav_and_rehearsal_running_until_stopped"])
+                    .env("STUDIO_MOVIE_FAULT_CHILD",fault)
+                    .env("STUDIO_TEST_DRIVE",fault)
+                    .status().unwrap();
+                assert!(result.success(), "Movie fault {fault}");
+            }
+            return;
+        };
+        assert!(FAULTS.contains(&fault.as_str()));
+        let path = std::env::temp_dir().join(format!("studio-movie-fault-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let local = Local(path);
+        let mut session = Session::open(Input::Pattern { tone: true }).unwrap();
+        wait(&session, |s| {
+            s.status().preview > 0 && s.mix_status().mix.is_some()
+        });
+        session
+            .stream_and_record(&local.0, Stream::Rehearsal)
+            .unwrap();
+        wait(&session, |s| {
+            s.status().movie_error().is_some() && s.status().milliseconds >= 250
+        });
+        let broken = session.status();
+        assert!(broken.active() && broken.error().is_none());
+        assert_eq!(broken.frames == 0, fault.ends_with("-open"));
+        let before = session.wav_frames();
+        session.mark("After the local video fault").unwrap();
+        wait(&session, |s| s.status().milliseconds >= 2700);
+        assert!(session.wav_frames() > before);
+        assert_eq!(session.status().frames, broken.frames);
+        session.stop();
+        assert!(session.stopping());
+        wait(&session, |s| s.status().finished());
+        assert_eq!(session.status().error(), broken.movie_error());
+        assert!(!session.cue_error());
+        assert!(matches!(session.master_status(),Some(MasterStatus::Saved(n)) if n>=129600));
+        assert!(
+            matches!(session.stream_status(),Some(StreamStatus::Saved(n)) if n>0),
+            "{fault}, {:?}",
+            session.stream_status()
+        );
+        let received = readback(&session.folder().unwrap().join("Stream.mp4"), true).unwrap();
+        assert!(received.peak.is_some_and(|level| level > 4000));
     }
 }

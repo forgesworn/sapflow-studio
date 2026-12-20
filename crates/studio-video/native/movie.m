@@ -39,6 +39,33 @@ VTCompressionSessionRef SFEncoder(void) {
     return encoder;
 }
 
+// Both paths settle on the movie queue. A synchronous error can arrive
+// after VideoToolbox has already dispatched its callback to that queue.
+static BOOL settleMovieFrame(NSInteger *pending, BOOL *settled) {
+    if (*settled)
+        return NO;
+    *settled = YES;
+    --*pending;
+    return YES;
+}
+
+static BOOL movieEncoderStalled(NSInteger pending, CMTime submitted, CMTime pts) {
+    return pending >= 16 && CMTIME_IS_NUMERIC(submitted) &&
+           CMTimeCompare(CMTimeSubtract(pts, submitted), CMTimeMake(1, 1)) >= 0;
+}
+
+bool sf_movie_flight_selftest(void) {
+    NSInteger pending = 2;
+    BOOL failed = NO, successful = NO;
+    if (!settleMovieFrame(&pending, &failed) || settleMovieFrame(&pending, &failed) ||
+        pending != 1 || !settleMovieFrame(&pending, &successful) || pending != 0)
+        return false;
+    CMTime submitted = CMTimeMake(15, 30);
+    return !movieEncoderStalled(16, submitted, CMTimeMake(44, 30)) &&
+           !movieEncoderStalled(15, submitted, CMTimeMake(45, 30)) &&
+           movieEncoderStalled(16, submitted, CMTimeMake(45, 30));
+}
+
 // Hardware H.264 samples pass through the writer unchanged. Its audio input
 // converts PCM to AAC. Both tracks retain the source session's clock.
 @implementation SFMovie {
@@ -47,29 +74,35 @@ VTCompressionSessionRef SFEncoder(void) {
     AVAssetWriter *_writer;
     AVAssetWriterInput *_picture, *_sound;
     SFLowerThird *_lowerThird;
+    SFTitleTally *_titleTally;
+    id _programmeCard; // ARC retains the immutable CVPixelBuffer.
     NSMutableArray *_pendingAudio;
     int64_t _pendingAudioSamples;
-    CMTime _lastVideo, _lastAudio;
+    CMTime _lastVideo, _lastAudio, _lastSubmission;
     NSInteger _inFlight;
-    BOOL _withAudio, _encoded;
+    BOOL _withAudio, _encoded, _encoderFailed;
 }
 
-- (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue {
+- (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue
+         openingFault:(SFProblem)fault {
     if (!(self = [super init]))
         return nil;
     _queue = queue;
     _withAudio = audio;
     _pendingAudio = [NSMutableArray array];
-    _origin = _lastVideo = _lastAudio = kCMTimeInvalid;
-    _problem = SFHardware;
-    _encoder = SFEncoder();
-    if (!_encoder)
+    _origin = _lastVideo = _lastAudio = _lastSubmission = kCMTimeInvalid;
+    _encoder = fault == SFHardware ? NULL : SFEncoder();
+    if (!_encoder) {
+        [self encoderFailed:SFHardware];
         return self;
+    }
     _hardware = YES;
-    _problem = SFWrite;
-    _writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
-    if (!_writer)
+    if (fault != SFWrite)
+        _writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
+    if (!_writer) {
+        [self movieFailed:SFWrite];
         return self;
+    }
     _writer.movieFragmentInterval = CMTimeMake(2, 1);
     _problem = SFOK;
     return self;
@@ -77,10 +110,23 @@ VTCompressionSessionRef SFEncoder(void) {
 
 // A local file fault must not end a healthy WAV or server broadcast.
 - (void)movieFailed:(SFProblem)problem {
-    if (_withAudio)
-        _movieIssue = 1;
-    else
+    if (_withAudio) {
+        if (!_movieIssue)
+            _movieIssue = 1;
+    } else {
         _problem = problem;
+    }
+}
+
+// Later callbacks from this encoder may depend on an unavailable picture.
+// A rehearsal can use the relay's separate encoder from its next keyframe.
+// The WAV and the public encoder keep receiving the original sample clock.
+- (void)encoderFailed:(SFProblem)problem {
+    _encoderFailed = YES;
+    if (!_withAudio)
+        _problem = problem;
+    else if (!_movieIssue)
+        _movieIssue = 4;
 }
 
 - (void)start:(CMSampleBufferRef)sample {
@@ -117,20 +163,31 @@ VTCompressionSessionRef SFEncoder(void) {
     [_writer startSessionAtSourceTime:_origin];
 }
 
-- (void)setTitle:(NSString *)title detail:(NSString *)detail {
-    if (_problem)
-        return;
-    BOOL hasTitle =
-        title && [title stringByTrimmingCharactersInSet:
-                            NSCharacterSet.whitespaceAndNewlineCharacterSet]
-                     .length > 0;
-    if (!hasTitle) {
-        [_lowerThird clear];
+- (void)endTitle {
+    [_titleTally update:SFTitleEnded];
+    _titleTally = nil;
+    [_lowerThird clear];
+}
+
+- (void)setSceneCard:(id)card {
+    // Never restore an old artist name on a later camera cut.
+    if (card)
+        [self endTitle];
+    _programmeCard = card;
+}
+
+- (void)setTitle:(NSString *)title detail:(NSString *)detail fade:(BOOL)fade
+           tally:(SFTitleTally *)tally {
+    if (_problem || _programmeCard || !title.length) {
+        [self endTitle];
+        [tally update:SFTitleEnded];
         return;
     }
+    [_titleTally update:SFTitleEnded];
+    _titleTally = tally;
     if (!_lowerThird)
         _lowerThird = [[SFLowerThird alloc] initWithQueue:_queue];
-    [_lowerThird setTitle:title detail:detail];
+    [_lowerThird setTitle:title detail:detail fade:fade];
 }
 
 - (void)finishMaster:(BOOL)clean {
@@ -142,6 +199,7 @@ VTCompressionSessionRef SFEncoder(void) {
 
 - (void)dealloc {
     [self finishMaster:NO];
+    [self endTitle];
     [_lowerThird invalidate];
 }
 
@@ -179,7 +237,8 @@ VTCompressionSessionRef SFEncoder(void) {
 }
 
 - (void)appendAudio:(CMSampleBufferRef)sample {
-    [_relay offer:sample audio:YES origin:_origin];
+    if (!_relay.adaptive)
+        [_relay offer:sample audio:YES origin:_origin];
     if (_problem || _movieIssue)
         return;
     if (!_sound.readyForMoreMediaData) {
@@ -202,6 +261,10 @@ VTCompressionSessionRef SFEncoder(void) {
     }
 }
 
+- (int64_t)videoPending {
+    return _inFlight;
+}
+
 - (void)audio:(CMSampleBufferRef)sample {
     if (!_withAudio || _problem)
         return;
@@ -220,8 +283,13 @@ VTCompressionSessionRef SFEncoder(void) {
     }
     _lastAudio = pts;
     CMTime audioElapsed = CMTimeSubtract(pts, _origin);
+    _masterFrame = CMTimeConvertScale(audioElapsed, 48000, kCMTimeRoundingMethod_Default).value;
     _milliseconds = CMTimeConvertScale(audioElapsed, 1000, kCMTimeRoundingMethod_Default).value;
     [self savePCM:sample];
+    // The public encoder and optional SRT copy must never wait for the
+    // first local video callback. Ordered delivery is handled downstream.
+    if (_relay.adaptive)
+        [_relay offer:sample audio:YES origin:_origin];
     if (!_encoded && !_movieIssue) {
         int64_t samples = CMSampleBufferGetNumSamples(sample);
         if (_pendingAudio.count >= 1024 || _pendingAudioSamples + samples > 48000 * 2) {
@@ -283,12 +351,20 @@ VTCompressionSessionRef SFEncoder(void) {
             _origin = pts;
     }
     _lastVideo = pts;
-    BOOL localPaused = _movieIssue && (!_relay || _relay.adaptive);
+    if (!_encoderFailed && ((_simulateEncoderFailure && _milliseconds >= 1000) ||
+                            movieEncoderStalled(_inFlight, _lastSubmission, pts)))
+        [self encoderFailed:SFHardware];
+    BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive));
     BOOL localEncode = !localPaused && _inFlight < 16 && !_simulateBusy;
-    BOOL relayEncode = _relay.adaptive;
+    BOOL relayEncode = _relay && (_relay.adaptive || _encoderFailed);
     CVPixelBufferRef composited =
-        (localEncode || relayEncode) ? [_lowerThird composite:pixel] : NULL;
-    CVPixelBufferRef programme = composited ? composited : pixel;
+        !_programmeCard && (localEncode || relayEncode) ? [_lowerThird composite:pixel at:pts] : NULL;
+    if (_titleTally && (localEncode || relayEncode)) {
+        SFTitleState state = _lowerThird.fading ? SFTitleFading : SFTitleApplied;
+        [_titleTally update:composited ? state : SFTitleBypassed];
+    }
+    CVPixelBufferRef programme = _programmeCard ? (__bridge CVPixelBufferRef)_programmeCard
+                                               : (composited ? composited : pixel);
     if (relayEncode)
         [_relay video:programme time:pts duration:duration origin:_origin];
     if (localPaused) {
@@ -308,17 +384,19 @@ VTCompressionSessionRef SFEncoder(void) {
         return;
     }
     _inFlight++;
+    _lastSubmission = pts;
+    __block BOOL settled = NO;
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
         _encoder, programme, pts, duration, NULL, NULL,
         ^(OSStatus code, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
             if (sample)
                 CFRetain(sample);
             dispatch_async(self->_queue, ^{
-                self->_inFlight--;
-                if (code || !sample || (flags & kVTEncodeInfo_FrameDropped)) {
-                    self->_problem = SFOverrun;
-                } else if (!self->_problem) {
-                    [self encoded:sample];
+                if (settleMovieFrame(&self->_inFlight, &settled)) {
+                    if (code || !sample || (flags & kVTEncodeInfo_FrameDropped))
+                        [self encoderFailed:SFOverrun];
+                    else if (!self->_problem && !self->_encoderFailed)
+                        [self encoded:sample];
                 }
                 if (sample)
                     CFRelease(sample);
@@ -326,23 +404,26 @@ VTCompressionSessionRef SFEncoder(void) {
         });
     if (composited)
         CVPixelBufferRelease(composited);
-    if (result) {
-        _inFlight--;
-        _problem = SFHardware;
-    }
+    if (result && settleMovieFrame(&_inFlight, &settled))
+        [self encoderFailed:SFHardware];
 }
 
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done {
     if (_encoder) {
         if (VTCompressionSessionCompleteFrames(_encoder, kCMTimeInvalid) && !_problem)
-            _problem = SFHardware;
+            [self encoderFailed:SFHardware];
         VTCompressionSessionInvalidate(_encoder);
         CFRelease(_encoder);
         _encoder = NULL;
     }
     // Output callbacks have queued all remaining samples ahead of this block.
     dispatch_async(_queue, ^{
-        [self->_relay finish:clean && !self->_problem && !self->_inFlight];
+        if (self->_inFlight && !self->_problem)
+            [self encoderFailed:SFHardware];
+        if (self->_movieIssue)
+            [self drainPendingAudio];
+        [self->_relay finish:clean && !self->_problem];
+        [self endTitle];
         [self->_lowerThird invalidate];
         self->_lowerThird = nil;
         if (!self->_problem && !self->_movieIssue &&

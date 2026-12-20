@@ -354,6 +354,9 @@ impl Audio {
             backup::show(ui, b, s.stopping());
             ui.separator();
         }
+        if !status.done && status.drive.overflow && alerts::drive(ui, status.drive) {
+            return true;
+        }
         if s.stopping() {
             ui.label("Saving audio. Keep the drives connected.");
             return true;
@@ -364,11 +367,7 @@ impl Audio {
         if status.audience_error {
             ui.colored_label(GOLD, "Check audience mic");
         }
-        if !status.done
-            && !status.primary_failed
-            && (!stalled || status.drive.overflow)
-            && alerts::drive(ui, status.drive)
-        {
+        if !status.done && !status.primary_failed && !stalled && alerts::drive(ui, status.drive) {
             return true;
         }
         !status.done
@@ -826,7 +825,12 @@ impl Studio {
                         a.load();
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel = if status.preroll_frames > 0 {
+                    "Discard pre-roll"
+                } else {
+                    "Cancel"
+                };
+                if ui.button(cancel).clicked() {
                     dismiss = true;
                 }
             });
@@ -863,6 +867,7 @@ impl Studio {
                 .record_with_backup(dir, self.audio.backup.folder.clone())
             {
                 Ok(()) => {
+                    self.audio.headphones.clear_consent();
                     self.notice = "Starting local audio. Press M to add cues to this take.".into()
                 }
                 Err(e) => {
@@ -870,7 +875,14 @@ impl Studio {
                     self.dialog = Some(Dialog::Audio);
                 }
             }
-        } else if dismiss || response.should_close() {
+        } else if dismiss
+            || (response.should_close()
+                && !self
+                    .audio
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| !s.armed() && s.status().preroll_frames > 0))
+        {
             self.audio.channels = tracks::Selection::default();
             self.audio.headphones.reset();
             self.audio.backup = Default::default();
@@ -1051,6 +1063,34 @@ mod tests {
         desk.dialog = None;
         wait(&desk, |s| s.frames > 0);
         frame(&ctx, &mut desk, vec![]);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(930., 580.));
+        let paint = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| desk.update(ctx, &mut eframe::Frame::_new_kittest()),
+        );
+        let action = |name: &str| {
+            paint
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let Shape::Text(text) = &shape.shape
+                        && text.galley.text() == name
+                    {
+                        let bounds = text.visual_bounding_rect();
+                        assert!(
+                            screen.intersect(shape.clip_rect).contains_rect(bounds),
+                            "Clipped {name}"
+                        );
+                        return Some(bounds);
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("Missing {name}"))
+        };
+        assert!(action("Stop WAV…").top() > action("Fade    350 ms").bottom());
         desk.cue = "Headliner".into();
         frame(
             &ctx,
@@ -1073,6 +1113,50 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("Cues.jsonl")).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(log.contains("Headliner") && log.contains("Doors open") && log.contains("stop"));
+    }
+
+    #[test]
+    fn escape_and_backdrop_do_not_discard_a_buffered_performance() {
+        let ctx = Context::default();
+        let mut desk = Studio::new(&ctx);
+        desk.demo_levels();
+        desk.audio.preroll = PreRoll::Seconds15;
+        desk.audio
+            .session
+            .as_mut()
+            .unwrap()
+            .set_preroll(PreRoll::Seconds15)
+            .unwrap();
+        wait(&desk, |s| s.preroll_frames > 0);
+        frame(&ctx, &mut desk, vec![]);
+        frame(
+            &ctx,
+            &mut desk,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(matches!(desk.dialog, Some(Dialog::Audio)));
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut desk,
+                vec![Event::PointerButton {
+                    pos: pos2(3., 3.),
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(matches!(desk.dialog, Some(Dialog::Audio)));
+        let s = desk.audio.session.as_mut().unwrap();
+        assert!(!s.stopping() && s.status().preroll_frames > 0);
+        s.stop().unwrap();
     }
 
     #[test]

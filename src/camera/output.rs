@@ -17,6 +17,7 @@ pub(super) struct ServerForm {
     pub(super) checking: Option<JoinHandle<Check>>,
     pub(super) checked: Option<(Instant, Check)>,
     pub(super) preferred: Option<PathBuf>,
+    pub(super) prepare_error: Option<&'static str>,
 }
 
 impl Default for ServerForm {
@@ -33,6 +34,7 @@ impl Default for ServerForm {
             checking: None,
             checked: None,
             preferred: None,
+            prepare_error: None,
         }
     }
 }
@@ -60,6 +62,12 @@ impl ServerForm {
         Viewer::parse(&self.viewer).map(Some)
     }
 
+    fn target_error(&self, target: &Result<Stream, &'static str>) -> Option<&'static str> {
+        (!self.key.is_empty() && (self.local || Endpoint::parse(&self.address).is_ok()))
+            .then(|| target.as_ref().err().copied())
+            .flatten()
+    }
+
     pub(super) fn connection(&self) -> (Color32, &'static str) {
         if self.local {
             return (DIM, "Local server · publishing untested");
@@ -76,6 +84,7 @@ impl ServerForm {
 
     fn forget_key(&mut self, ctx: &Context) {
         self.key.clear();
+        self.prepare_error = None;
         self.extra.clear(ctx);
         self.import_message = None;
         self.audio_fallback = false;
@@ -95,6 +104,7 @@ impl ServerForm {
                     .hint_text("rtmps://host/live")
                     .desired_width(ui.available_width()),
             )
+            .spoken("RTMPS server address")
             .changed();
         if changed {
             self.checked = None;
@@ -147,8 +157,19 @@ impl ServerForm {
         cancel: &mut bool,
     ) -> Option<PathBuf> {
         ui.heading("Stream setup");
+        let footer =
+            228. + if self.target_error(&self.target()).is_some() {
+                48.
+            } else {
+                0.
+            } + if self.prepare_error.is_some() {
+                24.
+            } else {
+                0.
+            };
         ScrollArea::vertical()
-            .max_height((ui.ctx().content_rect().height() - 176.).max(160.))
+            .id_salt("studio-output-fields")
+            .max_height((ui.ctx().content_rect().height() - footer).max(120.))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.add_space(4.);
@@ -173,6 +194,7 @@ impl ServerForm {
                                     .desired_width(65.)
                                     .hint_text("Port"),
                             )
+                            .spoken("Local server port")
                             .changed()
                         {
                             self.forget_key(ui.ctx());
@@ -213,7 +235,8 @@ impl ServerForm {
                         .id(Id::new("studio-output-key"))
                         .password(true)
                         .desired_width(ui.available_width()),
-                );
+                )
+                .spoken("Stream key");
                 ui.colored_label(DIM, "Use your OBS server and key. Studio won’t save them.");
                 if audio {
                     ui.separator();
@@ -230,7 +253,8 @@ impl ServerForm {
                             .id(Id::new("studio-output-viewer"))
                             .hint_text("https://host/live/event/index.m3u8")
                             .desired_width(ui.available_width()),
-                    );
+                    )
+                    .spoken("Audience sound check URL");
                     match self.listener() {
                         Err(reason) => ui.colored_label(GOLD, reason),
                         Ok(Some(viewer)) if viewer.is_public_programme() => ui.colored_label(
@@ -251,14 +275,15 @@ impl ServerForm {
                 }
             });
         let target = self.target();
-        if !self.key.is_empty()
-            && (self.local || Endpoint::parse(&self.address).is_ok())
-            && let Err(reason) = target.as_ref()
-        {
-            ui.colored_label(GOLD, *reason);
+        if let Some(reason) = self.target_error(&target) {
+            ui.colored_label(GOLD, reason);
         }
         ui.separator();
-        ui.label("Next, check your recording folders with a temporary file. You’ll confirm before sending.");
+        if let Some(reason) = self.prepare_error {
+            ui.colored_label(GOLD, reason);
+        } else {
+            ui.label("Next, check your recording folders with a temporary file. You’ll confirm before sending.");
+        }
         let mut folder = None;
         ui.horizontal(|ui| {
             let label = if self.preferred.is_some() {
@@ -290,20 +315,29 @@ impl ServerForm {
 
 impl Camera {
     pub(super) fn server_dialog(&mut self, ctx: &Context) {
-        let Some(form) = &mut self.server else { return };
         let ready = self.frame.is_some()
+            && self.camera_ready()
             && !self.status.finished()
-            && self.last_image.elapsed() < Duration::from_secs(1);
+            && self.last_image.elapsed() < Duration::from_secs(1)
+            && soundcheck::programme_ready(
+                self.status.has_audio(),
+                self.session
+                    .as_ref()
+                    .map(Session::mix_status)
+                    .unwrap_or_default(),
+            );
+        let Some(form) = &mut self.server else { return };
         let mut cancel = false;
         let modal = Modal::new(Id::new("studio-output"))
             .frame(Frame::popup(&ctx.style()).inner_margin(18))
             .show(ctx, |ui| {
-                ui.set_width(420.);
+                ui.set_width((ctx.content_rect().width() - 56.).clamp(320., 420.));
                 form.edit(ui, ready, self.status.has_audio(), &mut cancel)
             });
         if cancel || modal.should_close() || self.status.finished() {
             self.cancel_server(ctx);
         } else if let Some(folder) = modal.inner {
+            form.prepare_error = None;
             self.gig = Some(gig::Gig::for_folder(
                 folder,
                 self.backup.folder.as_ref(),
@@ -323,7 +357,6 @@ impl Camera {
         let target = form
             .target()
             .and_then(|stream| Ok((stream, form.listener()?)));
-        self.cancel_server(ctx);
         match target {
             Ok((stream, viewer)) => {
                 let destination = match &stream {
@@ -331,6 +364,20 @@ impl Camera {
                     _ => "local server".into(),
                 };
                 self.start_take(parent, Some(stream));
+                if self.message.is_some()
+                    && !self.has_take()
+                    && self.session.as_ref().is_some_and(|s| {
+                        s.stream_status().is_none() && !s.stopping() && !s.status().finished()
+                    })
+                {
+                    // Local preparation failed before any publisher existed.
+                    // Keep the still-open, masked form only. A retry must
+                    // pass a fresh drive check and explicit confirmation.
+                    let form = self.server.as_mut().unwrap();
+                    form.preferred = Some(parent.to_owned());
+                    form.prepare_error = self.message.take();
+                    return;
+                }
                 if self.message.is_none() {
                     self.destination = Some(destination);
                     self.viewer = viewer;
@@ -338,12 +385,367 @@ impl Camera {
             }
             Err(e) => self.message = Some(e),
         }
+        // A sender's eventual result (including authentication failure)
+        // never returns credentials to setup.
+        self.cancel_server(ctx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SECOND_SECRET: &str = "srtpassphrase12345";
+
+    fn paint_output(
+        ctx: &Context,
+        desk: &mut Camera,
+        screen: Rect,
+        events: Vec<Event>,
+        secrets: &[&str],
+    ) -> (Vec<(String, Rect)>, accesskit::TreeUpdate) {
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| assert!(!desk.update(ctx)),
+        );
+        let tree = output
+            .platform_output
+            .accesskit_update
+            .expect("The desktop must emit AccessKit updates");
+        let dump = format!("{tree:?}");
+        for &secret in secrets {
+            assert!(!dump.contains(secret), "AccessKit leaked secret");
+        }
+        let labels = output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| {
+                let epaint::Shape::Text(text) = shape.shape else {
+                    return None;
+                };
+                let label = text.galley.text();
+                for &secret in secrets {
+                    assert!(!label.contains(secret), "Painted text leaked secret");
+                }
+                let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                (screen.contains_rect(bounds) && shape.clip_rect.contains_rect(bounds))
+                    .then(|| (label.to_owned(), bounds))
+            })
+            .collect();
+        (labels, tree)
+    }
+
+    #[test]
+    fn accesskit_server_controls_keep_the_stream_key_private() {
+        use crate::accesskit_tests::{
+            SAMPLE, button, checkbox, control, field, password, password_secret, render,
+        };
+
+        let mut empty = ServerForm::default();
+        let empty_tree = render(|ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                assert!(empty.edit(ui, false, true, &mut false).is_none());
+            });
+        });
+        control(
+            &empty_tree,
+            accesskit::Role::TextInput,
+            "RTMPS server address",
+        );
+        control(&empty_tree, accesskit::Role::PasswordInput, "Stream key");
+        control(
+            &empty_tree,
+            accesskit::Role::TextInput,
+            "Audience sound check URL",
+        );
+        button(&empty_tree, "Check connection", false);
+        button(&empty_tree, "Import V4V event…", true);
+        button(&empty_tree, "Choose folder…", false);
+        button(&empty_tree, "Cancel", true);
+
+        let mut form = ServerForm {
+            extra: connections::Extra::enabled_for_test(
+                "127.0.0.1:9000",
+                "live/backup",
+                SECOND_SECRET,
+            ),
+            key: SAMPLE.into(),
+            address: "rtmps://example.invalid/live".into(),
+            viewer: "https://example.invalid/live/show/index.m3u8".into(),
+            ..Default::default()
+        };
+        for local in [false, true] {
+            form.local = local;
+            let tree = render(|ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    assert!(form.edit(ui, false, true, &mut false).is_none());
+                });
+            });
+            if local {
+                field(&tree, "Local server port", &form.port);
+            } else {
+                field(&tree, "RTMPS server address", &form.address);
+                button(&tree, "Check connection", true);
+                button(&tree, "Import V4V event…", true);
+            }
+            checkbox(&tree, "Switch to audio only if the link struggles", false);
+            field(&tree, "Audience sound check URL", &form.viewer);
+            checkbox(&tree, "Also send audio to a separate SRT receiver", true);
+            field(
+                &tree,
+                "Secondary receiver IP address and port",
+                "127.0.0.1:9000",
+            );
+            field(&tree, "Public SRT stream path", "live/backup");
+            password(&tree, "Stream key");
+            password_secret(&tree, "SRT passphrase", SECOND_SECRET);
+            button(&tree, "Choose folder…", false);
+            button(&tree, "Cancel", true);
+            assert!(form.checking.is_none());
+        }
+    }
+
+    #[test]
+    fn short_desk_keeps_output_footer_and_errors_accessible_with_audio() {
+        use crate::accesskit_tests::{
+            MIN_VIEWPORT, SAMPLE, button, control, password, password_secret, within,
+        };
+
+        let ctx = Context::default();
+        let _style = Studio::new(&ctx);
+        ctx.enable_accesskit();
+        let screen = Rect::from_min_size(Pos2::ZERO, MIN_VIEWPORT);
+        let mut desk = Camera::new(true);
+        let timeout = Instant::now() + Duration::from_secs(8);
+        while !desk.demo_ready()
+            || !soundcheck::programme_ready(
+                desk.status.has_audio(),
+                desk.session
+                    .as_ref()
+                    .map(Session::mix_status)
+                    .unwrap_or_default(),
+            )
+        {
+            assert!(Instant::now() < timeout);
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = paint_output(&ctx, &mut desk, screen, vec![], &[]);
+        }
+        assert!(desk.status.has_audio());
+
+        let path_error = "Use a different event path for the secondary receiver.";
+        let next_step = "Next, check your recording folders with a temporary file. You’ll confirm before sending.";
+        desk.server = Some(ServerForm {
+            extra: connections::Extra::enabled_for_test(
+                "127.0.0.1:9000",
+                "live/event-backup",
+                SECOND_SECRET,
+            ),
+            import_message: Some("Check both addresses against the event before entering a key."),
+            key: "event-backup".into(),
+            viewer: "http://example.invalid/live/show/index.m3u8".into(),
+            address: "rtmps://example.invalid/live".into(),
+            checked: Some((
+                Instant::now(),
+                Err("Could not reach the server. Check the address and try again."),
+            )),
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            let _ = paint_output(&ctx, &mut desk, screen, vec![], &[SECOND_SECRET]);
+        }
+        let (labels, tree) = paint_output(&ctx, &mut desk, screen, vec![], &[SECOND_SECRET]);
+        for expected in [
+            "Stream setup",
+            path_error,
+            next_step,
+            "Choose folder…",
+            "Cancel",
+        ] {
+            assert!(
+                labels.iter().any(|(text, _)| text == expected),
+                "{expected} clipped or missing at minimum viewport: {labels:?}"
+            );
+        }
+        let key_mask = "•".repeat("event-backup".chars().count());
+        let key_node = control(&tree, accesskit::Role::PasswordInput, "Stream key");
+        assert_eq!(key_node.value(), Some(key_mask.as_str()));
+        let key_runs: String = tree
+            .nodes
+            .iter()
+            .filter(|(id, child)| {
+                key_node.children().contains(id) && child.role() == accesskit::Role::TextRun
+            })
+            .filter_map(|(_, child)| child.value())
+            .collect();
+        assert_eq!(key_runs, key_mask);
+        password_secret(&tree, "SRT passphrase", SECOND_SECRET);
+        within(
+            button(&tree, "Choose folder…", false),
+            MIN_VIEWPORT,
+            "Choose folder…",
+        );
+        within(button(&tree, "Cancel", true), MIN_VIEWPORT, "Cancel");
+
+        let prepare_error = "Choose a backup folder on a different drive from the main recording.";
+        let form = desk.server.as_mut().unwrap();
+        form.preferred = Some(std::env::temp_dir());
+        form.prepare_error = Some(prepare_error);
+        for _ in 0..2 {
+            let _ = paint_output(&ctx, &mut desk, screen, vec![], &[SECOND_SECRET]);
+        }
+        let (labels, tree) = paint_output(&ctx, &mut desk, screen, vec![], &[SECOND_SECRET]);
+        for expected in [path_error, prepare_error, "Review gig check", "Cancel"] {
+            assert!(
+                labels.iter().any(|(text, _)| text == expected),
+                "{expected} clipped or missing with both errors: {labels:?}"
+            );
+        }
+        within(
+            button(&tree, "Review gig check", false),
+            MIN_VIEWPORT,
+            "Review gig check",
+        );
+        within(button(&tree, "Cancel", true), MIN_VIEWPORT, "Cancel");
+
+        let form = desk.server.as_mut().unwrap();
+        form.key = SAMPLE.into();
+        form.viewer = "https://example.invalid/live/show/index.m3u8".into();
+        assert!(form.target().is_ok(), "{:?}", form.target().err());
+        assert!(form.listener().is_ok());
+        for _ in 0..2 {
+            let _ = paint_output(&ctx, &mut desk, screen, vec![], &[SAMPLE, SECOND_SECRET]);
+        }
+        let (labels, tree) =
+            paint_output(&ctx, &mut desk, screen, vec![], &[SAMPLE, SECOND_SECRET]);
+        password(&tree, "Stream key");
+        password_secret(&tree, "SRT passphrase", SECOND_SECRET);
+        within(
+            button(&tree, "Review gig check", true),
+            MIN_VIEWPORT,
+            "Review gig check",
+        );
+        within(button(&tree, "Cancel", true), MIN_VIEWPORT, "Cancel");
+
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                Id::new("studio-output-key"),
+                text_edit::TextEditState::default(),
+            );
+            data.insert_temp(
+                Id::new("studio-output-viewer"),
+                text_edit::TextEditState::default(),
+            );
+            data.insert_temp(
+                Id::new(connections::PASSWORD),
+                text_edit::TextEditState::default(),
+            );
+        });
+        let cancel_pos = labels
+            .iter()
+            .rev()
+            .find(|(text, _)| text == "Cancel")
+            .expect("Cancel visible at minimum viewport")
+            .1
+            .center();
+        let _ = paint_output(
+            &ctx,
+            &mut desk,
+            screen,
+            vec![Event::PointerMoved(cancel_pos)],
+            &[SAMPLE, SECOND_SECRET],
+        );
+        for pressed in [true, false] {
+            let _ = paint_output(
+                &ctx,
+                &mut desk,
+                screen,
+                vec![Event::PointerButton {
+                    pos: cancel_pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                &[SAMPLE, SECOND_SECRET],
+            );
+        }
+        assert!(desk.server.is_none());
+        assert!(!desk.has_take() && !desk.busy());
+        for id in [
+            Id::new("studio-output-key"),
+            Id::new("studio-output-viewer"),
+            Id::new(connections::PASSWORD),
+        ] {
+            assert!(
+                ctx.data_mut(|d| d.get_temp::<text_edit::TextEditState>(id))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn only_preparation_failure_keeps_the_current_masked_form_for_retry() {
+        use crate::accesskit_tests::MIN_VIEWPORT;
+
+        let ctx = Context::default();
+        let _style = Studio::new(&ctx);
+        ctx.enable_accesskit();
+        let screen = Rect::from_min_size(Pos2::ZERO, MIN_VIEWPORT);
+        let mut desk = Camera::new(true);
+        let timeout = Instant::now() + Duration::from_secs(8);
+        while !desk.demo_ready()
+            || !soundcheck::programme_ready(
+                desk.status.has_audio(),
+                desk.session
+                    .as_ref()
+                    .map(Session::mix_status)
+                    .unwrap_or_default(),
+            )
+        {
+            assert!(Instant::now() < timeout);
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = paint_output(&ctx, &mut desk, screen, vec![], &[]);
+        }
+        let invalid = std::env::current_exe().unwrap();
+        desk.server = Some(ServerForm {
+            local: true,
+            key: "private-demo-key".into(),
+            ..Default::default()
+        });
+        desk.send_confirmed(&ctx, &invalid);
+        let form = desk.server.as_ref().unwrap();
+        assert!(form.prepare_error.is_some());
+        assert_eq!(form.key, "private-demo-key");
+        assert_eq!(form.preferred.as_ref(), Some(&invalid));
+        assert!(!desk.has_take() && desk.destination.is_none());
+        assert!(desk.session.as_ref().unwrap().stream_status().is_none());
+        for _ in 0..2 {
+            let _ = paint_output(&ctx, &mut desk, screen, vec![], &["private-demo-key"]);
+        }
+        let (labels, _) = paint_output(&ctx, &mut desk, screen, vec![], &["private-demo-key"]);
+        for expected in ["Review gig check", "Cancel"] {
+            assert!(
+                labels.iter().any(|(text, _)| text == expected),
+                "{expected} clipped after preparation failure: {labels:?}"
+            );
+        }
+        desk.cancel_server(&ctx);
+        assert!(desk.server.is_none());
+        assert!(
+            ctx.data_mut(|d| d.get_temp::<text_edit::TextEditState>(Id::new("studio-output-key")))
+                .is_none()
+        );
+        desk.server = Some(ServerForm {
+            key: "private-demo-key".into(),
+            ..Default::default()
+        });
+        desk.send_confirmed(&ctx, &invalid);
+        assert!(desk.server.is_none() && desk.message.is_some());
+        assert!(!desk.has_take());
+    }
 
     #[test]
     fn setup_separates_a_recent_connection_check_from_permission_to_publish() {

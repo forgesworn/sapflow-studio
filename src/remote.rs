@@ -43,6 +43,35 @@ impl Remote {
         };
     }
 
+    fn poll_step(
+        &mut self,
+        can_mark: bool,
+        confirm: bool,
+        now: Instant,
+        poll: impl FnOnce(&mut Self) -> Option<Result<[bool; 4], &'static str>>,
+    ) -> [bool; 4] {
+        if !can_mark {
+            self.disarm(None);
+            return [false; 4];
+        }
+        let Some(result) = poll(self) else {
+            return [false; 4];
+        };
+        let presses = match result {
+            Ok(presses) => presses,
+            Err(reason) => {
+                self.disarm(Some(reason));
+                return [false; 4];
+            }
+        };
+        if confirm {
+            // Drain native press edges while finish confirmation is open so a
+            // stray tap neither fires now nor latches until Keep recording.
+            return [false; 4];
+        }
+        self.buttons.accept(presses, now)
+    }
+
     fn scan(&mut self) {
         self.disarm(None);
         self.scan = thread::Builder::new()
@@ -161,20 +190,13 @@ fn can_restore(status: Option<StreamStatus>, wait: Duration) -> bool {
 
 impl Camera {
     pub(super) fn poll_remote(&mut self) {
-        if self.confirm || !self.can_mark() {
-            self.remote.disarm(None);
-            return;
-        }
-        let Some(input) = &mut self.remote.input else {
-            return;
-        };
-        let presses = match input.poll() {
-            Ok(presses) => self.remote.buttons.accept(presses, Instant::now()),
-            Err(reason) => {
-                self.remote.disarm(Some(reason));
-                return;
-            }
-        };
+        let can_mark = self.can_mark();
+        let confirm = self.confirm;
+        let presses = self
+            .remote
+            .poll_step(can_mark, confirm, Instant::now(), |remote| {
+                remote.input.as_mut().map(midi::Input::poll)
+            });
         if !presses.contains(&true) {
             return;
         }
@@ -255,5 +277,63 @@ mod tests {
         remote.chosen = Some(0);
         remote.disarm(None);
         assert!(!remote.buttons.allow_restore && remote.chosen.is_none());
+    }
+
+    #[test]
+    fn finish_confirmation_pauses_and_drains_midi_without_disarming() {
+        let mut remote = Remote {
+            chosen: Some(0),
+            notice: Some("Video restore requested."),
+            ..Default::default()
+        };
+        remote.buttons.allow_restore = true;
+        let t = Instant::now();
+
+        let mut polled = false;
+        let paused = remote.poll_step(true, true, t, |_| {
+            polled = true;
+            Some(Ok([true, true, true, true]))
+        });
+        assert!(polled);
+        assert_eq!(paused, [false; 4]);
+        assert_eq!(remote.chosen, Some(0));
+        assert!(remote.buttons.allow_restore);
+        assert_eq!(remote.notice, Some("Video restore requested."));
+
+        // Returning to the take keeps the controller armed with no stale latch
+        // or debounce penalty from presses drained during confirmation.
+        let resumed = remote.poll_step(true, false, t + Duration::from_millis(50), |_| {
+            Some(Ok([true, false, false, true]))
+        });
+        assert_eq!(resumed, [true, false, false, true]);
+
+        // Unarmed selection state also survives opening finish confirmation.
+        let idle = remote.poll_step(true, true, t + Duration::from_millis(100), |_| None);
+        assert_eq!(idle, [false; 4]);
+        assert_eq!(remote.chosen, Some(0));
+        assert!(remote.buttons.allow_restore);
+
+        // A real disconnect during confirmation still disarms with its error.
+        let lost = remote.poll_step(true, true, t + Duration::from_millis(150), |_| {
+            Some(Err("MIDI inputs changed. Choose a controller again."))
+        });
+        assert_eq!(lost, [false; 4]);
+        assert_eq!(remote.chosen, None);
+        assert!(!remote.buttons.allow_restore);
+        assert_eq!(
+            remote.notice,
+            Some("MIDI inputs changed. Choose a controller again.")
+        );
+
+        // Stopping the take (can_mark == false) disarms cleanly.
+        remote.chosen = Some(0);
+        remote.buttons.allow_restore = true;
+        let stopped = remote.poll_step(false, false, t + Duration::from_secs(1), |_| {
+            panic!("should not poll once take can no longer mark")
+        });
+        assert_eq!(stopped, [false; 4]);
+        assert_eq!(remote.chosen, None);
+        assert!(!remote.buttons.allow_restore);
+        assert_eq!(remote.notice, None);
     }
 }

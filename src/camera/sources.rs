@@ -1,15 +1,52 @@
 //! Deliberate live camera switching on macOS while keeping the selected sound input active.
 use super::*;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::{Arc, Mutex, mpsc};
 #[cfg(target_os = "macos")]
 use studio_video::CameraSwitch;
 
 #[cfg(any(target_os = "macos", test))]
-const SWITCH_EXPLANATION: &str = "Shows the holding picture while switching. Live sound continues.";
+const SWITCH_EXPLANATION: &str = "Keeps the current camera live until the next is ready, using the holding picture only if needed. Live sound continues.";
+
+// One outstanding discovery per UI context, including across a change of
+// preview. The worker only enumerates devices. It owns no camera session
+// and never takes the receiver lock or changes which device is live.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone)]
+struct Refresh {
+    session: u64,
+    result: Arc<Mutex<mpsc::Receiver<Vec<Device>>>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Refresh {
+    fn start(
+        session: u64,
+        scan: impl FnOnce() -> Vec<Device> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("Studio camera discovery".into())
+            .spawn(move || {
+                let _ = tx.send(scan());
+            })?;
+        Ok(Self {
+            session,
+            result: Arc::new(Mutex::new(rx)),
+        })
+    }
+
+    fn poll(&self, session: u64) -> Result<Option<Vec<Device>>, mpsc::TryRecvError> {
+        let devices = self.result.lock().unwrap().try_recv()?;
+        Ok((session == self.session).then_some(devices))
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PickerState {
     session_id: u64,
+    active_id: Option<String>,
     selected_id: Option<String>,
     local_error: Option<&'static str>,
 }
@@ -19,9 +56,21 @@ impl PickerState {
     fn sync_session(&mut self, session_id: u64) {
         if self.session_id != session_id {
             self.session_id = session_id;
+            self.active_id = None;
             self.selected_id = None;
             self.local_error = None;
         }
+    }
+
+    fn observe_active(&mut self, active_id: &str) -> bool {
+        let changed = self
+            .active_id
+            .as_deref()
+            .is_some_and(|previous| previous != active_id);
+        if self.active_id.as_deref() != Some(active_id) {
+            self.active_id = Some(active_id.to_owned());
+        }
+        changed
     }
 
     fn select(&mut self, candidate_id: String, active_id: &str) -> bool {
@@ -101,16 +150,34 @@ fn reconcile_camera_list<T>(
 }
 
 #[cfg(target_os = "macos")]
-fn switch_notice(state: &CameraSwitch) -> Option<(Color32, String)> {
+fn switch_invalidates_rehearsal(state: &CameraSwitch) -> bool {
+    matches!(
+        state,
+        CameraSwitch::Switched { .. }
+            | CameraSwitch::RolledBack { .. }
+            | CameraSwitch::RollbackFailed { .. }
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn switch_notice(state: &CameraSwitch, holding_picture: bool) -> Option<(Color32, String)> {
     match state {
         CameraSwitch::Idle => None,
         CameraSwitch::Switching { target } => Some((
             GOLD,
-            match target {
-                Some(name) => {
+            match (target.as_deref(), holding_picture) {
+                (Some(name), true) => {
                     format!("Switching to {name}… Holding picture active while sound continues.")
                 }
-                None => "Switching camera… Holding picture active while sound continues.".into(),
+                (None, true) => {
+                    "Switching camera… Holding picture active while sound continues.".into()
+                }
+                (Some(name), false) => {
+                    format!("Preparing {name}… Current camera stays live while sound continues.")
+                }
+                (None, false) => {
+                    "Preparing next camera… Current camera stays live while sound continues.".into()
+                }
             },
         )),
         CameraSwitch::Switched { camera } => Some((
@@ -120,13 +187,21 @@ fn switch_notice(state: &CameraSwitch) -> Option<(Color32, String)> {
                 None => "Switched camera.".into(),
             },
         )),
-        CameraSwitch::Stayed { target, .. } => Some((
+        CameraSwitch::Stayed { target, reason } => Some((
             GOLD,
-            match target {
-                Some(name) => {
+            match (target.as_deref(), *reason) {
+                (Some(name), "camera unavailable") => {
                     format!("{name} is unavailable. Staying on the current camera.")
                 }
-                None => "Selected camera is unavailable. Staying on the current camera.".into(),
+                (None, "camera unavailable") => {
+                    "Selected camera is unavailable. Staying on the current camera.".into()
+                }
+                (Some(name), reason) => {
+                    format!("Could not switch to {name} ({reason}). Staying on the current camera.")
+                }
+                (None, reason) => {
+                    format!("Could not switch camera ({reason}). Staying on the current camera.")
+                }
             },
         )),
         CameraSwitch::RolledBack { target, reason } => Some((
@@ -195,8 +270,40 @@ impl Camera {
             .data_mut(|d| d.get_temp::<PickerState>(state_id))
             .unwrap_or_default();
         picker.sync_session(session_id);
+        let mut invalidated =
+            picker.observe_active(&active_id) || switch_invalidates_rehearsal(&switch_state);
 
         let is_switching = switch_state.is_switching();
+        let refresh_id = Id::new("camera-switcher-refresh");
+        let refresh = ui.ctx().data_mut(|d| d.get_temp::<Refresh>(refresh_id));
+        let mut pending = refresh.is_some();
+        let failed = "Cannot refresh cameras. Keep the current input or try again.";
+        if !is_switching && let Some(scan) = refresh {
+            match scan.poll(session_id) {
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(80));
+                }
+                result => {
+                    pending = false;
+                    ui.ctx().data_mut(|d| d.remove::<Refresh>(refresh_id));
+                    match result {
+                        Ok(Some(discovered)) => {
+                            reconcile_camera_list(
+                                &mut self.cameras,
+                                &mut self.video,
+                                &active_id,
+                                discovered,
+                                Device::id,
+                            );
+                            picker.local_error = None;
+                        }
+                        Ok(None) => {} // A result from a closed preview.
+                        Err(_) if scan.session == session_id => picker.local_error = Some(failed),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
         let mut refresh_clicked = false;
         let mut switch_clicked = false;
 
@@ -205,25 +312,29 @@ impl Camera {
             ui.strong("Switch camera");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 refresh_clicked = ui
-                    .add_enabled(!is_switching, Button::new("Refresh"))
+                    .add_enabled(
+                        !is_switching && !pending,
+                        Button::new(if pending { "Refreshing…" } else { "Refresh" }),
+                    )
                     .on_hover_text("Check for newly connected cameras or phones.")
                     .clicked();
             });
         });
 
         if refresh_clicked {
-            let discovered: Vec<Device> = studio_video::devices()
-                .into_iter()
-                .filter(|d| !d.audio)
-                .collect();
-            reconcile_camera_list(
-                &mut self.cameras,
-                &mut self.video,
-                &active_id,
-                discovered,
-                Device::id,
-            );
-            picker.local_error = None;
+            match Refresh::start(session_id, || {
+                studio_video::devices()
+                    .into_iter()
+                    .filter(|d| !d.audio)
+                    .collect()
+            }) {
+                Ok(scan) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(refresh_id, scan));
+                    ui.ctx().request_repaint();
+                    picker.local_error = None;
+                }
+                Err(_) => picker.local_error = Some(failed),
+            }
         }
 
         let available_ids: Vec<&str> = self.cameras.iter().map(Device::id).collect();
@@ -285,17 +396,29 @@ impl Camera {
                 Ok(()) => {
                     picker.selected_id = None;
                     picker.local_error = None;
-                    switch_state = self.session.as_mut().unwrap().camera_switch();
+                    let session = self.session.as_mut().unwrap();
+                    switch_state = session.camera_switch();
+                    if let Some(current_id) = session.active_camera_id() {
+                        invalidated |= picker.observe_active(current_id);
+                        sync_active_index(&self.cameras, &mut self.video, current_id, Device::id);
+                    }
+                    invalidated |= switch_invalidates_rehearsal(&switch_state);
                 }
                 Err(err) => {
                     picker.local_error = Some(err);
                 }
             }
         }
+        if invalidated && self.health.rehearsal.take().is_some() {
+            ui.ctx().request_repaint();
+        }
 
         if let Some(err) = picker.local_error {
             ui.colored_label(GOLD, err);
-        } else if let Some((colour, text)) = switch_notice(&switch_state) {
+        } else if let Some((colour, text)) = switch_notice(
+            &switch_state,
+            self.status.camera_switching() || self.status.camera_absent(),
+        ) {
             ui.colored_label(colour, text);
         }
 
@@ -311,6 +434,34 @@ mod tests {
     struct Entry {
         id: &'static str,
         name: &'static str,
+    }
+
+    #[test]
+    fn refresh_never_waits_for_discovery_or_applies_an_old_previews_list() {
+        for session in [7, 8] {
+            let (release, wait) = mpsc::sync_channel(1);
+            let scan = Refresh::start(7, move || {
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("release worker");
+                Vec::new()
+            })
+            .unwrap();
+            assert!(matches!(scan.poll(session), Err(mpsc::TryRecvError::Empty)));
+            release.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match scan.poll(session) {
+                    Ok(result) => {
+                        assert_eq!(result.is_some(), session == 7);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) if Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    _ => panic!("discovery did not finish"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -411,45 +562,84 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn switch_notice_explains_holding_and_rollback_states() {
+        assert!(SWITCH_EXPLANATION.contains("current camera live"));
         assert!(SWITCH_EXPLANATION.contains("holding picture"));
-        assert_eq!(switch_notice(&CameraSwitch::Idle), None);
+        assert_eq!(switch_notice(&CameraSwitch::Idle, false), None);
 
-        let switching = switch_notice(&CameraSwitch::Switching {
-            target: Some("Stage iPhone".into()),
-        })
+        let preparing = switch_notice(
+            &CameraSwitch::Switching {
+                target: Some("Stage iPhone".into()),
+            },
+            false,
+        )
         .unwrap();
-        assert_eq!(switching.0, GOLD);
-        assert!(switching.1.contains("Stage iPhone"));
-        assert!(switching.1.contains("Holding picture"));
+        assert_eq!(preparing.0, GOLD);
+        assert!(preparing.1.contains("Stage iPhone"));
+        assert!(preparing.1.contains("Current camera stays live"));
 
-        let switched = switch_notice(&CameraSwitch::Switched {
-            camera: Some("Stage iPhone".into()),
-        })
+        let switching_holding = switch_notice(
+            &CameraSwitch::Switching {
+                target: Some("Stage iPhone".into()),
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(switching_holding.0, GOLD);
+        assert!(switching_holding.1.contains("Stage iPhone"));
+        assert!(switching_holding.1.contains("Holding picture"));
+
+        let switched = switch_notice(
+            &CameraSwitch::Switched {
+                camera: Some("Stage iPhone".into()),
+            },
+            false,
+        )
         .unwrap();
         assert_eq!(switched.0, TEAL);
         assert!(switched.1.contains("Stage iPhone"));
 
-        let stayed = switch_notice(&CameraSwitch::Stayed {
-            target: Some("Stage iPhone".into()),
-            reason: "camera unavailable",
-        })
+        let stayed = switch_notice(
+            &CameraSwitch::Stayed {
+                target: Some("Stage iPhone".into()),
+                reason: "camera unavailable",
+            },
+            false,
+        )
         .unwrap();
         assert_eq!(stayed.0, GOLD);
         assert!(stayed.1.contains("Staying on the current camera"));
 
-        let rolled_back = switch_notice(&CameraSwitch::RolledBack {
-            target: Some("Stage iPhone".into()),
-            reason: "cannot supply 720p video",
-        })
+        let stayed_format = switch_notice(
+            &CameraSwitch::Stayed {
+                target: Some("Stage iPhone".into()),
+                reason: "cannot supply 720p video",
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(stayed_format.0, GOLD);
+        assert!(stayed_format.1.contains("cannot supply 720p video"));
+        assert!(stayed_format.1.contains("Staying on the current camera"));
+
+        let rolled_back = switch_notice(
+            &CameraSwitch::RolledBack {
+                target: Some("Stage iPhone".into()),
+                reason: "cannot supply 720p video",
+            },
+            false,
+        )
         .unwrap();
         assert_eq!(rolled_back.0, GOLD);
         assert!(rolled_back.1.contains("cannot supply 720p video"));
         assert!(rolled_back.1.contains("Returned to the previous camera"));
 
-        let failed = switch_notice(&CameraSwitch::RollbackFailed {
-            target: Some("Stage iPhone".into()),
-            reason: "camera unavailable",
-        })
+        let failed = switch_notice(
+            &CameraSwitch::RollbackFailed {
+                target: Some("Stage iPhone".into()),
+                reason: "camera unavailable",
+            },
+            true,
+        )
         .unwrap();
         assert_eq!(failed.0, GOLD);
         assert!(
@@ -457,5 +647,46 @@ mod tests {
                 .1
                 .contains("Holding picture active while sound continues")
         );
+    }
+
+    #[test]
+    fn picker_detects_active_camera_change_only_within_the_same_session() {
+        let mut picker = PickerState::default();
+        picker.sync_session(7);
+        assert!(!picker.observe_active("cam-1"));
+        assert!(!picker.observe_active("cam-1"));
+        assert!(picker.observe_active("cam-2"));
+        assert!(!picker.observe_active("cam-2"));
+
+        // A fresh session starts with a clean baseline.
+        picker.sync_session(8);
+        assert!(!picker.observe_active("cam-2"));
+        assert!(picker.observe_active("cam-1"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switch_outcome_invalidates_rehearsal_only_when_camera_changed_or_interrupted() {
+        assert!(!switch_invalidates_rehearsal(&CameraSwitch::Idle));
+        assert!(!switch_invalidates_rehearsal(&CameraSwitch::Switching {
+            target: Some("Stage iPhone".into()),
+        }));
+        assert!(!switch_invalidates_rehearsal(&CameraSwitch::Stayed {
+            target: Some("Stage iPhone".into()),
+            reason: "camera unavailable",
+        }));
+        assert!(switch_invalidates_rehearsal(&CameraSwitch::Switched {
+            camera: Some("Stage iPhone".into()),
+        }));
+        assert!(switch_invalidates_rehearsal(&CameraSwitch::RolledBack {
+            target: Some("Stage iPhone".into()),
+            reason: "cannot supply 720p video",
+        }));
+        assert!(switch_invalidates_rehearsal(
+            &CameraSwitch::RollbackFailed {
+                target: Some("Stage iPhone".into()),
+                reason: "camera unavailable",
+            }
+        ));
     }
 }

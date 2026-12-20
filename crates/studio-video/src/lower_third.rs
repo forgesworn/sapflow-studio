@@ -5,10 +5,18 @@ use std::ffi::{CStr, CString};
 use std::ffi::{c_char, c_void};
 #[cfg(target_os = "macos")]
 use std::ptr::{self, NonNull};
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn sf_lower_third(session: *mut c_void, title: *const c_char, detail: *const c_char);
+    fn sf_lower_third(
+        session: *mut c_void,
+        title: *const c_char,
+        detail: *const c_char,
+        fade: bool,
+    ) -> *mut c_void;
+    fn sf_title_snapshot(tally: *mut c_void) -> u64;
+    fn sf_title_release(tally: *mut c_void);
     #[cfg(test)]
     fn sf_lower_third_selftest() -> i32;
 }
@@ -114,43 +122,114 @@ impl LowerThird {
     }
 }
 
-/// Apply or clear the lower-third on a live macOS `SFCamera` session handle.
-///
-/// # Safety
-/// `session` must be a live `SFCamera` handle owned by `Session`.
-#[cfg(target_os = "macos")]
-pub(crate) unsafe fn apply_native(session: NonNull<c_void>, lower_third: Option<&LowerThird>) {
-    let (title_ptr, detail_ptr) = match lower_third {
-        Some(lt) => (
-            lt.title_cstr().as_ptr(),
-            lt.detail_cstr().map_or(ptr::null(), CStr::as_ptr),
-        ),
-        None => (ptr::null(), ptr::null()),
-    };
-    // SAFETY: pointers are either NULL or valid NUL-terminated UTF-8 strings kept alive
-    // for the synchronous FFI call; sf_lower_third copies them before returning.
-    unsafe { sf_lower_third(session.as_ptr(), title_ptr, detail_ptr) };
+/// Status of one title at the local compositor, before encoding and delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleState {
+    Queued,
+    Fading,
+    Applied,
+    Bypassed,
+    Ended,
+    Stale,
 }
 
-/// Validate text inputs and apply or clear the lower-third on a live `SFCamera` session.
-///
+/// The native handle retains only the status word, never a camera or image.
+pub struct TitleTally {
+    native: NonNull<c_void>,
+    word: u64,
+    changed: Instant,
+}
+
+fn state(word: u64, age: Duration) -> TitleState {
+    // SFTitleState occupies the low three bits. The frame counter above
+    // it advances even when successive pictures show the same title.
+    match word & 7 {
+        4 => TitleState::Ended,
+        _ if age >= Duration::from_secs(1) => TitleState::Stale,
+        0 => TitleState::Queued,
+        1 => TitleState::Fading,
+        2 => TitleState::Applied,
+        _ => TitleState::Bypassed,
+    }
+}
+
+impl TitleTally {
+    /// Poll from the UI. A second without a new picture marks the status stale.
+    pub fn status(&mut self) -> TitleState {
+        // SAFETY: this object owns a retained SFTitleTally until Drop.
+        let word = unsafe { sf_title_snapshot(self.native.as_ptr()) };
+        if word != self.word {
+            self.word = word;
+            self.changed = Instant::now();
+        }
+        state(word, self.changed.elapsed())
+    }
+}
+
+impl Drop for TitleTally {
+    fn drop(&mut self) {
+        // SAFETY: release exactly the retain transferred by sf_lower_third.
+        unsafe { sf_title_release(self.native.as_ptr()) };
+    }
+}
+
 /// # Safety
 /// `session` must be a live `SFCamera` handle owned by `Session`.
-#[cfg(target_os = "macos")]
+pub(crate) unsafe fn show_on_session(
+    session: NonNull<c_void>,
+    title: &LowerThird,
+    fade: bool,
+) -> Result<TitleTally, &'static str> {
+    // SAFETY: native copies the validated strings during this call and
+    // returns a retained SFTitleTally on success.
+    let handle = unsafe {
+        sf_lower_third(
+            session.as_ptr(),
+            title.title_cstr().as_ptr(),
+            title.detail_cstr().map_or(ptr::null(), CStr::as_ptr),
+            fade,
+        )
+    };
+    Ok(TitleTally {
+        native: NonNull::new(handle).ok_or("Could not queue the title.")?,
+        word: 0,
+        changed: Instant::now(),
+    })
+}
+
+/// # Safety
+/// `session` must be a live `SFCamera` handle owned by `Session`.
 pub(crate) unsafe fn set_on_session(
     session: NonNull<c_void>,
     title: &str,
     detail: &str,
 ) -> Result<(), &'static str> {
-    let parsed = LowerThird::parse(title, detail)?;
-    // SAFETY: upheld by caller contract.
-    unsafe { apply_native(session, parsed.as_ref()) };
+    if let Some(parsed) = LowerThird::parse(title, detail)? {
+        // SAFETY: upheld by the caller.
+        unsafe { show_on_session(session, &parsed, false) }?;
+    } else {
+        // SAFETY: NULL strings clear the title and return no tally.
+        unsafe { sf_lower_third(session.as_ptr(), ptr::null(), ptr::null(), false) };
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tally_expires_even_when_the_last_picture_had_the_title() {
+        let fresh = Duration::from_millis(999);
+        let stale = Duration::from_secs(1);
+        assert_eq!(state(0, fresh), TitleState::Queued);
+        assert_eq!(state(8 | 1, fresh), TitleState::Fading);
+        assert_eq!(state(16 | 2, fresh), TitleState::Applied);
+        assert_eq!(state(24 | 3, fresh), TitleState::Bypassed);
+        assert_eq!(state(16 | 2, stale), TitleState::Stale);
+        assert_eq!(state(0, stale), TitleState::Stale);
+        assert_eq!(state(32 | 4, stale), TitleState::Ended);
+    }
 
     #[test]
     fn validates_and_trims_single_and_two_line_titles() {
@@ -222,3 +301,6 @@ mod tests {
         assert_eq!(code, 0, "sf_lower_third_selftest failed at check {code}");
     }
 }
+
+#[cfg(test)]
+mod generated;

@@ -36,14 +36,29 @@ enum Message {
     End,
 }
 
+// Keep an extra slot exclusively for the ordered end marker. At 48 kHz
+// the music reserve alone holds more than four seconds of AAC beyond a
+// full picture budget. The byte limit still applies across both tracks.
+const MEDIA_SLOTS: usize = 320;
+const PICTURE_LIMIT: usize = 124;
+const QUEUE_BYTES: usize = 4 << 20;
+const PICTURE_BYTES: usize = 3 << 20;
 #[derive(Default)]
 struct Queue {
+    samples: AtomicUsize,
+    shed: AtomicBool,
     sent: AtomicU64,
     discarding: AtomicBool,
     keyframe: AtomicBool,
     rescue_audio: bool,
     ended: AtomicBool,
     bytes: AtomicUsize,
+}
+impl Queue {
+    fn consumed(&self, bytes: usize) {
+        self.bytes.fetch_sub(bytes, Relaxed);
+        self.samples.fetch_sub(1, Relaxed);
+    }
 }
 pub(crate) struct Owner {
     secondary: Option<(studio_stream::SecondarySender, Progress)>,
@@ -56,9 +71,10 @@ pub(crate) struct Owner {
 
 pub(crate) fn publisher(
     mut dest: Destination,
+    dir: &std::path::Path,
     audio: Option<AacRate>,
 ) -> (Progress, Arc<AtomicU32>, Option<Owner>) {
-    let (tx, rx) = mpsc::sync_channel(320);
+    let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
     let rescue_audio = audio.is_some()
         && match &dest {
             Destination::Rehearsal(_) => false,
@@ -88,6 +104,9 @@ pub(crate) fn publisher(
         queue: queue.clone(),
         rate: rate.clone(),
     };
+    let report = audio
+        .filter(|_| rescue_audio)
+        .map(|rate| (dir.to_owned(), rate));
     let indicator = progress.clone();
     let work = thread::Builder::new()
         .name("Studio publisher".into())
@@ -98,12 +117,71 @@ pub(crate) fn publisher(
                 Ok(Err(reason)) => indicator.fail(reason),
                 Err(_) => indicator.fail("Stream worker stopped unexpectedly."),
             }
+            if let Some((dir, rate)) = report
+                && (indicator.recoveries() > 0
+                    || indicator.delivery() != Default::default()
+                    || matches!(indicator.read(), StreamStatus::Failed(_)))
+                && save_delivery(&dir, rate, &indicator).is_err()
+            {
+                indicator.report_failed();
+            }
         });
     if work.is_err() {
         progress.fail("Cannot start the stream worker.");
         return (progress, rate, None);
     }
     (progress, rate, Some(owner))
+}
+
+// Keep operational endpoints and credentials out of the take. Report
+// encoded units separately from microphone samples or measured playout.
+// This runs on the publisher thread only after its network work is over.
+fn save_delivery(dir: &std::path::Path, rate: AacRate, progress: &Progress) -> std::io::Result<()> {
+    use std::io::Write;
+    let d = progress.delivery();
+    let rate = match rate {
+        AacRate::Hz44100 => 44100,
+        AacRate::Hz48000 => 48000,
+    };
+    let mut file = crate::create_file(&dir.join("Stream-check.json"))?;
+    let note = serde_json::json!({
+        "version": 1,
+        "scope": "primary-aac-reconnect",
+        "sample_rate": rate,
+        "frames_per_unit": 1024,
+        "reconnections": progress.recoveries(),
+        "reconciled_handoffs": d.reconciled,
+        "unverified_handoffs": d.unverified,
+        "requeued_units": d.requeued,
+        "expired_units": d.expired,
+        "earliest_expiry_ms": d.earliest_expiry_ms,
+        "latest_expiry_ms": d.latest_expiry_ms,
+        "outside_tail_units": d.outside_tail,
+        "sender_finished_normally": matches!(progress.read(), StreamStatus::Sent),
+    });
+    writeln!(file, "{note}")?;
+    file.sync_all()
+}
+
+#[test]
+fn report_keeps_units_and_stream_clock_independent_of_the_wav() {
+    let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
+    let progress = Progress::default();
+    progress.expire_audio(202);
+    progress.expire_audio(178);
+    save_delivery(&take.dir, AacRate::Hz44100, &progress).unwrap();
+    assert!(save_delivery(&take.dir, AacRate::Hz48000, &progress).is_err());
+    let bytes = std::fs::read(take.dir.join("Stream-check.json")).unwrap();
+    let note: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(note["expired_units"], 2);
+    assert_eq!(note["earliest_expiry_ms"], 178);
+    assert_eq!(note["latest_expiry_ms"], 202);
+    assert_eq!(note["sample_rate"], 44100);
+    assert_eq!(note["frames_per_unit"], 1024);
+    assert_eq!(note["sender_finished_normally"], false);
+    let dir = take.dir.clone();
+    drop(take);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 impl Owner {
@@ -157,12 +235,34 @@ impl Owner {
             }
         };
         self.newest = self.newest.max(ms);
-        if self.queue.bytes.fetch_add(bytes, Relaxed) + bytes > 4 << 20 {
+        if self.queue.rescue_audio
+            && matches!(packet, Packet::Picture { .. })
+            && (self.queue.samples.load(Relaxed) >= PICTURE_LIMIT
+                || self.queue.bytes.load(Relaxed).saturating_add(bytes) > PICTURE_BYTES)
+        {
+            // Dropping one reference picture invalidates further inter
+            // frames. Do not let another through until the network worker
+            // has switched to audio and asked for a fresh keyframe.
+            self.queue.discarding.store(true, Relaxed);
+            self.queue.shed.store(true, Relaxed);
+            return Ok(self.video.target());
+        }
+        // There is a single producer. The other thread only releases space.
+        if self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
+            || self.queue.bytes.load(Relaxed).saturating_add(bytes) > QUEUE_BYTES
+        {
             return Err(FULL);
         }
-        self.tx
+        self.queue.samples.fetch_add(1, Relaxed);
+        self.queue.bytes.fetch_add(bytes, Relaxed);
+        if self
+            .tx
             .try_send(Message::Sample(Instant::now(), ms, bytes, packet))
-            .map_err(|_| FULL)?;
+            .is_err()
+        {
+            self.queue.consumed(bytes);
+            return Err(FULL);
+        }
         Ok(self.video.target())
     }
 
@@ -177,13 +277,21 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.queue.ended.store(true, Relaxed);
+        if !self.queue.ended.swap(true, Relaxed)
+            && let Some((sender, _)) = &self.secondary
+        {
+            sender.source_lost();
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn start(dest: Destination, audio: bool) -> (Progress, Arc<AtomicU32>, *mut c_void) {
-    let (progress, rate, owner) = publisher(dest, audio.then_some(AacRate::Hz48000));
+pub(crate) fn start(
+    dest: Destination,
+    dir: &std::path::Path,
+    audio: bool,
+) -> (Progress, Arc<AtomicU32>, *mut c_void) {
+    let (progress, rate, owner) = publisher(dest, dir, audio.then_some(AacRate::Hz48000));
     (
         progress,
         rate,
@@ -251,7 +359,11 @@ fn no_media_cannot_open_a_server_connection() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let target = LocalServer::new(listener.local_addr().unwrap().port(), "unused").unwrap();
-    let (progress, _, owner) = publisher(Destination::Local(target), Some(AacRate::Hz48000));
+    let (progress, _, owner) = publisher(
+        Destination::Local(target),
+        &std::env::temp_dir(),
+        Some(AacRate::Hz48000),
+    );
     drop(owner.unwrap());
     let start = Instant::now();
     while !progress.read().finished() {
@@ -287,5 +399,105 @@ fn sparse_pictures_do_not_hold_a_drained_connection_at_low_quality() {
             unreachable!()
         };
         owner.queue.sent.store(sent, Relaxed);
+    }
+}
+
+#[test]
+fn failed_admission_releases_the_full_byte_reservation() {
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let mut owner = Owner {
+        secondary: None,
+        tx,
+        queue: Arc::default(),
+        video: VideoBudget::default(),
+        newest: 0,
+        rate: Arc::default(),
+    };
+    owner.offer(0, Packet::Sound(vec![1; 16])).unwrap();
+    for size in [64, 4 << 20] {
+        assert!(owner.offer(21, Packet::Sound(vec![2; size])).is_err());
+        assert_eq!(owner.queue.bytes.load(Relaxed), 16);
+    }
+}
+
+#[test]
+fn a_stalled_publisher_sheds_the_gop_and_keeps_an_ordered_end_slot() {
+    let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+    let mut owner = Owner {
+        secondary: None,
+        tx,
+        queue: Arc::new(Queue {
+            rescue_audio: true,
+            ..Queue::default()
+        }),
+        video: VideoBudget::default(),
+        newest: 0,
+        rate: Arc::default(),
+    };
+    for at in 0..PICTURE_LIMIT + 2 {
+        owner
+            .offer(
+                at as u64,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![2],
+                },
+            )
+            .unwrap();
+    }
+    assert!(owner.queue.shed.load(Relaxed));
+    for at in PICTURE_LIMIT..MEDIA_SLOTS {
+        owner.offer(at as u64, Packet::Sound(vec![3])).unwrap();
+    }
+    owner.end();
+    for at in 0..MEDIA_SLOTS {
+        let Message::Sample(_, ms, size, packet) = rx.try_recv().unwrap() else {
+            panic!("early end")
+        };
+        owner.queue.consumed(size);
+        assert_eq!(ms, at as u64);
+        assert_eq!(matches!(packet, Packet::Sound(_)), at >= PICTURE_LIMIT);
+    }
+    assert!(matches!(rx.try_recv(), Ok(Message::End)));
+    assert_eq!(owner.queue.bytes.load(Relaxed), 0);
+    assert_eq!(owner.queue.samples.load(Relaxed), 0);
+}
+
+#[test]
+fn abandoned_encoder_never_reports_a_clean_backup_stop() {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    for clean in [true, false] {
+        let mut server = LocalServer::new(1, "test").unwrap();
+        server.secondary = Some(
+            studio_stream::Secondary::new(
+                &socket.local_addr().unwrap().to_string(),
+                "live/event-secondary",
+                "",
+            )
+            .unwrap(),
+        );
+        let (progress, _, owner) = publisher(
+            Destination::Local(server),
+            &std::env::temp_dir(),
+            Some(AacRate::Hz48000),
+        );
+        let owner = owner.unwrap();
+        if clean {
+            owner.end();
+        }
+        drop(owner);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while progress.secondary_active() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        if clean {
+            assert_eq!(progress.secondary(), Some(StreamStatus::Stopped));
+        } else {
+            assert!(
+                matches!(progress.secondary(), Some(StreamStatus::Failed(s)) if s.contains("ended early"))
+            );
+        }
     }
 }

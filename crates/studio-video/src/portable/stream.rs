@@ -9,7 +9,10 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU32, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc,
     },
     thread,
@@ -35,6 +38,7 @@ struct Load {
     samples_per_second: usize,
     pictures: AtomicUsize,
     skipped: AtomicUsize,
+    overflowed: AtomicBool,
 }
 
 impl Load {
@@ -49,12 +53,26 @@ impl Load {
         // A picture selected during capture can itself go stale in the
         // queue. Keep the opener and newest picture. AAC advances the video
         // clock with the last converted pixels as necessary while we drain.
-        if newer && self.backlog_ms() >= 100 && last.is_some_and(|t| ms - t < REFRESH_MS) {
+        if newer
+            && self.backlog_ms() >= 100
+            && last.is_some_and(|t| ms.saturating_sub(t) < REFRESH_MS)
+        {
             self.skipped.fetch_add(1, Relaxed);
             return false;
         }
         true
     }
+}
+
+fn primary_active(progress: &Progress) -> bool {
+    let status = progress.read();
+    !status.finished() && status != StreamStatus::Stopping
+}
+
+fn secondary_running(progress: &Progress) -> bool {
+    progress
+        .secondary()
+        .is_some_and(|s| !s.finished() && s != StreamStatus::Stopping)
 }
 
 pub(super) struct Monitor {
@@ -76,7 +94,7 @@ struct Block {
 }
 
 pub(super) struct Feed {
-    tx: mpsc::SyncSender<Option<Block>>,
+    tx: Option<mpsc::SyncSender<Option<Block>>>,
     queued: Arc<Load>,
     progress: Progress,
     last: Option<u64>,
@@ -96,7 +114,7 @@ impl Feed {
         });
         (
             Self {
-                tx,
+                tx: Some(tx),
                 queued,
                 progress,
                 last: None,
@@ -110,7 +128,7 @@ impl Feed {
         let audio = format.map(|f| {
             studio_stream::AacRate::from_hz(f.rate).expect("validated before opening take")
         });
-        let (progress, rate, owner) = relay::publisher(stream.destination(dir), audio);
+        let (progress, rate, owner) = relay::publisher(stream.destination(dir), dir, audio);
         let (feed, rx) = Self::channel(progress.clone(), format);
         let monitor = Monitor {
             queued: feed.queued.clone(),
@@ -140,61 +158,88 @@ impl Feed {
         (monitor, Some(feed))
     }
 
+    fn overflow(&mut self) {
+        self.queued.overflowed.store(true, Release);
+        self.progress.fail(SLOW);
+        self.tx = None;
+    }
+
     pub fn busy(&self) -> bool {
-        self.queued.backlog_ms() >= 50 && !self.progress.read().finished()
+        self.tx.is_some()
+            && self.queued.backlog_ms() >= 50
+            && (primary_active(&self.progress) || secondary_running(&self.progress))
     }
 
     pub fn push(&mut self, us: u64, frame: Option<&Frame>, pcm: &[f32]) {
-        let status = self.progress.read();
-        if status.finished() && !self.progress.secondary_active() {
+        if self.tx.is_none() {
+            return;
+        }
+        let video = primary_active(&self.progress);
+        if !video && !secondary_running(&self.progress) {
+            self.tx = None;
             return;
         }
         let ms = us / 1000;
         let depth = self.queued.blocks.load(Relaxed);
         // Keep a low cadence during a stall so Sapflow can advance both
         // tracks. Bound retained pictures independently of the PCM backlog.
-        let jpeg = frame
-            .filter(|_| {
-                self.queued.pictures.load(Relaxed) < PICTURES
-                    && accept_picture(self.last, ms, depth, self.queued.backlog_ms())
-            })
-            .map(|f| {
-                self.queued.pictures.fetch_add(1, Relaxed);
-                self.last = Some(ms);
-                f.jpeg.clone()
-            });
-        if frame.is_some() && jpeg.is_none() {
-            self.queued.skipped.fetch_add(1, Relaxed);
-        }
-        if jpeg.is_none() && pcm.is_empty() {
+        let take_jpeg = video
+            && frame.is_some()
+            && self.queued.pictures.load(Relaxed) < PICTURES
+            && accept_picture(self.last, ms, depth, self.queued.backlog_ms());
+        if !take_jpeg && pcm.is_empty() {
+            if video && frame.is_some() {
+                self.queued.skipped.fetch_add(1, Relaxed);
+            }
             return;
         }
         // One producer. Only the consumer can reduce either count between
         // this check and the enqueue. Never skip PCM and splice over a gap.
         if depth >= DEPTH
-            || self.queued.samples.load(Relaxed) + pcm.len()
+            || self.queued.samples.load(Relaxed).saturating_add(pcm.len())
                 > SOUND_SECONDS * self.queued.samples_per_second
         {
-            self.progress.fail(SLOW);
+            self.overflow();
             return;
+        }
+        let jpeg = frame.filter(|_| take_jpeg).map(|f| f.jpeg.clone());
+        if jpeg.is_some() {
+            self.queued.pictures.fetch_add(1, Relaxed);
         }
         self.queued.samples.fetch_add(pcm.len(), Relaxed);
         self.queued.blocks.fetch_add(1, Relaxed);
-        if self
-            .tx
-            .try_send(Some(Block {
-                ms,
-                jpeg,
-                pcm: pcm.to_vec(),
-            }))
-            .is_err()
-        {
-            self.progress.fail(SLOW);
+        let sent = self.tx.as_ref().unwrap().try_send(Some(Block {
+            ms,
+            jpeg,
+            pcm: pcm.to_vec(),
+        }));
+        match sent {
+            Ok(()) => {
+                if take_jpeg {
+                    self.last = Some(ms);
+                } else if video && frame.is_some() {
+                    self.queued.skipped.fetch_add(1, Relaxed);
+                }
+            }
+            Err(error) => {
+                self.queued.blocks.fetch_sub(1, Relaxed);
+                self.queued.samples.fetch_sub(pcm.len(), Relaxed);
+                if take_jpeg {
+                    self.queued.pictures.fetch_sub(1, Relaxed);
+                }
+                match error {
+                    mpsc::TrySendError::Full(_) => self.overflow(),
+                    mpsc::TrySendError::Disconnected(_) => self.tx = None,
+                }
+            }
         }
     }
 
     pub fn finish(self) {
-        if self.tx.try_send(None).is_err() {
+        if let Some(tx) = self.tx
+            && matches!(tx.try_send(None), Err(mpsc::TrySendError::Full(_)))
+        {
+            self.queued.overflowed.store(true, Release);
             self.progress.fail(SLOW);
         }
     }
@@ -212,12 +257,23 @@ fn accept_picture(last: Option<u64>, ms: u64, depth: usize, queued_ms: usize) ->
 
 fn offer_sound(
     sender: &mut relay::Owner,
-    picture: &mut Picture,
+    picture: &mut Option<Picture>,
+    progress: &Progress,
     ms: u64,
     data: Packet,
 ) -> Result<()> {
-    if let Some(held) = picture.hold(ms)? {
+    if !primary_active(progress) {
+        *picture = None;
+    }
+    let held = match picture.as_mut() {
+        Some(video) => video.hold(ms)?,
+        None => None,
+    };
+    if let Some(held) = held {
         sender.offer(ms, held)?;
+        if !primary_active(progress) {
+            *picture = None;
+        }
     }
     sender.offer(ms, data).map(drop)
 }
@@ -232,58 +288,92 @@ fn encode(
 ) -> Result<()> {
     let mut rate = VideoBudget::default().target();
     let mut sound = format.map(Music::new).transpose()?;
-    let mut picture = Picture::new(rate)?;
+    let mut picture = primary_active(progress)
+        .then(|| Picture::new(rate))
+        .transpose()?;
     let lead = sound.as_ref().map_or(0, Music::lead_ms);
     let mut last_refresh = None;
     while let Ok(block) = rx.recv() {
-        let state = progress.read();
-        if state.finished() && !progress.secondary_active() {
-            return Ok(());
+        if pending.overflowed.load(Acquire) {
+            progress.fail(SLOW);
+            return Err(SLOW);
         }
-        if state == StreamStatus::Stopping {
-            sender.end();
-            return Ok(());
+        let video = primary_active(progress);
+        if !video {
+            picture = None;
+            if sound.is_none() || !secondary_running(progress) {
+                if progress.read() == StreamStatus::Stopping
+                    || progress.secondary() == Some(StreamStatus::Stopping)
+                {
+                    sender.end();
+                }
+                return Ok(());
+            }
         }
         let Some(block) = block else {
             if let Some(sound) = &mut sound {
-                sound.finish(|ms, data| offer_sound(&mut sender, &mut picture, ms, data))?;
+                sound.finish(|ms, data| {
+                    offer_sound(&mut sender, &mut picture, progress, ms, data)
+                })?;
             }
             sender.end();
             return Ok(());
         };
         pending.blocks.fetch_sub(1, Relaxed);
         pending.samples.fetch_sub(block.pcm.len(), Relaxed);
-        if sender.take_keyframe_request() {
-            picture.request_keyframe();
+        if let Some(video_encoder) = picture.as_mut()
+            && sender.take_keyframe_request()
+        {
+            video_encoder.request_keyframe();
         }
         // A delayed input callback can supply more than a second of sound.
         // Offer the picture at the start of that block before advancing AAC.
-        if let Some(jpeg) = block.jpeg
-            && pending.take_picture(last_refresh, block.ms)
-        {
-            // Hold the opening picture through AAC priming. Anchor a camera
-            // that supplied its first JPEG slightly late to the WAV start.
-            let ms = if last_refresh.is_none() && !picture.has_started() {
-                0
-            } else {
-                block.ms + lead
-            };
-            if let Some(data) = picture.encode(&jpeg, ms, rate)? {
-                last_refresh = Some(block.ms);
-                let target = sender.offer(ms, data)?;
-                if external {
-                    rate = target;
+        if let Some(jpeg) = block.jpeg {
+            if let Some(video_encoder) = picture.as_mut() {
+                if pending.take_picture(last_refresh, block.ms) {
+                    // Hold the opening picture through AAC priming. Anchor a camera
+                    // that supplied its first JPEG slightly late to the WAV start.
+                    let ms = if last_refresh.is_none() && !video_encoder.has_started() {
+                        0
+                    } else {
+                        block.ms + lead
+                    };
+                    if let Some(data) = video_encoder.encode(&jpeg, ms, rate)? {
+                        last_refresh = Some(block.ms);
+                        let target = sender.offer(ms, data)?;
+                        if external {
+                            rate = target;
+                        }
+                    } else {
+                        pending.skipped.fetch_add(1, Relaxed);
+                    }
                 }
             } else {
-                pending.skipped.fetch_add(1, Relaxed);
+                pending.pictures.fetch_sub(1, Relaxed);
+            }
+            if !primary_active(progress) {
+                picture = None;
             }
         }
         if let Some(sound) = &mut sound {
             sound.push(&block.pcm, |ms, data| {
-                offer_sound(&mut sender, &mut picture, ms, data)
+                offer_sound(&mut sender, &mut picture, progress, ms, data)
             })?;
         }
     }
+    if pending.overflowed.load(Acquire) {
+        progress.fail(SLOW);
+        return Err(SLOW);
+    }
+    if !primary_active(progress) && !secondary_running(progress) {
+        if progress.read() == StreamStatus::Stopping
+            || progress.secondary() == Some(StreamStatus::Stopping)
+        {
+            sender.end();
+        }
+        return Ok(());
+    }
+    progress.fail(INTERRUPTED);
     Err(INTERRUPTED)
 }
 
@@ -384,6 +474,7 @@ mod tests {
         let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
         let (status, _, sender) = relay::publisher(
             Stream::Rehearsal.destination(&take.dir),
+            &take.dir,
             Some(studio_stream::AacRate::Hz48000),
         );
         encode(
@@ -473,6 +564,301 @@ mod tests {
         feed.finish();
         assert_eq!(progress.read(), StreamStatus::Starting);
         assert!(rx.into_iter().nth(DEPTH).unwrap().is_none());
+    }
+
+    #[test]
+    fn overflow_latches_without_leaking_pictures_or_splicing_after_gap() {
+        use std::net::{Ipv4Addr, UdpSocket};
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let progress = Progress::default();
+        let secondary = studio_stream::Secondary::new(
+            &udp.local_addr().unwrap().to_string(),
+            "live/event-secondary",
+            "",
+        )
+        .unwrap();
+        let backup = secondary
+            .start(studio_stream::AacRate::Hz48000, progress.clone())
+            .unwrap();
+        assert!(progress.secondary_active());
+        let (mut feed, rx) = Feed::channel(
+            progress.clone(),
+            Some(Format {
+                rate: 48000,
+                channels: 2,
+            }),
+        );
+        let frame = Frame {
+            jpeg: Arc::from([123]),
+            missed: 0,
+        };
+        let one_second = vec![0.; 96_000];
+        feed.push(0, Some(&frame), &one_second);
+        feed.push(1_000_000, Some(&frame), &one_second);
+        feed.push(2_000_000, None, &one_second);
+        assert_eq!(feed.queued.pictures.load(Relaxed), 2);
+        assert!(feed.busy());
+        // Exceed the 3-second PCM reserve with a frame present; pictures must not leak.
+        feed.push(3_000_000, Some(&frame), &[1., -1.]);
+        assert_eq!(progress.read(), StreamStatus::Failed(SLOW));
+        assert!(progress.secondary_active());
+        assert_eq!(feed.queued.pictures.load(Relaxed), 2);
+        assert_eq!(feed.queued.samples.load(Relaxed), 288_000);
+        assert_eq!(feed.queued.blocks.load(Relaxed), 3);
+        assert!(feed.queued.overflowed.load(Acquire));
+        assert!(!feed.busy());
+        // Draining pre-gap blocks frees capacity, but latched overflow blocks any splice.
+        for _ in 0..3 {
+            let block = rx.recv().unwrap().unwrap();
+            feed.queued.blocks.fetch_sub(1, Relaxed);
+            feed.queued.samples.fetch_sub(block.pcm.len(), Relaxed);
+            if block.jpeg.is_some() {
+                feed.queued.pictures.fetch_sub(1, Relaxed);
+            }
+        }
+        assert_eq!(feed.queued.pictures.load(Relaxed), 0);
+        feed.push(4_000_000, Some(&frame), &[2., -2.]);
+        assert_eq!(feed.queued.blocks.load(Relaxed), 0);
+        assert_eq!(feed.queued.samples.load(Relaxed), 0);
+        assert_eq!(feed.queued.pictures.load(Relaxed), 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        feed.finish();
+        backup.stop();
+    }
+
+    #[test]
+    fn overflow_stops_encoder_and_fails_secondary_instead_of_encoding_after_gap() {
+        use std::{
+            io::ErrorKind,
+            net::{Ipv4Addr, TcpListener, UdpSocket},
+            time::{Duration, Instant},
+        };
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let closed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = crate::LocalServer::new(closed_port, "unused").unwrap();
+        server.secondary = Some(
+            studio_stream::Secondary::new(
+                &udp.local_addr().unwrap().to_string(),
+                "live/event-secondary",
+                "",
+            )
+            .unwrap(),
+        );
+        let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
+        let (progress, _, owner) = relay::publisher(
+            Stream::Server(server).destination(&take.dir),
+            &take.dir,
+            Some(studio_stream::AacRate::Hz48000),
+        );
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let (mut feed, rx) = Feed::channel(progress.clone(), Some(format));
+        let pending = feed.queued.clone();
+        let invalid = Frame {
+            jpeg: Arc::from([1, 2, 3]),
+            missed: 0,
+        };
+        let one_second = vec![0.; 96_000];
+        feed.push(0, Some(&invalid), &one_second);
+        feed.push(1_000_000, None, &one_second);
+        feed.push(2_000_000, None, &one_second);
+        feed.push(3_000_000, Some(&invalid), &[0., 0.]);
+        assert_eq!(progress.read(), StreamStatus::Failed(SLOW));
+        assert_eq!(pending.pictures.load(Relaxed), 1);
+        feed.finish();
+        let outcome = encode(rx, pending, &progress, Some(format), true, owner.unwrap());
+        assert_eq!(outcome, Err(SLOW));
+        let start = Instant::now();
+        while progress.secondary_active() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            progress.secondary(),
+            Some(StreamStatus::Failed(_))
+        ));
+        assert_eq!(
+            udp.recv_from(&mut [0; 2048]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let dir = take.dir.clone();
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn primary_failure_preserves_secondary_backup_and_skips_video_promptly() {
+        use std::{
+            net::{Ipv4Addr, TcpListener, UdpSocket},
+            time::{Duration, Instant},
+        };
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let closed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = crate::LocalServer::new(closed_port, "unused").unwrap();
+        server.secondary = Some(
+            studio_stream::Secondary::new(
+                &udp.local_addr().unwrap().to_string(),
+                "live/event-secondary",
+                "",
+            )
+            .unwrap(),
+        );
+        let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
+        let (progress, _, owner) = relay::publisher(
+            Stream::Server(server).destination(&take.dir),
+            &take.dir,
+            Some(studio_stream::AacRate::Hz48000),
+        );
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let (mut feed, rx) = Feed::channel(progress.clone(), Some(format));
+        let pending = feed.queued.clone();
+        // Corrupt JPEG bytes would fail OpenH264 decode if video were ever encoded.
+        let invalid = Frame {
+            jpeg: Arc::from([1, 2, 3]),
+            missed: 0,
+        };
+        feed.push(0, Some(&invalid), &pilots(0, 4800));
+        assert_eq!(pending.pictures.load(Relaxed), 1);
+        progress.fail("primary unavailable");
+        assert!(progress.secondary_active());
+        for step in 1..7u64 {
+            feed.push(step * 100_000, Some(&invalid), &pilots(step * 4800, 4800));
+        }
+        // Video-only calls after primary failure must not enqueue or leak pictures.
+        feed.push(750_000, Some(&invalid), &[]);
+        assert_eq!(pending.pictures.load(Relaxed), 1);
+        assert_eq!(pending.blocks.load(Relaxed), 7);
+        let worker_pending = pending.clone();
+        let worker_progress = progress.clone();
+        let owner = owner.unwrap();
+        let worker = thread::spawn(move || {
+            encode(
+                rx,
+                worker_pending,
+                &worker_progress,
+                Some(format),
+                true,
+                owner,
+            )
+        });
+        udp.recv_from(&mut [0; 2048])
+            .expect("secondary backup receives encoded audio");
+        feed.finish();
+        worker.join().unwrap().unwrap();
+        assert_eq!(pending.pictures.load(Relaxed), 0);
+        assert_eq!(pending.samples.load(Relaxed), 0);
+        assert_eq!(pending.blocks.load(Relaxed), 0);
+        let start = Instant::now();
+        while progress.secondary_active() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(progress.read(), StreamStatus::Failed("primary unavailable"));
+        assert_eq!(progress.secondary(), Some(StreamStatus::Stopped));
+        let dir = take.dir.clone();
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn midstream_primary_failure_drops_video_encoder_and_keeps_backup_audio() {
+        use std::{
+            net::{Ipv4Addr, TcpListener, UdpSocket},
+            time::{Duration, Instant},
+        };
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let closed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = crate::LocalServer::new(closed_port, "unused").unwrap();
+        server.secondary = Some(
+            studio_stream::Secondary::new(
+                &udp.local_addr().unwrap().to_string(),
+                "live/event-secondary",
+                "",
+            )
+            .unwrap(),
+        );
+        let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
+        let (progress, _, owner) = relay::publisher(
+            Stream::Server(server).destination(&take.dir),
+            &take.dir,
+            Some(studio_stream::AacRate::Hz48000),
+        );
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let (mut feed, rx) = Feed::channel(progress.clone(), Some(format));
+        let pending = feed.queued.clone();
+        let mut pattern = crate::portable::picture::Pattern::new();
+        let worker_pending = pending.clone();
+        let worker_progress = progress.clone();
+        let owner = owner.unwrap();
+        let worker = thread::spawn(move || {
+            encode(
+                rx,
+                worker_pending,
+                &worker_progress,
+                Some(format),
+                true,
+                owner,
+            )
+        });
+        // Start with a valid frame so OpenH264 is initialised and running.
+        feed.push(0, pattern.frame(0).as_ref(), &pilots(0, 4800));
+        udp.recv_from(&mut [0; 2048])
+            .expect("initial audio reaches secondary");
+        let wait = Instant::now();
+        while pending.blocks.load(Relaxed) > 0 {
+            assert!(wait.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        progress.fail("primary unavailable");
+        assert!(progress.secondary_active());
+        let invalid = Frame {
+            jpeg: Arc::from([1, 2, 3]),
+            missed: 0,
+        };
+        for step in 1..7u64 {
+            feed.push(step * 100_000, Some(&invalid), &pilots(step * 4800, 4800));
+        }
+        assert_eq!(pending.pictures.load(Relaxed), 0);
+        feed.finish();
+        worker.join().unwrap().unwrap();
+        assert_eq!(pending.pictures.load(Relaxed), 0);
+        assert_eq!(pending.samples.load(Relaxed), 0);
+        let start = Instant::now();
+        while progress.secondary_active() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(progress.read(), StreamStatus::Failed(_)));
+        assert_eq!(progress.secondary(), Some(StreamStatus::Stopped));
+        let dir = take.dir.clone();
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn pilots(start: u64, frames: u64) -> Vec<f32> {

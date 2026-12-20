@@ -1,7 +1,7 @@
 //! The operator can check the mix without arming an output. Keep input,
 //! WAV and network evidence separate, even when a take ends unexpectedly.
 use super::*;
-use studio_audio::{Format, Signal, Soundcheck};
+use studio_audio::{ChannelRoute, Format, Signal, Soundcheck, programme::Status as MixStatus};
 
 // Sample peak at −3 dBFS on the same scale as the live meters.
 pub(super) const HEADROOM: i64 = 23198;
@@ -45,17 +45,94 @@ pub(super) struct Advice {
     pub colour: Color32,
 }
 
+pub(super) fn programme_ready(audio: bool, status: MixStatus) -> bool {
+    !audio || (!status.pending && !status.saving && status.mix.is_some())
+}
+
+// The audience blend deliberately reduces peaks. Input clipping can
+// therefore be real even if the final stereo meter never reaches zero dBFS.
+fn review_warning(
+    check: Soundcheck,
+    clips: i64,
+    mix: MixStatus,
+    master: Option<MasterStatus>,
+    drive: studio_audio::Drive,
+) -> Option<Advice> {
+    let (title, detail) = if drive.overflow || drive.failed {
+        (
+            "Main WAV incomplete",
+            "Check the backup and receiver. Keep the drives connected.",
+        )
+    } else if matches!(master, Some(MasterStatus::CheckTiming(_))) {
+        (
+            "Check WAV timing",
+            "Listen for gaps and check sync against the picture before using this take.",
+        )
+    } else if mix.raw_clips.contains(&true) {
+        (
+            "Input clipped before mixing",
+            "Check the individual channel gains and listen for distortion.",
+        )
+    } else if mix.audience_error {
+        (
+            "Check audience mic",
+            "Invalid samples were muted. Listen to the programme mix.",
+        )
+    } else if check.dc_offset() {
+        (
+            "Check for DC offset",
+            "Listen to the WAV and check the cable and interface.",
+        )
+    } else if clips > 0 || check.peaks.into_iter().any(|level| level >= 32768) {
+        (
+            "Check for clipping",
+            "Listen to the loudest passages for distortion.",
+        )
+    } else if mix::failed(mix) {
+        (
+            "Check local files",
+            "Check the dry channels and pre-roll in the take folder.",
+        )
+    } else {
+        return None;
+    };
+    Some(Advice {
+        title,
+        detail,
+        colour: GOLD,
+    })
+}
+
+fn rehearsal_picture_ok(status: Status) -> bool {
+    #[cfg(target_os = "macos")]
+    if status.camera_losses > 0
+        || status.holding_frames > 0
+        || status.camera_switching()
+        || status.camera_absent()
+    {
+        return false;
+    }
+    status.movie_error().is_none()
+}
+
 fn assess(
     check: Soundcheck,
     format: Option<Format>,
     stale: bool,
     take: bool,
     pattern: bool,
+    dual_mono: bool,
 ) -> Advice {
     use Signal::*;
     let [l, r] = check.peaks;
     let (title, detail, colour) = if let Some(format) = format {
-        let signal = check.signal(format);
+        // Dual mono is written and streamed as two identical channels.
+        // Keep fault detection on the actual stereo output, including loss
+        // of one side. Only a healthy pair changes its interpretation.
+        let signal = match check.signal(format) {
+            Both | Matched if dual_mono => Mono,
+            other => other,
+        };
         if stale {
             (
                 "Audio input stalled",
@@ -80,6 +157,12 @@ fn assess(
                 } else {
                     "Lower the gain at the mixer, then check again."
                 },
+                GOLD,
+            )
+        } else if check.dc_offset() {
+            (
+                "Check for DC offset",
+                "A channel is holding a high, nearly constant level. Listen on headphones and check the cable and interface.",
                 GOLD,
             )
         } else {
@@ -119,6 +202,11 @@ fn assess(
                     "Little headroom",
                     "Peaks reached −3 dBFS. Leave room for louder passages.",
                     GOLD,
+                ),
+                Mono if dual_mono => (
+                    "Dual mono active",
+                    "The selected mix goes to both sides. Check it on headphones.",
+                    TEAL,
                 ),
                 Mono => (
                     "Mono input active",
@@ -162,6 +250,14 @@ impl Monitor {
         if status.has_audio() {
             self.input.observe(status.soundcheck.frames, now);
         }
+        if status.error().is_some()
+            || self.input.stalled()
+            || status.soundcheck.dc_offset()
+            || mix::failed(session.mix_status())
+            || status.clips > 0
+        {
+            self.rehearsal = None;
+        }
         if let Some(StreamStatus::Receiving(segments)) = session.stream_status() {
             self.segments.observe(segments, now);
         }
@@ -176,8 +272,17 @@ impl Monitor {
             self.rehearsal = status.audio_format().filter(|format| {
                 status.finished()
                     && status.error().is_none()
-                    && status.clips == 0
+                    && rehearsal_picture_ok(status)
                     && s.alerts().count == 0
+                    && !s.alerts().waiting
+                    && review_warning(
+                        status.soundcheck,
+                        status.clips,
+                        s.mix_status(),
+                        s.master_status(),
+                        s.drive(),
+                    )
+                    .is_none()
                     && s.backup().is_none_or(|b| b.saved())
                     && status.soundcheck.heard_all(*format)
                     && matches!(s.master_status(), Some(MasterStatus::Saved(n)) if n > 0)
@@ -252,6 +357,24 @@ impl Monitor {
 }
 
 impl Camera {
+    pub(super) fn programme(&self) -> MixStatus {
+        self.session
+            .as_ref()
+            .map(Session::mix_status)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn audio_review(&self) -> Option<Advice> {
+        let session = self.session.as_ref()?;
+        review_warning(
+            self.status.soundcheck,
+            self.status.clips,
+            session.mix_status(),
+            session.master_status(),
+            session.drive(),
+        )
+    }
+
     pub(super) fn mix(&self) -> Advice {
         let s = self.status;
         let take = self.has_take();
@@ -297,6 +420,11 @@ impl Camera {
                 colour: GOLD,
             };
         }
+        if (s.finished() || !self.health.stalled() && self.programme().raw_clips.contains(&true))
+            && let Some(advice) = self.audio_review()
+        {
+            return advice;
+        }
         if s.finished() && self.health.alerts.waiting {
             return Advice {
                 title: "No sustained sound detected",
@@ -335,12 +463,23 @@ impl Camera {
                 colour: GOLD,
             };
         }
+        let programme = self.programme();
+        if !take && !s.finished() && !programme_ready(s.has_audio(), programme) {
+            return Advice {
+                title: "Checking programme mix…",
+                detail: "Wait for the selected channels before recording or sending.",
+                colour: GOLD,
+            };
+        }
         assess(
             s.soundcheck,
             s.audio_format(),
             !s.finished() && self.health.stalled(),
             take,
             self.video.is_none(),
+            programme
+                .mix
+                .is_some_and(|mix| matches!(mix.route, ChannelRoute::Mono(_))),
         )
     }
 
@@ -348,6 +487,10 @@ impl Camera {
         !self.has_take()
             && self.health.rehearsal.is_some()
             && self.health.rehearsal == self.status.audio_format()
+            && !self.health.stalled()
+            && self.status.error().is_none()
+            && self.audio_review().is_none()
+            && programme_ready(self.status.has_audio(), self.programme())
     }
 
     pub(super) fn check_panel(&mut self, ui: &mut Ui) {
@@ -355,9 +498,13 @@ impl Camera {
         let advice = self.mix();
         let finished = self.status.finished();
         let session = self.session.as_ref().unwrap();
-        let wav = self
-            .health
-            .wav_state(session.master_status(), self.status.has_audio());
+        let drive = session.drive();
+        let wav = if drive.failed || drive.overflow {
+            ("Incomplete", GOLD)
+        } else {
+            self.health
+                .wav_state(session.master_status(), self.status.has_audio())
+        };
         let stream = if self.status.short_rehearsal(session.stream_status()) {
             ("Short copy", GOLD)
         } else {
@@ -438,16 +585,16 @@ mod tests {
             rate: 48000,
             channels: 2,
         };
-        let read = |samples: [f32; 2]| {
+        let read = |[l, r]: [f32; 2]| {
             let mut check = Soundcheck::default();
             check
-                .observe(format, samples.into_iter().cycle().take(96000))
+                .observe(format, [l, r, -l, -r].into_iter().cycle().take(96000))
                 .unwrap();
             check
         };
-        let assess = |s, fmt, stale, take| super::assess(s, fmt, stale, take, false);
+        let assess = |s, fmt, stale, take| super::assess(s, fmt, stale, take, false, false);
         assert_eq!(
-            super::assess(read([0.75, 0.25]), Some(format), false, false, true).title,
+            super::assess(read([0.75, 0.25]), Some(format), false, false, true, false).title,
             "Both test tones active"
         );
         for (samples, label) in [
@@ -467,7 +614,7 @@ mod tests {
         }
         let mut clipped = read([1., 0.1]);
         clipped
-            .observe(format, [0., 0.1].into_iter().cycle().take(192000))
+            .observe(format, [0., 0.1, 0., -0.1].into_iter().cycle().take(192000))
             .unwrap();
         assert_eq!(
             assess(clipped, Some(format), false, true).title,
@@ -486,6 +633,115 @@ mod tests {
                 .detail
                 .contains("distortion")
         );
+    }
+
+    #[test]
+    fn sustained_hot_dc_prompts_a_wiring_check_in_preview_and_during_a_take() {
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let mut check = Soundcheck::default();
+        check
+            .observe(format, [0.9, 0.9].into_iter().cycle().take(96000))
+            .unwrap();
+        assert!(!check.heard_all(format));
+        for take in [false, true] {
+            let advice = assess(check, Some(format), false, take, false, true);
+            assert_eq!(advice.title, "Check for DC offset");
+            assert_eq!(advice.colour, GOLD);
+        }
+        check.observe(format, [1., 0.].into_iter()).unwrap();
+        assert_eq!(
+            assess(check, Some(format), false, false, false, false).title,
+            "Left channel clipped"
+        );
+    }
+
+    #[test]
+    fn intentional_dual_mono_preserves_headroom_and_stereo_fault_warnings() {
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let advice = |[l, r]: [f32; 2], dual| {
+            let mut check = Soundcheck::default();
+            check
+                .observe(format, [l, r, -l, -r].into_iter().cycle().take(96000))
+                .unwrap();
+            assess(check, Some(format), false, false, true, dual)
+        };
+        assert_eq!(advice([0.2, 0.2], false).title, "Left and right match");
+        assert_eq!(advice([0.2, 0.2], true).title, "Dual mono active");
+        assert_eq!(advice([0.8, 0.8], true).title, "Little headroom");
+        assert_eq!(advice([1., 1.], true).title, "Both channels clipped");
+        assert_eq!(advice([0.1, 0.], true).title, "Right channel quiet");
+        assert_eq!(advice([0.1, -0.1], true).title, "Sound may cancel in mono");
+    }
+
+    #[test]
+    fn finished_take_review_cannot_hide_input_or_writer_faults() {
+        let mut check = Soundcheck::default();
+        let mut mix = MixStatus::default();
+        let good = Some(MasterStatus::Saved(48000));
+        let mut drive = studio_audio::Drive::default();
+        assert!(review_warning(check, 0, mix, good, drive).is_none());
+        mix.raw_clips[2] = true;
+        assert_eq!(
+            review_warning(check, 0, mix, good, drive).unwrap().title,
+            "Input clipped before mixing"
+        );
+        mix.raw_clips[2] = false;
+        check
+            .observe(
+                Format {
+                    rate: 48000,
+                    channels: 2,
+                },
+                [0.8, 0.8].into_iter().cycle().take(96000),
+            )
+            .unwrap();
+        assert_eq!(
+            review_warning(check, 0, mix, good, drive).unwrap().title,
+            "Check for DC offset"
+        );
+        assert_eq!(
+            review_warning(check, 0, mix, Some(MasterStatus::CheckTiming(48000)), drive)
+                .unwrap()
+                .title,
+            "Check WAV timing"
+        );
+        drive.overflow = true;
+        assert_eq!(
+            review_warning(check, 0, mix, good, drive).unwrap().title,
+            "Main WAV incomplete"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_holding_picture_does_not_certify_the_rehearsed_camera() {
+        let mut status = Status::default();
+        assert!(rehearsal_picture_ok(status));
+        status.holding_frames = 3;
+        assert!(!rehearsal_picture_ok(status));
+        status.holding_frames = 0;
+        status.camera_losses = 1;
+        assert!(!rehearsal_picture_ok(status));
+    }
+
+    #[test]
+    fn preparation_waits_for_new_channels_and_previous_writers() {
+        let mut status = MixStatus::default();
+        assert!(programme_ready(false, status));
+        assert!(!programme_ready(true, status));
+        status.mix = Some(studio_audio::programme::Mix::new(2).unwrap());
+        assert!(programme_ready(true, status));
+        status.pending = true;
+        assert!(!programme_ready(true, status));
+        status.pending = false;
+        status.saving = true;
+        assert!(!programme_ready(true, status));
     }
 
     #[test]
