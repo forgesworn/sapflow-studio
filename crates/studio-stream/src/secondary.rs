@@ -38,7 +38,9 @@ const MAX_AAC: usize = 8191 - 7; // ADTS length includes the seven-byte header.
 const CONNECT: Duration = Duration::from_secs(2);
 // The secondary is prebuffered. Reserve time for repeated NAKs and
 // retransmits on a lossy uplink without slowing the primary or WAV.
-const RECOVERY_WINDOW: Duration = Duration::from_millis(1200);
+// In a 60 ms RTT trial the ninth copy took 1.4 s to arrive after
+// losses on both the forward and feedback paths.
+const RECOVERY_WINDOW: Duration = Duration::from_secs(2);
 const QUEUE: usize = 192;
 const MAX_AGE: Duration = Duration::from_secs(4);
 const MAX_DRAIN: Duration = Duration::from_secs(14);
@@ -778,7 +780,7 @@ mod tests {
 
     #[test]
     fn drain_budget_is_bounded_even_for_an_unreasonable_receiver() {
-        assert_eq!(drain_budget(Duration::ZERO), Duration::from_millis(5450));
+        assert_eq!(drain_budget(Duration::ZERO), Duration::from_millis(7050));
         assert_eq!(
             drain_budget(Duration::from_secs(4)),
             Duration::from_millis(11050)
@@ -855,7 +857,7 @@ mod tests {
                         assert!(listener.accept(id, Instant::now()));
                         assert_eq!(
                             listener.latency(id),
-                            Some(latency.max(Duration::from_millis(1200)))
+                            Some(latency.max(Duration::from_secs(2)))
                         );
                         connected = true;
                     }

@@ -46,7 +46,7 @@ manual switch, a private hold and the return to air too.
   travels in clear text. Keep keys and passwords out of the path. The
   receiver must allow publication without credentials in that ID. Keep
   the open-publish example on loopback.
-- Studio asks for a 1.2 second SRT recovery window. Start both feeds
+- Studio asks for a two-second SRT recovery window. Start both feeds
   before the opening note. A receiver can request a longer window.
   Only the second feed incurs this delay. Confirm that the correct
   receiver is playing before arming automatic switching.
@@ -54,7 +54,7 @@ manual switch, a private hold and the return to air too.
   packet. Even a normal stop can hide a receiver that gave up on an
   earlier packet. Check the receiver's drop count, its recording status
   and the audience return. If Studio's queue fills, it stops that feed
-  and reports the failure. At a normal stop Studio allows 5.45 seconds
+  and reports the failure. At a normal stop Studio allows 7.05 seconds
   for the usual connection, up to 14 seconds with a longer negotiated
   window. Keep Studio open until it finishes.
 - Both streams share the mixer, encoder and computer, and can share an

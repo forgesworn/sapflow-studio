@@ -320,7 +320,7 @@ fn trial(fixture: &Fixture, frames: &[Vec<u8>], seed: u64, loss: u64) {
         "seed={seed} loss={loss}% latency={latency:?} ack={ack:?} first={first:?} erased={} retries={retries} decrypted={}/{} dropped={}",
         link.erased, stats.decrypted, unique, stats.dropped
     );
-    assert_eq!(latency, Some(Duration::from_millis(1200)));
+    assert_eq!(latency, Some(Duration::from_secs(2)));
     assert!(ack.is_some() && first.is_some());
     assert_eq!(offered, FRAMES);
     assert_eq!(progress.read(), Status::Starting);
