@@ -932,7 +932,7 @@ impl Broadcast {
         if audio_only && (audio.is_none() || matches!(destination, Destination::Rehearsal(_))) {
             return Err(MEDIA);
         }
-        let fallback = !audio_only && destination.rescue_audio(audio);
+        let fallback = destination.rescue_audio(audio);
         let (wire, receiver) = match destination {
             Destination::Rehearsal(path) => {
                 let (socket, receiver) = rehearsal::start(path, progress.clone(), audio.is_some())?;
@@ -975,8 +975,9 @@ impl Broadcast {
             }
         };
         // Wire has received Publish.Start, but we only advertise Sending
-        // after a media write. Allow opted-in sound to escape an encoder
-        // stall during this interval, never a refused or unfinished open.
+        // after a media write. Opted-in sound may escape a stalled encoder
+        // or retry a direct audio-only opener's first failed AAC write.
+        // A refused or unfinished open never reaches this point.
         progress.activity().authorised_fallback = fallback;
         Ok(Self {
             wire,

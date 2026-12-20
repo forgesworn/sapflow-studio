@@ -71,6 +71,8 @@ struct PublishGate {
 
 #[derive(Clone, Copy)]
 enum WireFault {
+    // Drop the first connection after the opener has processed Publish.Start.
+    DropAfterStart,
     // Drop after one unit, optionally advertising the next SF1 count.
     DropAfterOne(Option<u64>),
     // Keep the socket healthy but set or suppress its terminal count.
@@ -175,6 +177,15 @@ impl MockRtmp {
                 while let Some(event) = conn.poll().unwrap() {
                     match event {
                         Event::Publish { .. } => {
+                            if index == 0 && matches!(fault, Some(WireFault::DropAfterStart)) {
+                                conn.accept_publish();
+                                socket.write_all(&conn.take_output()).unwrap();
+                                let g = gate.take().unwrap();
+                                g.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                                socket.shutdown(std::net::Shutdown::Both).unwrap();
+                                g.arrived.send(()).unwrap();
+                                return received;
+                            }
                             if let Some(g) = gate.take() {
                                 g.arrived.send(()).unwrap();
                                 g.release.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -184,7 +195,7 @@ impl MockRtmp {
                                 Some(WireFault::DropAfterOne(count)) => {
                                     count.map(|n| if index == 0 { 0 } else { n })
                                 }
-                                None => None,
+                                None | Some(WireFault::DropAfterStart) => None,
                             };
                             if let Some(count) = start {
                                 socket.write_all(&conn.take_output()).unwrap();
@@ -220,7 +231,7 @@ impl MockRtmp {
                                 Some(WireFault::DropAfterOne(n)) => {
                                     n.map(|before| before + received.audio.len() as u64)
                                 }
-                                None => None,
+                                None | Some(WireFault::DropAfterStart) => None,
                             };
                             if let Some(n) = count {
                                 let _ = socket.write_all(&receipt(false, n, false));
@@ -596,6 +607,70 @@ fn shed_opening_idr_starts_with_one_audio_only_connection() {
     assert!(conns[0].finished && conns[0].video.is_empty());
     assert_eq!(
         conns[0].audio.iter().map(|(_, b)| b[0]).collect::<Vec<_>>(),
+        (0..16).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn direct_audio_only_retries_a_disconnect_before_the_first_media_write() {
+    let (closed, notice) = mpsc::sync_channel(1);
+    let (release, ready) = mpsc::sync_channel(1);
+    let gate = PublishGate {
+        conn_index: 0,
+        arrived: closed,
+        release: ready,
+    };
+    let mock = MockRtmp::with_fault(Some(gate), None, Some(WireFault::DropAfterStart));
+    let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+    let queue = Arc::new(Queue {
+        rescue_audio: true,
+        ..Default::default()
+    });
+    let mut owner = Owner {
+        secondary: None,
+        tx,
+        queue: queue.clone(),
+        video: VideoBudget::default(),
+        newest: 0,
+        rate: Arc::default(),
+    };
+    // Discard an already queued picture on the direct sound-only opener.
+    // Its retirement tells the peer that admission has actually completed.
+    owner
+        .offer(
+            23,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    owner.invalid_picture().unwrap();
+    let dest = mock.server(true);
+    let worker =
+        thread::spawn(move || publish(dest, Some(AacRate::Hz48000), &queue.progress, &queue, rx));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_until(deadline, || owner.queue.sent.load(Relaxed) == 23);
+    assert_eq!(owner.queue.progress.read(), StreamStatus::Starting);
+    release.send(()).unwrap();
+    notice.recv_timeout(Duration::from_secs(5)).unwrap();
+    for i in 0..16u64 {
+        owner
+            .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    owner.end();
+    let progress = owner.queue.progress.clone();
+    drop(owner);
+    worker.join().unwrap().unwrap();
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    assert_eq!(progress.recoveries(), 1);
+    let conns = mock.finish();
+    assert_eq!(conns.len(), 2);
+    assert!(conns[0].audio.is_empty() && !conns[0].finished);
+    assert!(conns[1].finished && conns[1].video.is_empty());
+    assert_eq!(
+        conns[1].audio.iter().map(|(_, b)| b[0]).collect::<Vec<_>>(),
         (0..16).collect::<Vec<_>>()
     );
 }
