@@ -330,10 +330,32 @@ static BOOL sfTestReadPreviewPixel(SFCamera *fixture, uint8_t *outRGBA, SFStatus
     return YES;
 }
 
-static SFCamera *sfTestSwitchFixture(NSString *cameraID, SFTestCaptureSession **outSession,
+// An empty dispatch group does not mean its notification has run.
+// Observe the same final state a client reads, after the capture queue
+// publishes it, even when setup and teardown finish on different turns.
+@interface SFTestSwitchCamera : SFCamera
+@property(nonatomic, strong) dispatch_semaphore_t publishedDone;
+@end
+
+@implementation SFTestSwitchCamera
+- (void)publish {
+    [super publish];
+    if (_state.done)
+        dispatch_semaphore_signal(_publishedDone);
+}
+@end
+
+static BOOL sfTestClosed(SFTestSwitchCamera *fixture) {
+    return sfTestDrain(fixture) &&
+           !dispatch_semaphore_wait(fixture.publishedDone,
+                                    dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+}
+
+static SFTestSwitchCamera *sfTestSwitchFixture(NSString *cameraID, SFTestCaptureSession **outSession,
                                      SFTestVideoOutput **outOutput,
                                      SFTestCaptureSession **outAudio) {
-    SFCamera *fixture = [SFCamera new];
+    SFTestSwitchCamera *fixture = [SFTestSwitchCamera new];
+    fixture.publishedDone = dispatch_semaphore_create(0);
     fixture->_queue = dispatch_queue_create("studio.test.switch.owner",
                                             DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL);
     fixture->_cameraSetupQueue = dispatch_queue_create("studio.test.switch.setup",
@@ -1091,7 +1113,7 @@ static BOOL sfTestSwitchClosingMidFlight(void) {
         SFTestCaptureSession *sessionA = nil;
         SFTestVideoOutput *outputA = nil;
         SFTestCaptureSession *audioSession = nil;
-        SFCamera *fixture = sfTestSwitchFixture(@"cam-a", &sessionA, &outputA, &audioSession);
+        SFTestSwitchCamera *fixture = sfTestSwitchFixture(@"cam-a", &sessionA, &outputA, &audioSession);
         if (!sfTestDeliverFrame(fixture, outputA, SFWidth, SFHeight, 0, 0, 255, NO, 0.1))
             return NO;
 
@@ -1140,7 +1162,7 @@ static BOOL sfTestSwitchClosingMidFlight(void) {
                  audioSession.stopCount == 0;
         }
         dispatch_semaphore_signal(allowWarmFinish);
-        if (!sfTestDrain(fixture))
+        if (!sfTestClosed(fixture))
             return NO;
         SFStatus finished = [fixture read:NULL after:0];
         SFSwitchSnapshot snap = [fixture switchStatus];
@@ -1159,7 +1181,7 @@ static BOOL sfTestSwitchClosingMidFlight(void) {
         SFTestCaptureSession *sessionA = nil;
         SFTestVideoOutput *outputA = nil;
         SFTestCaptureSession *audioSession = nil;
-        SFCamera *fixture = sfTestSwitchFixture(@"cam-a", &sessionA, &outputA, &audioSession);
+        SFTestSwitchCamera *fixture = sfTestSwitchFixture(@"cam-a", &sessionA, &outputA, &audioSession);
         if (!sfTestDeliverFrame(fixture, outputA, SFWidth, SFHeight, 0, 0, 255, NO, 0.1))
             return NO;
 
@@ -1207,7 +1229,7 @@ static BOOL sfTestSwitchClosingMidFlight(void) {
         }
         if (queueSuspended)
             dispatch_resume(fixture->_queue);
-        if (!sfTestDrain(fixture))
+        if (!sfTestClosed(fixture))
             return NO;
         SFStatus finished = [fixture read:NULL after:0];
         SFSwitchSnapshot snap = [fixture switchStatus];
@@ -1225,7 +1247,7 @@ static BOOL sfTestSwitchClosingMidFlight(void) {
         SFTestCaptureSession *sessionA = nil;
         SFTestVideoOutput *outputA = nil;
         SFTestCaptureSession *audioSession = nil;
-        SFCamera *fixture = sfTestSwitchFixture(@"cam-a", &sessionA, &outputA, &audioSession);
+        SFTestSwitchCamera *fixture = sfTestSwitchFixture(@"cam-a", &sessionA, &outputA, &audioSession);
         if (!sfTestDeliverFrame(fixture, outputA, SFWidth, SFHeight, 0, 0, 255, NO, 0.1))
             return NO;
 
@@ -1257,7 +1279,7 @@ static BOOL sfTestSwitchClosingMidFlight(void) {
         if (!sessionA.running || !sessionB || !sessionB.running)
             return NO;
         [fixture close];
-        if (!sfTestDrain(fixture))
+        if (!sfTestClosed(fixture))
             return NO;
         SFStatus finished = [fixture read:NULL after:0];
         SFSwitchSnapshot snap = [fixture switchStatus];
