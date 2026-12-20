@@ -1730,15 +1730,19 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     _lastAudio = _lastVideo = _lastCameraVideo = [self currentTime];
     _nextPatternTick = _lastAudio;
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
-    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 30,
-                              NSEC_PER_MSEC);
+    BOOL patternAudio = !_camera && _state.audio;
+    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              patternAudio ? DISPATCH_TIME_FOREVER : NSEC_PER_SEC / 30, NSEC_PER_MSEC);
     __weak SFCamera *owner = self;
     dispatch_source_set_event_handler(_timer, ^{
         SFCamera *camera = owner;
         if (!camera || !camera->_timer)
             return;
-        if (!camera->_camera && camera->_state.audio) {
-            [camera deliverPatternAudio];
+        if (patternAudio) {
+            int64_t delay = [camera deliverPatternAudio];
+            if (camera->_timer)
+                dispatch_source_set_timer(camera->_timer, dispatch_time(DISPATCH_TIME_NOW, delay),
+                                          DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
         } else {
             unsigned long ticks = camera->_camera ? 1 : dispatch_source_get_data(camera->_timer);
             for (unsigned long i = 0; i < MIN(ticks, 3ul) && !camera->_closing; ++i)
@@ -1890,11 +1894,11 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     }
 }
 
-// A repeating timer can merge wakeups under sustained encoder pressure.
-// Keep the generated input on its 48 kHz clock. One turn admits at most
-// three blocks and any remaining debt stays on the clock for the next.
-// The generated frame number may reset at Record. The input clock must not.
-- (void)deliverPatternAudio {
+// Re-arm against the next 48 kHz block. An early wake must wait only
+// the remaining fraction, never a whole picture period. Limit catch-up
+// to three blocks per turn so capture commands can still run. Record
+// can reset the generated frame number but never this input clock.
+- (int64_t)deliverPatternAudio {
     for (int i = 0; i < 3 && !_closing; ++i) {
         double arrival = [self currentTime];
         double late = arrival - _nextPatternTick;
@@ -1906,7 +1910,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             break;
         if (late > 3.) {
             [self stop:SFInterrupted];
-            return;
+            return 0;
         }
         _nextPatternTick += 1. / 30.;
         @autoreleasepool {
@@ -1922,6 +1926,8 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         _worstTurn = MAX(_worstTurn, elapsed);
 #endif
     }
+    double remaining = _nextPatternTick - [self currentTime];
+    return remaining > 0. ? (int64_t)ceil(remaining * NSEC_PER_SEC) : 0;
 }
 
 - (void)tickLateBy:(double)late {

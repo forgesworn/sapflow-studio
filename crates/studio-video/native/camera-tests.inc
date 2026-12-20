@@ -1605,14 +1605,26 @@ bool sf_pattern_clock_selftest(void *bus, void *master, bool pressure, bool pace
                 }
             };
             for (int i = 0; i < 120 && desk->_testFrame < 120 && !desk->_closing; ++i) {
+                if (!pressure && i && i % 3 == 0) {
+                    // A timer firing 2.4 ms early owes a short wait. A full
+                    // 33 ms sleep would trigger a needless adaptive skip.
+                    desk->_fakeTime = desk->_nextPatternTick - .0024;
+                    int64_t delay = [desk deliverPatternAudio];
+                    ok &= desk->_testFrame == i && delay >= 2399999 && delay <= 2400001;
+                    desk->_fakeTime += (double)delay / NSEC_PER_SEC;
+                }
                 desk->_fakeTime = MAX(desk->_fakeTime, desk->_nextPatternTick);
                 pace(desk->_fakeTime);
-                [desk deliverPatternAudio];
+                int64_t delay = [desk deliverPatternAudio];
+                if (desk->_fakeTime >= desk->_nextPatternTick)
+                    ok &= delay == 0;
+                if (!pressure)
+                    ok &= delay >= 33333332 && delay <= 33333335;
             }
             movie.picture = nil;
             [desk refreshStateFromMovie];
             SFStatus state = desk->_state;
-            ok = !movie.wrongClock && !desk->_closing && desk->_testFrame == 120 &&
+            ok &= !movie.wrongClock && !desk->_closing && desk->_testFrame == 120 &&
                  state.masterFrame == 119 * 1600 && state.dropped == 0 &&
                  state.frames == (pressure ? 117 : 120) &&
                  state.movieSkipped == (pressure ? 3 : 0) &&
