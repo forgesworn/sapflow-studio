@@ -17,7 +17,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering::Relaxed},
+        atomic::{
+            AtomicU8,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -33,9 +36,12 @@ const MAX_AAC: usize = 8191 - 7; // ADTS length includes the seven-byte header.
 // The oldest frame must survive a full connection attempt plus scheduling
 // and catch-up. The channel still holds less than 1.6 MiB of raw AAC.
 const CONNECT: Duration = Duration::from_secs(2);
+// The secondary is prebuffered. Reserve time for repeated NAKs and
+// retransmits on a lossy uplink without slowing the primary or WAV.
+const RECOVERY_WINDOW: Duration = Duration::from_millis(1200);
 const QUEUE: usize = 192;
 const MAX_AGE: Duration = Duration::from_secs(4);
-const DRAIN: Duration = Duration::from_secs(5);
+const MAX_DRAIN: Duration = Duration::from_secs(14);
 const SEND_DEADLINE: Duration = Duration::from_secs(1);
 const TRANSMIT_BURST: usize = 16;
 const ACTIVE: u8 = 0;
@@ -131,7 +137,7 @@ impl Secondary {
             if progress.secondary() == Some(Status::Stopping) {
                 return Ok(());
             }
-            if state.load(Relaxed) != ACTIVE {
+            if state.load(Acquire) != ACTIVE {
                 ending(state)?;
                 // The capture thread may queue a whole short take and
                 // close before this worker has had its first time slice.
@@ -157,7 +163,7 @@ impl Secondary {
                 stream_id: self.stream_id,
                 crypto: self.crypto,
                 connect_timeout: CONNECT,
-                latency: Duration::from_millis(300),
+                latency: RECOVERY_WINDOW,
                 send: SendConfig {
                     max_packets: 256,
                     max_bytes: 384 * 1024,
@@ -253,7 +259,7 @@ impl SecondarySender {
     pub fn end(&self) {
         let _ = self
             .state
-            .compare_exchange(ACTIVE, ENDING, Relaxed, Relaxed);
+            .compare_exchange(ACTIVE, ENDING, Release, Relaxed);
     }
 
     /// Optional bounded drain for shutdown workers. Drop never waits.
@@ -261,7 +267,7 @@ impl SecondarySender {
         self.end();
         let _ = self
             .finished
-            .recv_timeout(DRAIN + Duration::from_millis(250));
+            .recv_timeout(MAX_DRAIN + Duration::from_millis(250));
     }
 }
 
@@ -269,6 +275,14 @@ impl Drop for SecondarySender {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+// Until the handshake completes, allow for the requested latency.
+// The receiver may require a longer one. Bound the total including
+// setup, one send deadline, retransmission, timed delivery and guard.
+fn drain_budget(latency: Duration) -> Duration {
+    let window = latency.clamp(RECOVERY_WINDOW, MAX_DRAIN);
+    MAX_DRAIN.min(CONNECT + SEND_DEADLINE + 2 * window + Duration::from_millis(50))
 }
 
 fn ending(state: &AtomicU8) -> Result<()> {
@@ -479,11 +493,11 @@ fn pump(
             return Ok(());
         }
         let now = Instant::now();
-        if state.load(Relaxed) != ACTIVE {
+        if state.load(Acquire) != ACTIVE {
             ending(state)?;
             // An accepted first frame owns its bounded handshake even
             // after normal close. Cancellation above still wins at once.
-            if now.duration_since(*stopping.get_or_insert(now)) >= DRAIN {
+            if now.duration_since(*stopping.get_or_insert(now)) >= drain_budget(latency) {
                 return Err(SLOW);
             }
         }
@@ -510,11 +524,13 @@ fn pump(
             }
         }
         let can_send = link.outbox.flush_pending(&mut link.socket, Instant::now)?;
+        let mut submitted = false;
         if publisher.is_ready() && can_send {
             if let Some(frame) = pending.take().or_else(|| rx.try_recv().ok()) {
                 last_offer = frame.offered;
                 let sample = frame.sample(origin, audio.sample_rate(), &codec)?;
                 publisher.push(Instant::now(), sample).map_err(|_| MEDIA)?;
+                submitted = true;
             } else if stopping.is_none() && now.saturating_duration_since(last_offer) > MAX_AGE {
                 return Err(MEDIA);
             } else if stopping.is_some() && publisher.stats().transport.send.buffered_packets == 0 {
@@ -532,6 +548,16 @@ fn pump(
         }
         if publisher.stats().transport.send.expired_packets > 0 {
             return Err(SLOW);
+        }
+        // Do not charge every queued AAC unit a poll sleep after the
+        // handshake. Check cancellation, timers and receiver traffic
+        // between submissions. Resume normal pacing at a quarter of
+        // the transport packet limit, well before its buffer fills.
+        if submitted
+            && link.outbox.is_empty()
+            && publisher.stats().transport.send.buffered_packets < 64
+        {
+            continue;
         }
         let max_wait = if link.outbox.is_empty() {
             Duration::from_millis(4)
@@ -750,7 +776,27 @@ mod tests {
         assert_eq!(progress.secondary(), Some(Status::Failed(CONNECTION)));
     }
 
+    #[test]
+    fn drain_budget_is_bounded_even_for_an_unreasonable_receiver() {
+        assert_eq!(drain_budget(Duration::ZERO), Duration::from_millis(5450));
+        assert_eq!(
+            drain_budget(Duration::from_secs(4)),
+            Duration::from_millis(11050)
+        );
+        assert_eq!(drain_budget(Duration::MAX), Duration::from_secs(14));
+    }
+
+    #[test]
+    fn longer_negotiated_delivery_survives_normal_stop() {
+        // An ACK can precede timed delivery by more than five seconds.
+        encrypted_drain_with_window(true, false, Duration::from_millis(5100), 8);
+    }
+
     fn encrypted_drain(early: bool, lose_tail: bool) {
+        encrypted_drain_with_window(early, lose_tail, Duration::from_millis(120), 5);
+    }
+
+    fn encrypted_drain_with_window(early: bool, lose_tail: bool, latency: Duration, timeout: u64) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(5)))
@@ -759,6 +805,7 @@ mod tests {
             Secondary::new(&socket.local_addr().unwrap().to_string(), PATH, PASSPHRASE).unwrap();
         let mut listener = Listener::new(
             Config {
+                latency,
                 crypto: target.crypto.clone(),
                 ..Default::default()
             },
@@ -769,7 +816,7 @@ mod tests {
         for ms in [0, 21, 43] {
             sender.offer(ms, &Packet::Sound(SILENCE.to_vec()));
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(timeout);
         let mut received = Vec::new();
         let mut datagram = [0; 2048];
         let mut connected = false;
@@ -806,6 +853,10 @@ mod tests {
                     Event::Connect { id, stream_id, .. } => {
                         assert_eq!(stream_id.as_slice(), b"publish:live/event-secondary");
                         assert!(listener.accept(id, Instant::now()));
+                        assert_eq!(
+                            listener.latency(id),
+                            Some(latency.max(Duration::from_millis(1200)))
+                        );
                         connected = true;
                     }
                     Event::Data { payload, .. } => {
@@ -1039,7 +1090,7 @@ mod tests {
                     stream_id: target.stream_id,
                     crypto: target.crypto,
                     connect_timeout: CONNECT,
-                    latency: Duration::from_millis(300),
+                    latency: RECOVERY_WINDOW,
                     send: SendConfig {
                         max_packets: 256,
                         max_bytes: 384 * 1024,
@@ -1161,7 +1212,7 @@ mod tests {
                     stream_id: "publish:live/event-secondary".into(),
                     crypto: None,
                     connect_timeout: CONNECT,
-                    latency: Duration::from_millis(300),
+                    latency: RECOVERY_WINDOW,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1233,7 +1284,7 @@ mod tests {
                     stream_id: "publish:live/event-secondary".into(),
                     crypto: None,
                     connect_timeout: CONNECT,
-                    latency: Duration::from_millis(300),
+                    latency: RECOVERY_WINDOW,
                     ..Default::default()
                 },
                 ..Default::default()
