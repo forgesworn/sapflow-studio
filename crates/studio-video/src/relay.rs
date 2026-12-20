@@ -51,6 +51,8 @@ const PICTURE_BYTES: usize = 3 << 20;
 const MAX_PACKET_BYTES: usize = (1 << 20) - 5;
 const MAX_CONFIG_BYTES: usize = 65536;
 const INVALID_PICTURE: &str = "Stream picture exceeds the encoder limits.";
+#[cfg(target_os = "macos")]
+const LOST_PICTURE: &str = "Stream encoder lost a picture. Check video input and computer load.";
 const FULL: &str = "Stream fell behind. Check the receiver.";
 #[cfg(target_os = "macos")]
 const AUDIO_FULL: &str = "Stream audio queue filled. Check the computer load.";
@@ -532,9 +534,16 @@ unsafe extern "C" fn studio_offer(
         // A native encoder interruption, including a lost callback. Keep
         // the independent secondary alive and respect the operator's opt-in.
         let sender = unsafe { &*owner };
-        if sender.queue.rescue_audio {
-            let gate = &sender.queue.gate;
-            gate.shed(gate.ticket());
+        let gate = &sender.queue.gate;
+        // A suppressed picture cannot break an active reference chain.
+        // Without fallback, stop the primary now, before an AAC queue
+        // timeout can mask the encoder failure or start an unusable stream.
+        if let Some(ticket) = gate.ticket() {
+            if sender.queue.rescue_audio {
+                gate.shed(Some(ticket));
+            } else {
+                sender.queue.progress.fail(LOST_PICTURE);
+            }
         }
         return 0;
     }
@@ -772,21 +781,25 @@ fn native_encoder_loss_gates_only_the_opted_in_picture_track() {
             rate: Arc::default(),
         };
         // SAFETY: the exclusive owner receives the native no-payload marker.
-        let result = unsafe {
-            studio_offer(
-                &mut owner,
-                false,
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-            )
+        let loss = |owner: &mut Owner| unsafe {
+            studio_offer(owner, false, 0, std::ptr::null(), 0, std::ptr::null(), 0)
         };
-        assert_eq!(result, 0);
+        owner.queue.gate.reset(true);
+        assert_eq!(loss(&mut owner), 0);
+        assert!(!owner.queue.gate.lost());
+        assert_eq!(owner.queue.progress.read(), StreamStatus::Starting);
+        owner.queue.gate.reset(false);
+        assert_eq!(loss(&mut owner), 0);
         assert_eq!(owner.queue.gate.lost(), rescue_audio);
         assert_eq!(owner.queue.gate.ticket().is_none(), rescue_audio);
-        assert_eq!(owner.queue.progress.read(), StreamStatus::Starting);
+        assert_eq!(
+            owner.queue.progress.read(),
+            if rescue_audio {
+                StreamStatus::Starting
+            } else {
+                StreamStatus::Failed(LOST_PICTURE)
+            }
+        );
         owner.offer(0, Packet::Sound(vec![7])).unwrap();
         assert!(
             matches!(rx.try_recv(), Ok(Message::Sample(_, 0, _, Packet::Sound(data))) if data == [7])

@@ -489,9 +489,10 @@ fn media(rx: &mpsc::Receiver<Message>, wait: Duration) -> Result<Message> {
     })
 }
 
-// A first authorised connection can take longer to establish than the
-// stale-media timeout. Admit its held opener before the normal handover
-// decision. Once sending, use the full queue age.
+// The initial transport and publish negotiation can outlast MAX_AGE.
+// Direct audio switches from Starting to AudioOnly after just one unit.
+// Its remaining opening backlog gets the same deadline as the first unit.
+// 'opened' never moves on retry. Later arrivals keep their full queue age.
 fn queue_age(
     at: Instant,
     opened: Instant,
@@ -499,7 +500,7 @@ fn queue_age(
     status: StreamStatus,
     now: Instant,
 ) -> Duration {
-    let start = if rescue && status == StreamStatus::Starting {
+    let start = if rescue && matches!(status, StreamStatus::Starting | StreamStatus::AudioOnly) {
         at.max(opened)
     } else {
         at
@@ -1044,6 +1045,22 @@ mod tests {
             .filter_map(|w| (w == packet(w[3])).then_some(w[3]))
             .collect();
         assert_eq!(heard, (0..180).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_the_opening_audio_backlog_excludes_setup_time() {
+        let at = Instant::now();
+        let opened = at + Duration::from_millis(5500);
+        let age = |at, now| queue_age(at, opened, true, StreamStatus::AudioOnly, now);
+        let stale = MAX_AGE + Duration::from_millis(1);
+        assert_eq!(age(at, opened), Duration::ZERO);
+        assert_eq!(age(at, opened + stale), stale);
+        let later = opened + Duration::from_secs(6);
+        assert_eq!(age(later, later + stale), stale);
+        assert_eq!(
+            queue_age(at, opened, false, StreamStatus::AudioOnly, opened),
+            opened - at
+        );
     }
 
     #[test]

@@ -612,6 +612,93 @@ fn shed_opening_idr_starts_with_one_audio_only_connection() {
 }
 
 #[test]
+fn direct_audio_only_drains_a_slow_open_on_one_healthy_socket() {
+    let mock = MockRtmp::start(None);
+    let dir = TestDir::new("direct-slow-open");
+    let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+    let owner = owner.unwrap();
+    let queue = &owner.queue;
+    queue.gate.shed(queue.gate.ticket());
+    // Simulate the queue timestamps after transport + RTMP set-up took
+    // four seconds. Use a real peer and normal admission for the drain.
+    let start = Instant::now() - Duration::from_secs(4);
+    for i in 0..188u64 {
+        let ms = i * 1024 / 48;
+        queue.bytes.fetch_add(1, Relaxed);
+        queue.samples.fetch_add(1, Relaxed);
+        owner
+            .tx
+            .try_send(Message::Sample(
+                start + Duration::from_millis(ms),
+                ms,
+                1,
+                Packet::Sound(vec![i as u8]),
+            ))
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_until(deadline, || queue.sent.load(Relaxed) == 187 * 1024 / 48);
+    owner.end();
+    drop(owner);
+    wait_until(deadline, || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    assert_eq!(progress.recoveries(), 0);
+    let conns = mock.finish();
+    assert_eq!(conns.len(), 1);
+    assert!(conns[0].finished && conns[0].video.is_empty());
+    assert_eq!(
+        conns[0].audio.iter().map(|(_, b)| b[0]).collect::<Vec<_>>(),
+        (0..188).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_loss_without_fallback_refuses_the_primary_but_keeps_the_backup() {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let mock = MockRtmp::start(None);
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut server = LocalServer::new(mock.port, "test").unwrap();
+    server.secondary = Some(
+        studio_stream::Secondary::new(
+            &socket.local_addr().unwrap().to_string(),
+            "live/event-secondary",
+            "",
+        )
+        .unwrap(),
+    );
+    let dir = TestDir::new("loss-secondary");
+    let (progress, _, owner) =
+        publisher(Destination::Local(server), &dir.0, Some(AacRate::Hz48000));
+    let mut owner = owner.unwrap();
+    // SAFETY: the sole producer reports a failed first encoder generation.
+    unsafe {
+        studio_offer(
+            &mut owner,
+            false,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+        );
+    }
+    owner.offer(0, Packet::Sound(vec![7])).unwrap();
+    assert!(progress.secondary_active());
+    assert!(matches!(progress.read(), StreamStatus::Failed(reason) if reason.contains("picture")));
+    assert_eq!(owner.queue.samples.load(Relaxed), 0);
+    owner.end();
+    drop(owner);
+    progress.stop_sending();
+    wait_until(Instant::now() + Duration::from_secs(3), || {
+        !progress.secondary_active() && !progress.report_pending()
+    });
+    assert!(mock.finish().is_empty());
+}
+
+#[test]
 fn direct_audio_only_retries_a_disconnect_before_the_first_media_write() {
     let (closed, notice) = mpsc::sync_channel(1);
     let (release, ready) = mpsc::sync_channel(1);
