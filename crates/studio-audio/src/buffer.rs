@@ -43,6 +43,8 @@ pub struct BackupStatus {
     pub result: Option<Result<u64, &'static str>>,
     pub clean: bool,
     pub cue_error: bool,
+    /// The WAV result and the video capture clock are separate evidence.
+    pub check_timing: bool,
 }
 
 impl BackupStatus {
@@ -73,6 +75,7 @@ impl WavProgress {
             result: b.result(),
             clean: b.clean(),
             cue_error: b.state.cue_error.load(Relaxed),
+            check_timing: false,
         })
     }
 

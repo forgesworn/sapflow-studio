@@ -58,6 +58,8 @@ pub(super) fn show(ui: &mut Ui, b: &BackupStatus, stopping: bool) {
 fn state(b: &BackupStatus, stopping: bool) -> (&'static str, Color32) {
     if b.failed() {
         ("Failed", GOLD)
+    } else if b.check_timing && (b.saved() || b.result.is_none()) {
+        ("Check timing", GOLD)
     } else if b.saved() {
         ("Saved", TEAL)
     } else if b.result.is_some() {
@@ -72,5 +74,27 @@ fn state(b: &BackupStatus, stopping: bool) -> (&'static str, Color32) {
         ("Starting…", DIM)
     } else {
         ("Recording", TEAL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_timing_warning_never_masks_a_failed_wav() {
+        let mut b = BackupStatus {
+            directory: "backup".into(),
+            frames: 48000,
+            drive: Default::default(),
+            result: Some(Ok(48000)),
+            clean: true,
+            cue_error: false,
+            check_timing: true,
+        };
+        assert!(b.saved());
+        assert_eq!(state(&b, true), ("Check timing", GOLD));
+        b.result = Some(Err("full"));
+        assert_eq!(state(&b, true), ("Failed", GOLD));
     }
 }

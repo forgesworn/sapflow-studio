@@ -293,7 +293,7 @@ impl Monitor {
                         s.drive(),
                     )
                     .is_none()
-                    && s.backup().is_none_or(|b| b.saved())
+                    && s.backup().is_none_or(|b| b.saved() && !b.check_timing)
                     && status.soundcheck.heard_all(*format)
                     && matches!(s.master_status(), Some(MasterStatus::Saved(n)) if n > 0)
                     && matches!(s.stream_status(), Some(StreamStatus::Saved(n)) if n > 0)
@@ -409,7 +409,9 @@ impl Camera {
                 detail: if let Some(b) = self.session.as_ref().and_then(Session::backup)
                     && !b.failed()
                 {
-                    if b.saved() {
+                    if b.saved() && b.check_timing {
+                        "Backup saved. Check its timing against the picture."
+                    } else if b.saved() {
                         "Backup saved. Listen through the end of the take."
                     } else {
                         "Watch the backup and stream. Keep both drives connected."

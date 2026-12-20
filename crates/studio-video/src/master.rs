@@ -193,8 +193,12 @@ impl Master {
         ))
     }
 
+    pub fn backup_clock_warning(&self) -> bool {
+        self.clock.backup_warning()
+    }
+
     pub fn poll_status(&self) -> MasterStatus {
-        if self.progress.result().is_none() || self.clock.pending() {
+        if !self.progress.finished() || self.clock.pending() {
             MasterStatus::Writing
         } else {
             self.status()
@@ -843,6 +847,47 @@ mod tests {
         wait_wav(&master);
         assert_eq!(master.status(), MasterStatus::CheckTiming(2));
         assert_eq!(wav_pcm_bytes(fail_dir.path()).len(), 2 * 6);
+    }
+
+    #[test]
+    fn a_missing_or_late_backup_report_warns_for_that_volume_only() {
+        use std::time::Duration;
+        for stall in [false, true] {
+            let dir = TempDir::new("backup-report");
+            let backup = dir.path().join("backup");
+            std::fs::create_dir(&backup).unwrap();
+            let (release, blocked) = std::sync::mpsc::channel();
+            if !stall {
+                std::fs::write(backup.join(clock::FILE_NAME), b"existing report").unwrap();
+            }
+            let (mut mix, _processor) = ready_programme();
+            let (master, mut input) = Master::open_for_test(
+                dir.path(),
+                true,
+                Some(&backup),
+                &mut mix,
+                clock::SinkConfig::default(),
+                clock::SinkConfig {
+                    capacity: 4,
+                    fault: stall.then_some(clock::SinkFault::StallBeforeFinish(blocked)),
+                },
+                Duration::from_millis(500),
+            )
+            .unwrap();
+            assert!(input.push_pcm_frames(0, &[0.25, -0.25]) > 0);
+            input.finish(true);
+            wait_wav(&master);
+            assert_eq!(master.status(), MasterStatus::Saved(1));
+            assert!(master.backup_clock_warning());
+            assert!(master.progress.backup().unwrap().saved());
+            assert_eq!(wav_pcm_bytes(&backup), wav_pcm_bytes(dir.path()));
+            drop(release);
+            if stall {
+                master.clock.await_backup_for_test();
+            }
+            assert_eq!(master.poll_status(), MasterStatus::Saved(1));
+            assert!(master.backup_clock_warning());
+        }
     }
 
     #[test]

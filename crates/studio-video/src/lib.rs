@@ -287,7 +287,13 @@ impl Session {
         self.publisher_progress()?.secondary()
     }
     pub fn backup(&self) -> Option<studio_audio::BackupStatus> {
-        self.progress()?.backup()
+        let status = self.progress()?.backup()?;
+        #[cfg(target_os = "macos")]
+        let status = studio_audio::BackupStatus {
+            check_timing: self.backup_clock_warning(),
+            ..status
+        };
+        Some(status)
     }
 }
 

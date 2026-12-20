@@ -110,6 +110,7 @@ struct SinkShared {
     events_dropped: AtomicU64,
     failed: AtomicBool,
     overflowed: AtomicBool,
+    late: AtomicBool,
     finished: Mutex<bool>,
     done_signal: Condvar,
 }
@@ -121,6 +122,7 @@ impl SinkShared {
             events_dropped: AtomicU64::new(0),
             failed: AtomicBool::new(failed),
             overflowed: AtomicBool::new(false),
+            late: AtomicBool::new(false),
             finished: Mutex::new(failed),
             done_signal: Condvar::new(),
         })
@@ -146,7 +148,9 @@ impl SinkShared {
     }
 
     fn is_degraded(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.overflowed.load(Ordering::Acquire)
+        self.failed.load(Ordering::Acquire)
+            || self.overflowed.load(Ordering::Acquire)
+            || self.late.load(Ordering::Acquire)
     }
 
     fn wait_until(&self, deadline: Instant) -> bool {
@@ -407,7 +411,6 @@ pub(crate) struct ClockObserver {
     sinks: Vec<Arc<SinkShared>>,
     wait_timeout: Duration,
     deadline: OnceLock<Instant>,
-    timed_out: AtomicBool,
 }
 
 impl ClockObserver {
@@ -423,56 +426,59 @@ impl ClockObserver {
             .get_or_init(|| Instant::now() + self.wait_timeout)
     }
 
-    // The UI never waits on a drive. Keep a late finish provisional.
+    // The UI never waits on a drive. Each report keeps its own timeout
+    // verdict. A late sidecar cannot make its healthy peer look damaged.
     pub fn pending(&self) -> bool {
-        if self.timed_out.load(Ordering::Acquire) || !self.is_closing() {
+        if !self.is_closing() {
             return false;
         }
         for sink in &self.sinks {
             if !*sink.finished.lock().unwrap_or_else(|e| e.into_inner()) {
-                if Instant::now() >= self.deadline() {
-                    self.timed_out.store(true, Ordering::Release);
-                    return false;
+                if Instant::now() < self.deadline() {
+                    return true;
                 }
-                return true;
+                sink.late.store(true, Ordering::Release);
             }
         }
         false
     }
 
-    fn wait_all(&self) -> bool {
-        if self.timed_out.load(Ordering::Acquire) {
-            return false;
-        }
+    fn wait_all(&self) {
         let deadline = self.deadline();
-        let mut all_finished = true;
         for sink in &self.sinks {
             if !sink.wait_until(deadline) {
-                all_finished = false;
+                sink.late.store(true, Ordering::Release);
             }
         }
-        if !all_finished {
-            self.timed_out.store(true, Ordering::Release);
-        }
-        all_finished
     }
 
-    /// Wait bounded for clock report finalisation when capture has already
-    /// initiated close. Returns immediately if WAV failed before close.
+    /// Only wait on a failed capture if the clock worker was asked to close.
     pub fn wait_if_closing(&self) {
         if self.is_closing() {
-            let _ = self.wait_all();
+            self.wait_all();
         }
     }
 
-    /// Wait bounded for clock report finalisation and report whether timing
-    /// review is required (any discontinuity, invalid timestamp, logger error,
-    /// overflow, or finalisation timeout).
+    /// A capture-clock fault affects both copies. Storage faults affect
+    /// only the report on the corresponding volume.
+    fn check(&self, index: usize) -> bool {
+        self.sinks
+            .get(index)
+            .is_some_and(|sink| self.timing_flagged.load(Ordering::Acquire) || sink.is_degraded())
+    }
+
     pub fn wait_and_check(&self) -> bool {
-        let finished = self.wait_all();
-        !finished
-            || self.timing_flagged.load(Ordering::Acquire)
-            || self.sinks.iter().any(|s| s.is_degraded())
+        self.wait_all();
+        self.check(0)
+    }
+
+    #[cfg(test)]
+    pub fn await_backup_for_test(&self) {
+        assert!(self.sinks[1].wait_until(Instant::now() + Duration::from_secs(2)));
+    }
+
+    pub fn backup_warning(&self) -> bool {
+        self.check(1)
     }
 }
 
@@ -564,7 +570,6 @@ impl ClockTracker {
             sinks: shared,
             wait_timeout,
             deadline: OnceLock::new(),
-            timed_out: AtomicBool::new(false),
         };
         let tracker = Self {
             timing_flagged,

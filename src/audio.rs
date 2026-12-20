@@ -1097,6 +1097,7 @@ mod tests {
                     result: Some(Ok(1234)),
                     clean: false,
                     cue_error: false,
+                    check_timing: false,
                 }),
                 audience_error: true,
                 ..Default::default()

@@ -834,7 +834,8 @@ impl Camera {
         let failed_backup = copy
             .as_ref()
             .is_some_and(|b| b.failed() || finished && !b.saved());
-        let check_audio = self.audio_review().is_some();
+        let check_audio =
+            self.audio_review().is_some() || copy.as_ref().is_some_and(|b| b.check_timing);
         let label = if finished
             && (failed_wav || failed_backup || check_audio || status.movie_error().is_some())
         {
@@ -925,7 +926,9 @@ impl Camera {
                     if let Some(b) = &copy
                         && !failed_backup
                     {
-                        let detail = if b.saved() {
+                        let detail = if b.check_timing && b.saved() {
+                            "Main WAV incomplete. Check backup timing before use."
+                        } else if b.saved() {
                             "Main WAV incomplete. Backup saved."
                         } else {
                             "Main WAV incomplete. Watch the backup indicator."
@@ -953,6 +956,12 @@ impl Camera {
                     "Backup WAV incomplete. Check the main WAV."
                 };
                 ui.colored_label(GOLD, detail);
+            }
+            if finished && b.saved() && b.check_timing {
+                ui.colored_label(
+                    GOLD,
+                    "Backup WAV saved. Check its timing report and listen through the take.",
+                );
             }
             if finished
                 && ui

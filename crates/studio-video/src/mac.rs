@@ -522,6 +522,12 @@ impl Session {
         self.master.as_ref().map(Master::poll_status)
     }
 
+    pub(crate) fn backup_clock_warning(&self) -> bool {
+        self.master
+            .as_ref()
+            .is_some_and(Master::backup_clock_warning)
+    }
+
     pub fn alerts(&self) -> studio_audio::Alerts {
         self.master
             .as_ref()

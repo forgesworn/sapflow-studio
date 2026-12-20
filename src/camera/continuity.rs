@@ -187,6 +187,7 @@ impl Camera {
         let backup = match session.backup() {
             None => ("Off", DIM),
             Some(b) if b.failed() || (self.status.finished() && !b.saved()) => ("Failed", GOLD),
+            Some(b) if b.check_timing => ("Timing", GOLD),
             Some(b) if b.saved() => ("Saved", TEAL),
             Some(b) if b.drive.low_seconds.is_some() => ("Low space", GOLD),
             Some(b) if b.drive.slow() => ("Slow", GOLD),
