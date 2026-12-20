@@ -52,3 +52,40 @@ Cards stay in memory for further takes on this desk. Returning to the rehearsal 
 2. Keep Studio open and leave both drives connected through **Stop and save**. Check each result. Keep both folders, including any parts marked incomplete.
 3. For an interrupted part, use **Recover WAV…** on the audio desk. Choose the stopped file, then save to a new filename on a drive with free space. Recovery copies whole frames that reached the file, including those beyond an outdated duration. Listen to the ending. Recovery cannot restore sound that stayed in memory.
 4. If the other recording ran longer, [compare the recovered part with its simultaneous backup](REPAIR.md). Check the selected audio for private material before sharing it.
+
+## Check the Mac master clock
+
+After **Stop and save**, keep `Clock-check.jsonl` with the numbered WAVs
+from each Mac video take. The input clock is measured at 48,000 stereo
+frames per second. Each frame holds one sample for each channel.
+The programme clock advances by the number of frames delivered by the
+mixer. A jump in the driver's clock cannot cause Studio to replay or
+discard a block to make the timestamps fit.
+
+1. Compare `total_frames` on the last line with the sum of the WAV part
+   lengths in frames. Compare both drives. A missing finish line, missing
+   part, write failure or count mismatch needs investigation. Keep the
+   unmodified files and use [WAV recovery](REPAIR.md) on working copies.
+2. Check `quality`, `clean_close`, `actual_frames` and `events_dropped`.
+   For an uninterrupted take expect `clean`, true, the complete captured
+   count and zero dropped events. The clock report describes blocks
+   accepted by the writer. Independently decode the files before relying
+   on them. The report cannot detect a mixer sending silence on time.
+3. For each event, locate `wav_frame` across the numbered parts. A positive
+   `delta_frames` means the device clock advanced farther than the block
+   count. A negative value means overlap. Either can be a driver clock
+   error. Compare the music around the event with an independent source.
+   Never add silence or remove a passage solely from this number.
+4. `invalid_pts` opens a run with unknown input timing. `pts_resumed`
+   records the length of the run and the first new clock observation.
+   Check the whole interval. An `opening_pad` records leading alignment
+   silence separately from captured frames. A late start cannot recover
+   an earlier note. Review it even when the rest is clean.
+5. A timing warning also covers an unavailable, stalled or overflowing
+   clock writer. If the report lacks detail, mark the extent unknown.
+   Check the waveform, independent recording and visible sync cues.
+   Keep replay approval on hold until the uncertainty is resolved.
+
+The private preview and dry channels have separate files. Never include
+the take directory in a public upload. A programme mix can still contain
+a room mic or private conversation. Listen to every proposed public cut.

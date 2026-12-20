@@ -53,3 +53,17 @@ manual switch, a private hold and the return to air too.
 - Both streams share the mixer, encoder and computer, and can share an
   uplink. Rehearse with both running and keep an independent recorder for
   the performance.
+
+## Stopping safely
+
+Use **Stop and save** at the end of a performance. Even a short take can
+end during connection setup. Studio lets an accepted audio block finish
+its bounded handshake and drain. An unanswered receiver with queued
+music reports a failure. **Stop sending only** is an immediate operator
+cancellation and can leave the remote copy short.
+
+Check the saved spare independently. Losing the very last datagram can
+leave no later packet to reveal a hole at the receiver. Studio waits for
+acknowledgement and allows time for delivery. A different sender can
+close sooner. Compare the receiver recording with the WAV, including the
+last note, before using it for repair.

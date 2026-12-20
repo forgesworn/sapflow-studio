@@ -2,6 +2,8 @@
 
 A laptop rehearsal desk, recorder and local OBS companion. Use the Preview and Programme controls you already know, mark each act with **M** and keep the cues alongside the take. Record a camera with a separate 24-bit audio master on Mac, Linux and Windows. On all three, rehearse privately or send to your own streaming server. These controls work with OBS closed.
 
+See the [private concert candidate notes](CONCERT.md) for upgrades, rehearsals and remaining venue checks.
+
 ## Choose a session
 
 Open **Start a session**. **Gig** opens the camera and mixer checks.
@@ -129,7 +131,7 @@ The opening check only samples the received file. It cannot confirm lip-sync, lo
 
 ### When the link struggles
 
-Once the receiver has accepted media, Studio retries a broken connection to the same destination with the same key. It makes up to nine attempts, or thirteen with sound and audio-only fallback enabled. Both schedules allow about 40 seconds of waiting, plus connection time. The extra attempts come early, while Studio can still send the queued music. The retry count resets after ten healthy seconds. A refused key, failed certificate check or initial connection failure stops sending. **Stop sending only** cancels retries and keeps the local take going. Ending the take also cancels retries.
+Once the receiver has accepted media, Studio retries a broken connection to the same destination with the same key. It makes up to nine attempts, or seventeen with sound and audio-only fallback enabled. Both schedules allow about 40 seconds of waiting, plus connection time. The extra attempts come early, while Studio can still send the queued music. The retry count resets after ten healthy seconds. A refused key, failed certificate check or initial connection failure stops sending. **Stop sending only** cancels retries and keeps the local take going. Ending the take also cancels retries.
 
 Studio reduces video before touching sound. If you enabled audio-only fallback and the send queue falls about 1.65 seconds behind, Studio opens an audio-only connection. It keeps the 320 kb/s stereo AAC target. The picture continues to record locally. When the link is stable, choose **Restore video**. Studio waits for a fresh keyframe before switching back. Each switch requires a new connection and can cause a short pause. Test this with the receiving service and its players before a gig.
 
@@ -222,7 +224,7 @@ changing controllers closes the input. The remote cannot go live.
 
 ### After an interruption
 
-Wait for recording to stop. Keep the entire take folder. If sound was recorded, check the WAV alongside the picture. Use **Record audio… → Recover WAV…** for the last interrupted WAV part. A short leading delay of up to 250 ms is padded with silence to align the first complete buffer. If incoming sound later drifts by more than 20 ms against the sample count, Studio continues writing the available samples and flags the WAV for a sync check at the end. Missing audio cannot be reconstructed.
+Wait for recording to stop. Keep the entire take folder. If sound was recorded, check the WAV alongside the picture. Use **Record audio… → Recover WAV…** for the last interrupted WAV part. A short leading delay of up to 250 ms is padded with silence to align the first complete buffer. On Mac, even a one-frame timestamp jump triggers a timing review. Studio keeps writing each available block exactly once. See the [master clock review](AUDIO-DESK.md#check-the-mac-master-clock). Missing audio cannot be reconstructed from timing alone.
 
 Choose **Video & stream… → Recover MP4…**, select the interrupted Studio MP4 and choose a new file name. Studio copies the playable portion up to the end shared by the saved tracks without re-encoding. It leaves the original and all cues in place. The original may contain extra sound. A very short take can lack a complete fragment and the last few seconds may be lost. Check the recovered copy and disregard cues beyond its end.
 
