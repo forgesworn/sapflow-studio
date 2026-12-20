@@ -583,6 +583,14 @@ impl Wire {
         self.pump_until(opening, Instant::now() + DRAIN_TIMEOUT)
     }
 
+    fn read_after_write_error(&mut self, closing: bool, buf: &mut [u8], deadline: Instant) {
+        if closing {
+            let _ = self.read_release(deadline, false);
+        } else {
+            let _ = self.drain_reads(buf, deadline);
+        }
+    }
+
     fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
         let mut buf = [0; 16384];
         let closing = self.publisher.state() == PublisherState::Finishing;
@@ -607,11 +615,7 @@ impl Wire {
             };
             if let Err(err) = service {
                 if err == CONNECTION {
-                    if closing {
-                        let _ = self.read_release(deadline, false);
-                    } else {
-                        let _ = self.drain_reads(&mut buf, deadline);
-                    }
+                    self.read_after_write_error(closing, &mut buf, deadline);
                 }
                 return Err(err);
             }
@@ -642,7 +646,7 @@ impl Wire {
             } else {
                 match self.socket.write(&bytes[offset..]) {
                     Ok(0) => {
-                        let _ = self.drain_reads(&mut buf, deadline);
+                        self.read_after_write_error(closing, &mut buf, deadline);
                         return Err(CONNECTION);
                     }
                     Ok(n) => {
@@ -664,7 +668,7 @@ impl Wire {
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
                     Err(_) => {
-                        let _ = self.drain_reads(&mut buf, deadline);
+                        self.read_after_write_error(closing, &mut buf, deadline);
                         return Err(CONNECTION);
                     }
                 }
@@ -1260,7 +1264,7 @@ impl Wire {
             // A final socket write can succeed even when the receiver
             // loses the last AAC packet. Preserve the original deadline
             // and any early terminal notice read while finishing.
-            if close.is_ok() && self.tail.terminal() == Some(false) {
+            if close.is_ok() && self.tail.waiting_for_close() {
                 self.wait_for_release(deadline)?;
             }
             if self.tail.terminal() != Some(true) {

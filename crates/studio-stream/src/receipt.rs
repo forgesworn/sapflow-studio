@@ -235,6 +235,12 @@ impl Tail {
             .map(|sent| self.stopped == Some(sent))
     }
 
+    // A short received count is already conclusive. No publication
+    // may send a second terminal receipt to revise it.
+    pub(super) fn waiting_for_close(&self) -> bool {
+        self.confirm_close && self.attempted && self.stopped.is_none()
+    }
+
     pub(super) fn missing(&self, next: &Self) -> Option<u64> {
         let (Some(sent), Some(heard)) = (self.receipt, next.receipt) else {
             return None;
@@ -478,11 +484,18 @@ mod tests {
             count: 7,
         });
         assert_eq!(sent.terminal(), Some(false));
+        assert!(!sent.waiting_for_close());
         sent.stopped = sent.receipt;
         assert_eq!(sent.terminal(), Some(true));
         sent.stopped = None;
         sent.confirm_close = true;
         assert_eq!(sent.terminal(), Some(false));
+        assert!(sent.waiting_for_close());
+        sent.stopped = Some(Receipt {
+            epoch: 42,
+            count: 7,
+        });
+        assert!(!sent.waiting_for_close());
     }
 
     #[test]

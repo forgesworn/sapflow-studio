@@ -844,6 +844,10 @@ fn open_test_tls_broadcast(addr: SocketAddr, progress: Progress) -> Result<Broad
 }
 
 fn spawn_rtmps_successor(epoch: u128) -> (SocketAddr, thread::JoinHandle<()>) {
+    spawn_closing_peer(epoch, false)
+}
+
+fn spawn_closing_peer(epoch: u128, reset: bool) -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -884,6 +888,12 @@ fn spawn_rtmps_successor(epoch: u128) -> (SocketAddr, thread::JoinHandle<()>) {
                         transport::test_tls::write_all(&mut server, &mut tcp, &start);
                     }
                     sapflow_rtmp::Event::Finished => {
+                        if reset {
+                            socket2::SockRef::from(&tcp)
+                                .set_linger(Some(Duration::ZERO))
+                                .unwrap();
+                            return;
+                        }
                         server.send_close_notify();
                         while server.wants_write() {
                             if server.write_tls(&mut tcp).is_err() {
@@ -902,6 +912,15 @@ fn spawn_rtmps_successor(epoch: u128) -> (SocketAddr, thread::JoinHandle<()>) {
         }
     });
     (addr, handle)
+}
+
+#[test]
+fn a_real_reset_at_tls_handover_does_not_release_the_stream() {
+    let (addr, peer) = spawn_closing_peer(23, true);
+    let mut stream = open_test_tls_broadcast(addr, Progress::default()).unwrap();
+    stream.push(0, sound()).unwrap();
+    assert_eq!(stream.handover(), Err(CONNECTION));
+    peer.join().unwrap();
 }
 
 #[test]
@@ -946,10 +965,12 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
     for (close_notify, path) in [
         (true, "sending"),
         (false, "sending"),
-        (true, "legacy"),
+        (false, "legacy"),
         (true, "failed write"),
+        (true, "failed seal"),
     ] {
         let epoch1 = 0x11u128;
+        let (release, wait_for_verdict) = std::sync::mpsc::sync_channel(1);
         let epoch2 = 0x22u128;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr1 = listener.local_addr().unwrap();
@@ -1011,8 +1032,13 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
                                 while server.wants_write() {
                                     server.write_tls(&mut tcp).unwrap();
                                 }
-                                drop(tcp);
                                 done_tx.send(()).unwrap();
+                                if path == "legacy" {
+                                    // No FIN or second receipt. A short count must
+                                    // be conclusive before we close this socket.
+                                    wait_for_verdict.recv_timeout(TIMEOUT).unwrap();
+                                }
+                                drop(tcp);
                                 return;
                             }
                         }
@@ -1038,9 +1064,17 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
             "legacy" => {
                 assert_eq!(live.wire.tail.terminal(), None);
                 assert_eq!(
-                    live.wire.verify_close(Ok(()), Instant::now() + TIMEOUT),
+                    live.wire
+                        .verify_close(Ok(()), Instant::now() + Duration::from_millis(450)),
                     Err(CONNECTION)
                 );
+                assert_eq!(live.wire.tail.terminal(), Some(false));
+            }
+            "failed seal" => {
+                live.wire.socket.fail_seal = true;
+                live.wire.publisher.finish().unwrap();
+                assert_eq!(live.wire.pump(false), Err(CONNECTION));
+                assert!(!live.wire.socket.fail_seal);
                 assert_eq!(live.wire.tail.terminal(), Some(false));
             }
             "failed write" => {
@@ -1055,6 +1089,9 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
                 assert_eq!(unsent.len(), 1);
                 assert_eq!(unsent[0].0, 105);
             }
+        }
+        if path == "legacy" {
+            release.send(()).unwrap();
         }
         let tail1 = live.take_tail();
         drop(live);

@@ -223,6 +223,8 @@ pub(super) struct Transport {
     pub(super) writes: u64,
     #[cfg(test)]
     pub(super) blocked_writes: u8,
+    #[cfg(test)]
+    pub(super) fail_seal: bool,
 }
 
 impl Transport {
@@ -244,6 +246,8 @@ impl Transport {
             writes: 0,
             #[cfg(test)]
             blocked_writes: 0,
+            #[cfg(test)]
+            fail_seal: false,
         })
     }
 
@@ -380,6 +384,12 @@ impl Transport {
 
     // One non-blocking step. The caller owns deadlines and cancellation.
     pub(super) fn service(&mut self) -> Result<()> {
+        // Deliver the queued peer records only after the final
+        // application write has entered TLS, not in an earlier pump.
+        #[cfg(test)]
+        if self.fail_seal {
+            return Ok(());
+        }
         self.service_step(false)
     }
 
@@ -387,6 +397,11 @@ impl Transport {
     // plaintext in rustls for the receipt reader. It must not prevent
     // the remaining TLS records from reaching the socket.
     pub(super) fn service_close(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_seal) {
+            assert!(self.app_buffered);
+            self.write_failed = true;
+        }
         self.service_step(true)?;
         if self.write_failed {
             Err(CONNECTION)
