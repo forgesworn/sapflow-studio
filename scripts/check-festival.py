@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import time
@@ -43,9 +44,23 @@ def festival(movie, server, run):
         raise SystemExit(f"Failed sets {failures}")
 
 
+def desk_set(movie, server, seconds, root, mode):
+    # Give each set a new mounted volume for the second drive. Let the
+    # shell's EXIT trap detach it even if the generated publisher fails.
+    assert mode == "--retained"
+    script = Path(__file__).resolve().with_name("check-desk-gig.sh")
+    env = dict(os.environ, STUDIO_TEST_FESTIVAL_SET="1", STUDIO_TEST_PICTURE_CLOCK="1",
+               STUDIO_TEST_MUSIC="1", STUDIO_TEST_TS_CONCERT="1", TMPDIR=str(root))
+    subprocess.run(["bash", script, movie, server, str(seconds)], check=True, env=env)
+
+
 if __name__ == "__main__":
-    if not __debug__ or len(sys.argv) != 3:
-        sys.exit("Usage without -O: check-festival.py AUDIT_MOVIE_CHECK SAPFLOW")
+    args = sys.argv[1:]
+    desk = args[:1] == ["--desk"]
+    if desk:
+        args = args[1:]
+    if not __debug__ or len(args) != 2:
+        sys.exit("Usage without -O: check-festival.py [--desk] AUDIT_MOVIE_CHECK SAPFLOW")
     script = Path(__file__).with_name("check-gig.py")
-    festival(*(str(Path(p).resolve(strict=True)) for p in sys.argv[1:]),
-             runpy.run_path(str(script))["run"])
+    festival(*(str(Path(p).resolve(strict=True)) for p in args),
+             desk_set if desk else runpy.run_path(str(script))["run"])

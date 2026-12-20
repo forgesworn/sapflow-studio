@@ -39,6 +39,20 @@ CVPixelBufferRef SFPattern(int64_t frame) {
             row[x] = colour;
         }
     }
+#ifdef SF_AUDIT_ENCODER
+    // Generated pictures only. Each high/low pair carries one bit of
+    // the 30 Hz source counter. A whole 8 h take fits in twenty bits.
+    if (stress && getenv("STUDIO_TEST_PICTURE_CLOCK")) {
+        for (int y = 64; y < 128; y++) {
+            uint32_t *row = (uint32_t *)(base + y * stride);
+            for (int x = 0; x < SFWidth; x++) {
+                unsigned cell = x * 40 / SFWidth;
+                bool bit = ((frame >> (cell / 2)) ^ cell) & 1;
+                row[x] = bit ? 0xffffffff : 0xff000000;
+            }
+        }
+    }
+#endif
     CVPixelBufferUnlockBaseAddress(pixel, 0);
     return pixel;
 }
@@ -93,6 +107,14 @@ CMSampleBufferRef SFPulse(int64_t frame) {
     bool loss = getenv("STUDIO_TEST_LOSS") != NULL;
     bool stress = getenv("STUDIO_STRESS_PATTERN") != NULL;
     bool markers = getenv("STUDIO_TEST_MARKERS") != NULL;
+#ifdef SF_AUDIT_ENCODER
+    // Four changing bass notes and sixteen plucked notes. Different
+    // attacks on each side leave ample headroom for the pilots and pulse.
+    bool music = getenv("STUDIO_TEST_MUSIC") != NULL;
+    const int bass[] = {131, 110, 87, 98};
+    const int lead[] = {1046, 1318, 1568, 2094, 1976, 1568, 1318, 1046,
+                        1396, 2094, 2638, 2094, 2350, 1976, 1568, 1174};
+#endif
     uint32_t seed = 1 + (uint32_t)frame;
     for (size_t i = 0; i < frames; i++) {
         double t = (double)(frame % 30 * frames + i) / 48000.;
@@ -103,6 +125,18 @@ CMSampleBufferRef SFPulse(int64_t frame) {
         // One identifiable pitch per second for the short browser rehearsal.
         if (markers)
             pair[2 * i] += 0.04 * sin(2 * M_PI * (1400 + 40 * (frame / 30 % 80)) * t);
+#ifdef SF_AUDIT_ENCODER
+        if (music) {
+            unsigned long n = (frame % 120) * frames + i;
+            int note = n / 12000;
+            double u = (n % 12000) / 12000.;
+            double body = .115 * sin(2 * M_PI * bass[note / 4] * t) * (1. - .65 * t);
+            double pick = (8 * u) * (1. - u) * (1. - u) * (1. - u)
+                          * sin(2 * M_PI * lead[note] * (u * .25));
+            pair[2 * i] += body + (note % 2 ? .08 : .18) * pick;
+            pair[2 * i + 1] += body + (note % 2 ? .18 : .08) * pick;
+        }
+#endif
         if (stress) {
             // Broadband content exercises the music bitrate while keeping
             // both pilot tones and the stronger sync pulse measurable.

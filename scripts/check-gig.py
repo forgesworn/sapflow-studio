@@ -224,12 +224,14 @@ def verify_stems(wav, frames):
     # programme channel. Verify all three bytes even across file rolls.
     for side in range(2):
         parts = sorted((wav[0].parent / f"Dry channel {side + 1:02}").glob("Audio-*.wav"))
-        assert [p.name for p in parts] == [p.name for p in wav]
+        assert [p.name for p in parts] == [p.name for p in wav], (
+            "dry channel roll", side + 1, [p.name for p in parts], [p.name for p in wav])
         for dry, mixed, length in zip(parts, wav, frames, strict=True):
             with dry.open("rb") as stem, mixed.open("rb") as master:
                 header = stem.read(60)
                 assert header[:4] == b"RIFF" and header[22] == 1 and header[34] == 24
-                assert int.from_bytes(header[56:60], "little") == length * 3
+                assert int.from_bytes(header[56:60], "little") == length * 3, (
+                    side + 1, dry.name, int.from_bytes(header[56:60], "little"), length * 3)
                 master.seek(60)
                 for start in range(0, length, 48000):
                     n = min(length - start, 48000)
@@ -398,6 +400,7 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 check_pilots(verify, spare)
                 verify_packets(trace, [spare], sum(frames))
             received = 0
+            parts = []
             for path in recordings:
                 info = report(path)
                 print("Receiver", info, flush=True)
@@ -405,6 +408,7 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 count = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a",
                     "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path],
                     timeout=120)
+                parts.append((path, int(count)))
                 received += int(count) * 1024
                 check_pilots(verify, path)
             print(f"Received {received} AAC frames per channel, raw length minus WAV {received-sum(frames):+d} frames including priming and padding", flush=True)
@@ -414,6 +418,9 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 verify_packets(trace, recordings, sum(frames))
                 runpy.run_path(str(Path(__file__).with_name("check-packets.py")))["verify_receipt"](
                     trace, sum(frames), delivery)
+                if "STUDIO_TEST_PICTURE_CLOCK" in client:
+                    runpy.run_path(str(Path(__file__).with_name("check-picture-clock.py")))["verify"](
+                        take / "Video.mp4", parts, sum(frames), delivery["encoded_audio"], "STUDIO_TEST_DESK" in client)
             assert delivery["sender_finished_normally"]
             assert delivery["expired_units"] == delivery["outside_tail_units"] == 0
             if outage == "--retained":

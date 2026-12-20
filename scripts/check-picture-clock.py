@@ -1,0 +1,105 @@
+"""Read the 30 Hz source counter from decoded pixels on the 48 kHz AAC clock."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def counter(line, allow_card):
+    assert len(line) == 40, "short picture marker"
+    if allow_card and min(line) > 200:
+        return None
+    result = 0
+    for bit in range(20):
+        light, dark = line[2 * bit:2 * bit + 2]
+        assert abs(light - dark) >= 125, ("damaged marker", bit, light, dark)
+        result |= (light > dark) << bit
+    return result
+
+
+def pictures(recording, limit):
+    # Decode only generated fixtures. Preserve the source clock, including
+    # VFR holes. No filter-generated duplicates and no raw frames retained.
+    with tempfile.TemporaryDirectory(prefix="picture-counter-") as tmp:
+        pts = Path(tmp) / "time"
+        raw = Path(tmp) / "marker"
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-copyts", "-threads", "3",
+                        "-i", recording, "-map", "0:v:0", "-an", "-sn",
+                        "-vf", "crop=iw:ih/20:0:ih/10,scale=40:1:flags=area,format=gray",
+                        "-frames:v", str(limit + 1), "-fps_mode", "passthrough",
+                        "-enc_time_base", "1:48000", "-stats_mux_pre", pts, "-stats_mux_pre_fmt", "{pts}",
+                        "-threads", "1", "-c:v", "rawvideo", "-f", "rawvideo", raw], check=True, timeout=1200)
+        with raw.open("rb") as pixels, pts.open() as times:
+            for i, line in enumerate(times):
+                assert i < limit, "extra pictures"
+                yield int(line), pixels.read(40)
+            assert not pixels.read(1)
+
+
+class Measurement:
+    def __init__(self, frames, desk):
+        self.limit, rem = divmod(frames, 1600)
+        assert self.limit < 1 << 20 and rem == 0
+        self.desk = desk
+        self.previous = -1
+        self.cards = self.count = self.gaps = self.injected = self.longest = 0
+        self.minimum = self.maximum = None
+
+    def add(self, rows, audio_offset):
+        last = None
+        for pts, line in rows:
+            assert last is None or pts > last, ("non-increasing picture clock", pts, last)
+            last = pts
+            when = audio_offset + pts
+            index = counter(line, self.desk)
+            if index is None:
+                assert 24 * 48000 <= when <= 27 * 48000, ("unexpected card", when)
+                self.cards += 1
+            else:
+                assert self.previous < index < self.limit, ("repeated, reversed or extra picture", self.previous, index)
+                self.injected += int(72 <= index < 78)
+                skipped = index - self.previous - 1
+                if skipped:
+                    self.gaps += 1
+                    self.longest = max(self.longest, skipped)
+                self.previous = index
+                delta = when - 1600 * index
+                self.minimum = delta if self.minimum is None else min(self.minimum, delta)
+                self.maximum = delta if self.maximum is None else max(self.maximum, delta)
+            self.count += 1
+        assert last is not None, "empty picture track"
+
+    def finish(self, local):
+        assert self.minimum is not None and self.count <= self.limit
+        tail = self.limit - self.previous - 1
+        missing = self.limit - self.count
+        print("Picture clock", "local" if local else "receiver", self.count, "of", self.limit,
+              "pictures,", self.cards, "cards,", missing, "omissions,", self.gaps, "breaks, longest span without counter",
+              max(self.longest, tail), "pictures, offset", self.minimum, "to", self.maximum, "samples", flush=True)
+        if local:
+            assert self.cards >= 60 if self.desk else not self.cards
+            assert self.minimum == self.maximum == 0, "local picture moved on the source clock"
+            assert missing == 6 and self.injected == 0, "expected only the six injected local encoder stalls"
+        else:
+            assert max(abs(self.minimum), abs(self.maximum)) <= 96, "receiver picture differs from sound by over 2 ms"
+
+
+def verify(movie, parts, frames, seal, desk):
+    master = Measurement(frames, desk)
+    master.add(pictures(movie, master.limit), 0)
+    master.finish(True)
+    delivered = Measurement(frames, desk)
+    # Whole access units, including the leading codec samples. The caller
+    # independently verified their order and contents against the encoder.
+    offset = -seal["leading_frames"]
+    for path, count in parts:
+        streams = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,time_base,start_pts",
+            "-of", "json", path], timeout=20))["streams"]
+        [sound] = [s for s in streams if s["codec_type"] == "audio"]
+        assert sound["time_base"] == "1/48000"
+        if any(s["codec_type"] == "video" for s in streams):
+            delivered.add(pictures(path, delivered.limit), offset - int(sound["start_pts"]))
+        offset += count * 1024
+    assert offset == frames + seal["trailing_frames"]
+    delivered.finish(False)

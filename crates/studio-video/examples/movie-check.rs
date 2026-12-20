@@ -283,14 +283,6 @@ fn main() -> Result<(), &'static str> {
                 assert_eq!(cuts, 2);
                 #[cfg(target_os = "macos")]
                 assert_eq!(title_state, 2);
-                #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
-                {
-                    let report = monitor_result.as_ref().unwrap();
-                    assert!(
-                        report.verified(duration.unwrap() as u64 * 48000, session.wav_frames()),
-                        "Silent monitor failed verification: {report:?}"
-                    );
-                }
             }
             if local || desk {
                 assert_eq!(session.stream_status(), Some(StreamStatus::Sent));
@@ -672,6 +664,16 @@ fn main() -> Result<(), &'static str> {
                     );
                 }
                 println!("Hardware H.264 confirmed, {state:?}");
+            }
+            // A monitor failure must still fail the rehearsal. Report it
+            // after checking both recording drives and the encoded outputs.
+            #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+            if desk {
+                let report = monitor_result.as_ref().unwrap();
+                assert!(
+                    report.verified(duration.unwrap() as u64 * 48000, session.wav_frames()),
+                    "Silent monitor failed verification: {report:?}"
+                );
             }
             return Ok(());
         }
