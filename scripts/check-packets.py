@@ -3,6 +3,7 @@ from collections import deque
 import hashlib
 from itertools import islice
 import re
+from pathlib import Path
 import subprocess
 import time
 
@@ -25,12 +26,20 @@ def encoded(trace, frames):
     print(f"Trailing codec frames {expected - frames}", flush=True)
 
 
-def hashes(recording):
+def check_clock(step, offset, first_fault):
+    # A 48 kHz AAC-LC unit spans 1,024 frames. RTMP millisecond rounding
+    # permits adjacent steps of 21 or 22 ms. Enforce the same 2 ms bound
+    # on cumulative displacement as the independent picture clock.
+    assert step <= 32 and offset <= 96, (
+        "AAC clock moved from the sample grid", step, offset, first_fault)
+
+
+def hashes(recording, clocks=None):
     probe = subprocess.Popen(["ffprobe", "-v", "error", "-select_streams", "a",
                               "-show_packets", "-show_entries", "packet=pts,data_hash",
                               "-show_data_hash", "sha256", "-of", "compact=p=0", recording],
                              stdout=subprocess.PIPE, text=True)
-    previous = first = None
+    previous = first = first_fault = None
     deviation = jitter = count = 0
     deadline = time.monotonic() + 600
     with probe:
@@ -43,8 +52,12 @@ def hashes(recording):
                     first = pts
                 else:
                     assert pts > previous, "non-increasing AAC clock"
-                    jitter = max(jitter, abs(pts - previous - 1024))
-                deviation = max(deviation, abs(pts - first - 1024 * count))
+                    step = pts - previous - 1024
+                    offset = pts - first - 1024 * count
+                    jitter = max(jitter, abs(step))
+                    deviation = max(deviation, abs(offset))
+                    if first_fault is None and (abs(step) > 32 or abs(offset) > 96):
+                        first_fault = (Path(recording).name, count, step, offset)
                 previous = pts
                 count += 1
                 digest = fields["data_hash"].removeprefix("SHA256:")
@@ -56,6 +69,12 @@ def hashes(recording):
                 probe.kill()
     print(f"AAC clock {count} packets, maximum step error {jitter} frames, "
           f"maximum offset from first packet {deviation} frames", flush=True)
+    if first_fault:
+        print("First clock fault (file, packet, step error, offset)", first_fault, flush=True)
+    if clocks is None:
+        check_clock(jitter, deviation, first_fault)
+    else:
+        clocks.append((jitter, deviation, first_fault))
 
 
 def compare(source, parts):
@@ -90,7 +109,11 @@ def compare(source, parts):
 
 
 def verify(trace, recordings, frames):
-    compare(encoded(trace, frames), (hashes(path) for path in recordings))
+    # Keep measuring missing or repeated content even if PTS is damaged.
+    clocks = []
+    compare(encoded(trace, frames), (hashes(path, clocks) for path in recordings))
+    for clock in clocks:
+        check_clock(*clock)
 
 def verify_receipt(trace, frames, delivery):
     # Hash binary digests in original encoding order, independently of

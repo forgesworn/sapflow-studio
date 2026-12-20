@@ -233,6 +233,10 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     int64_t _testFrame;
     double _nextPatternTick;
     uint64_t _patternSkipped;
+#ifdef SF_AUDIT_ENCODER
+    unsigned _earlyWakeups, _lateWakeups, _catchups, _patternShed;
+    double _worstArrival, _worstTurn;
+#endif
     unsigned _patternReduced;
     BOOL _closing, _exerciseEncoders, _testClockFault, _testCameraLoss, _testOpeningLoss;
     BOOL _hasAudioClock, _cameraDisconnected, _reconnecting;
@@ -492,6 +496,18 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     _closing = YES;
     _state.problem = problem;
     [self refreshStateFromMovie];
+#ifdef SF_AUDIT_ENCODER
+    // Summarise generated input once, off the live path. Distinguish
+    // scheduler debt from local encoder backpressure in the movie count.
+    if (!_camera && _movie && _exerciseEncoders && envEnabled("STUDIO_TEST_PICTURE_CLOCK")) {
+        printf("Pattern clock %llu ticks, %u early, %u late, %u catch-up, "
+               "worst arrival %.3f ms, worst tick %.3f ms, %u reduced, "
+               "%llu input omissions, %llu local encoder omissions\n",
+               (unsigned long long)_testFrame, _earlyWakeups, _lateWakeups, _catchups,
+               _worstArrival * 1000., _worstTurn * 1000., _patternShed,
+               (unsigned long long)_patternSkipped, (unsigned long long)_movie.skipped);
+    }
+#endif
     @synchronized(self) {
         _stopRequested = YES;
         _videoGeneration++;
@@ -1880,7 +1896,12 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 // The generated frame number may reset at Record. The input clock must not.
 - (void)deliverPatternAudio {
     for (int i = 0; i < 3 && !_closing; ++i) {
-        double late = [self currentTime] - _nextPatternTick;
+        double arrival = [self currentTime];
+        double late = arrival - _nextPatternTick;
+#ifdef SF_AUDIT_ENCODER
+        if (!i && late < -0.001)
+            _earlyWakeups++;
+#endif
         if (late < -0.001)
             break;
         if (late > 3.) {
@@ -1891,6 +1912,15 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         @autoreleasepool {
             [self tickLateBy:late];
         }
+#ifdef SF_AUDIT_ENCODER
+        if (i)
+            _catchups++;
+        else if (late >= 1. / 60.)
+            _lateWakeups++;
+        _worstArrival = MAX(_worstArrival, late);
+        double elapsed = [self currentTime] - arrival;
+        _worstTurn = MAX(_worstTurn, elapsed);
+#endif
     }
 }
 
@@ -1912,6 +1942,10 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         BOOL skip = pressure && late >= 0.050;
         BOOL reduce = pressure && _movie.relay.adaptive && late >= 1. / 60. &&
                       _patternReduced < 4;
+#ifdef SF_AUDIT_ENCODER
+        if (!skip && reduce)
+            _patternShed++;
+#endif
         if (!skip)
             _patternReduced = reduce ? _patternReduced + 1 : 0;
         if (_exerciseEncoders) {

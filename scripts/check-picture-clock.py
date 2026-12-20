@@ -131,9 +131,17 @@ class Measurement:
 
 
 def verify(movie, parts, frames, seal, desk):
-    master = Measurement(frames, desk)
-    master.add(pictures(movie, master.limit), 0)
-    master.finish(True)
+    # A local omission must fail the rehearsal. Still measure all received
+    # pictures before the temporary take is removed, even on that failure.
+    try:
+        master = Measurement(frames, desk)
+        master.add(pictures(movie, master.limit), 0)
+        master.finish(True)
+    finally:
+        verify_receiver(parts, frames, seal, desk)
+
+
+def verify_receiver(parts, frames, seal, desk):
     delivered = Measurement(frames, desk)
     # Whole access units, including the leading codec samples. The caller
     # independently verified their order and contents against the encoder.

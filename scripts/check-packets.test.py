@@ -17,6 +17,15 @@ class Audit(unittest.TestCase):
             with self.assertRaises(AssertionError, msg=bad):
                 verify(bad)
 
+    def test_identical_payloads_do_not_excuse_a_clock_jump(self):
+        check = audit["check_clock"]
+        check(0, 0, None)
+        check(32, 48, None)
+        check(32, 96, None)
+        for step, offset in [(33, 48), (32, 97), (3056, 3040)]:
+            with self.assertRaisesRegex(AssertionError, "sample grid"):
+                check(step, offset, ("generated.mp4", 53, step, offset))
+
     def test_require_encoder_clock_and_both_edges(self):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "encoder.log"

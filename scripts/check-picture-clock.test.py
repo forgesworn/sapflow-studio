@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import Mock, patch
 
 clock = runpy.run_path(str(Path(__file__).with_name("check-picture-clock.py")))
 counter, Measurement = clock["counter"], clock["Measurement"]
@@ -19,6 +20,14 @@ def finish(track, master=False):
 
 
 class TestPictures(unittest.TestCase):
+    def test_local_failure_preserves_receiver_measurement(self):
+        verify = clock["verify"]
+        receiver = Mock()
+        with patch.dict(verify.__globals__, pictures=lambda *_: [], verify_receiver=receiver):
+            with self.assertRaises(AssertionError):
+                verify("unavailable", [], 160000, {}, False)
+        receiver.assert_called_once_with([], 160000, {}, False)
+
     def test_complementary_cells_and_card(self):
         for i in (0, 1, 107, 54000, 216000, 864000, 1048575):
             self.assertEqual(counter(marker(i), False), i)
