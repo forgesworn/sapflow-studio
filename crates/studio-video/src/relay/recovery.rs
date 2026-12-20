@@ -81,9 +81,12 @@ impl Backlog {
 
 // A first reconnect can keep both tracks. Wait for two pictures and one
 // actual AAC unit. An EOF between them must leave the new socket unused.
-// Bound the entire GOP under Ordered's one-second and 48-picture limits.
+// The first AAC can release just two pictures. Leave eight slots in
+// Ordered's 48-picture queue for callbacks ahead of the next AAC. Longer
+// bursts trigger the regular handover check once the stream is sending.
 const MAX_HOLD: Duration = studio_stream::OPENING_HOLD;
 const MAX_OPENING_PICTURES: usize = 48;
+const PICTURE_HEADROOM: usize = 8;
 
 struct Opening {
     origin: u64,
@@ -281,7 +284,7 @@ impl Link<'_> {
                         Packet::Picture { avcc: Some(new), .. }
                     ) if old != new
                 );
-                if pictures.len() >= MAX_OPENING_PICTURES
+                if pictures.len() >= MAX_OPENING_PICTURES - PICTURE_HEADROOM
                     || bytes > PICTURE_BYTES
                     || pictures.last().is_some_and(|(at, _)| ms <= *at)
                     || avcc_changed
@@ -1524,6 +1527,71 @@ mod tests {
         assert!(quick_opening(249, 1000, false).0.is_none());
         assert!(quick_opening(625, 967, false).0.is_none());
         quick_opening(625, 1000, true);
+    }
+
+    #[test]
+    fn delayed_aac_with_a_picture_burst_leaves_room_or_rescues_every_unit() {
+        // In the 48-picture case Ordered would keep 46 after the first
+        // AAC, then refuse the third picture before the next unit arrived.
+        for count in [40, 41, 48, 49] {
+            let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+            let queue = Arc::new(Queue {
+                rescue_audio: true,
+                ..Queue::default()
+            });
+            let mut owner = Owner {
+                secondary: None,
+                tx,
+                queue: queue.clone(),
+                video: VideoBudget::default(),
+                newest: 0,
+                rate: Arc::default(),
+            };
+            let link = Link {
+                dest: Destination::Local(LocalServer::new(1, "test").unwrap()),
+                audio: Some(AacRate::Hz48000),
+                progress: &queue.progress,
+                queue: &queue,
+                rx: &rx,
+                audio_only: false,
+                attempts: 1,
+                healthy: None,
+            };
+            let picture = |i: u64| Packet::Picture {
+                avcc: (i == 0).then(|| vec![1]),
+                data: vec![i as u8],
+            };
+            for i in 0..count {
+                owner.offer(100 + i * 14, picture(i)).unwrap();
+            }
+            owner.offer(79, Packet::Sound(vec![0])).unwrap();
+            for i in count..count + 3 {
+                owner.offer(100 + i * 14, picture(i)).unwrap();
+            }
+            let sound = |i: u8| (79 + u64::from(i) * 1024 / 48, vec![i]);
+            for i in 1..12 {
+                let (at, data) = sound(i);
+                owner.offer(at, Packet::Sound(data)).unwrap();
+            }
+            let mut held = Backlog::default();
+            let opening = link.opening(&mut held, Some(79)).unwrap();
+            if count == 40 {
+                let Restart::Pair(pair) = opening else {
+                    panic!("the bounded opening should retain a complete GOP")
+                };
+                assert_eq!(pair.origin, 79);
+                assert_eq!(pair.pictures.len(), 40);
+                assert_eq!(held.sound, [sound(0)]);
+            } else {
+                assert!(matches!(opening, Restart::AudioOnly));
+                assert!(held.sound.is_empty());
+            }
+            owner.end();
+            assert!(link.prepare_handover(&mut held));
+            assert_eq!(held.sound, (0..12).map(sound).collect::<Vec<_>>());
+            assert_eq!(queue.bytes.load(Relaxed), 0);
+            assert_eq!(queue.samples.load(Relaxed), 0);
+        }
     }
 
     #[test]
