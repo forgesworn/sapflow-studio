@@ -30,14 +30,20 @@ const CONNECTION: &str = "Secondary SRT connection failed. Check the receiver an
 const SLOW: &str = "Secondary audio fell behind. Check the SRT connection.";
 const WORKER: &str = "Secondary audio worker could not run.";
 const MAX_AAC: usize = 8191 - 7; // ADTS length includes the seven-byte header.
-const QUEUE: usize = 96; // About two seconds at 48 kHz, at most 786 KiB.
-const MAX_AGE: Duration = Duration::from_secs(2);
-const DRAIN: Duration = Duration::from_secs(3);
+// The oldest frame must survive a full connection attempt plus scheduling
+// and catch-up. The channel still holds less than 1.6 MiB of raw AAC.
+const CONNECT: Duration = Duration::from_secs(2);
+const QUEUE: usize = 192;
+const MAX_AGE: Duration = Duration::from_secs(4);
+const DRAIN: Duration = Duration::from_secs(5);
+const SEND_DEADLINE: Duration = Duration::from_secs(1);
+const TRANSMIT_BURST: usize = 16;
 const ACTIVE: u8 = 0;
 const ENDING: u8 = 1;
 const OVERFLOW: u8 = 2;
 const INVALID: u8 = 3;
 const CLOSED: u8 = 4;
+const SOURCE_LOST: u8 = 5;
 
 /// The stream ID is public. Only a validated stage path goes in it.
 /// CryptoConfig shares a zeroising allocation across clones.
@@ -144,7 +150,7 @@ impl Secondary {
             caller: CallerConfig {
                 stream_id: self.stream_id,
                 crypto: self.crypto,
-                connect_timeout: MAX_AGE,
+                connect_timeout: CONNECT,
                 latency: Duration::from_millis(300),
                 send: SendConfig {
                     max_packets: 256,
@@ -163,12 +169,33 @@ impl Secondary {
         let socket = UdpSocket::bind((bind, 0)).map_err(|_| CONNECTION)?;
         socket.connect(self.peer).map_err(|_| CONNECTION)?;
         socket.set_nonblocking(true).map_err(|_| CONNECTION)?;
+        let peer = socket.peer_addr().map_err(|_| CONNECTION)?;
         let mut publisher =
             SrtPublisher::new(config, self.peer, Instant::now()).map_err(|_| CONNECTION)?;
-        let result = pump(&socket, &mut publisher, first, audio, &rx, state, progress);
+        let mut link = DatagramLink {
+            socket,
+            peer,
+            outbox: Outbox::new(SEND_DEADLINE),
+        };
+        let result = pump(
+            &mut link,
+            &mut publisher,
+            first,
+            audio,
+            &rx,
+            state,
+            progress,
+        );
         publisher.stop(Instant::now());
         if let Some((_, bytes)) = publisher.poll_transmit(Instant::now()) {
-            let _ = socket.send(&bytes);
+            for _ in 0..4 {
+                if !matches!(
+                    link.socket.send(&bytes),
+                    Err(e) if e.kind() == ErrorKind::Interrupted
+                ) {
+                    break;
+                }
+            }
         }
         result
     }
@@ -208,6 +235,14 @@ impl SecondarySender {
             .compare_exchange(ACTIVE, failure, Relaxed, Relaxed);
     }
 
+    /// The upstream encoder stopped without its normal drain. Preserve any
+    /// more specific failure and do not override an intentional shutdown.
+    pub fn source_lost(&self) {
+        let _ = self
+            .state
+            .compare_exchange(ACTIVE, SOURCE_LOST, Relaxed, Relaxed);
+    }
+
     /// Nonblocking, including when no handshake completed.
     pub fn end(&self) {
         let _ = self
@@ -234,6 +269,7 @@ fn ending(state: &AtomicU8) -> Result<()> {
     match state.load(Relaxed) {
         OVERFLOW => Err(SLOW),
         INVALID => Err(MEDIA),
+        SOURCE_LOST => Err("Backup audio ended early. Check the input and encoder."),
         _ => Ok(()),
     }
 }
@@ -261,8 +297,160 @@ impl Frame {
     }
 }
 
+trait DatagramSocket {
+    fn send_datagram(&mut self, bytes: &[u8]) -> std::io::Result<usize>;
+    fn recv_datagram(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+}
+
+impl DatagramSocket for UdpSocket {
+    fn send_datagram(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.send(bytes)
+    }
+
+    fn recv_datagram(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.recv(buf)
+    }
+}
+
+enum SendAttempt {
+    Sent,
+    WouldBlock,
+    Interrupted,
+}
+
+fn send_once(socket: &mut impl DatagramSocket, bytes: &[u8]) -> Result<SendAttempt> {
+    match socket.send_datagram(bytes) {
+        Ok(n) if n == bytes.len() => Ok(SendAttempt::Sent),
+        Ok(_) => Err(CONNECTION),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(SendAttempt::WouldBlock),
+        Err(e) if e.kind() == ErrorKind::Interrupted => Ok(SendAttempt::Interrupted),
+        Err(_) => Err(CONNECTION),
+    }
+}
+
+struct PendingDatagram {
+    bytes: Vec<u8>,
+    since: Instant,
+}
+
+struct Outbox {
+    pending: Option<PendingDatagram>,
+    deadline: Duration,
+}
+
+impl Outbox {
+    fn new(deadline: Duration) -> Self {
+        Self {
+            pending: None,
+            deadline,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    fn flush_pending(
+        &mut self,
+        socket: &mut impl DatagramSocket,
+        mut now: impl FnMut() -> Instant,
+    ) -> Result<bool> {
+        for _ in 0..TRANSMIT_BURST {
+            let Some(queued) = &self.pending else {
+                return Ok(true);
+            };
+            let since = queued.since;
+            match send_once(socket, &queued.bytes)? {
+                SendAttempt::Sent => {
+                    self.pending = None;
+                    return Ok(true);
+                }
+                SendAttempt::WouldBlock => {
+                    if now().saturating_duration_since(since) >= self.deadline {
+                        return Err(SLOW);
+                    }
+                    return Ok(false);
+                }
+                SendAttempt::Interrupted => {
+                    if now().saturating_duration_since(since) >= self.deadline {
+                        return Err(SLOW);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn send_fresh(
+        &mut self,
+        socket: &mut impl DatagramSocket,
+        bytes: &[u8],
+        now: Instant,
+    ) -> Result<SendAttempt> {
+        debug_assert!(self.pending.is_none());
+        let outcome = send_once(socket, bytes)?;
+        if matches!(outcome, SendAttempt::WouldBlock | SendAttempt::Interrupted) {
+            self.pending = Some(PendingDatagram {
+                bytes: bytes.to_vec(),
+                since: now,
+            });
+            if self.deadline.is_zero() {
+                return Err(SLOW);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn transmit(
+        &mut self,
+        socket: &mut impl DatagramSocket,
+        publisher: &mut SrtPublisher,
+        mut now: impl FnMut() -> Instant,
+    ) -> Result<()> {
+        for _ in 0..TRANSMIT_BURST {
+            if let Some(queued) = &self.pending {
+                let since = queued.since;
+                let outcome = send_once(socket, &queued.bytes)?;
+                match outcome {
+                    SendAttempt::Sent => self.pending = None,
+                    SendAttempt::WouldBlock => {
+                        if now().saturating_duration_since(since) >= self.deadline {
+                            return Err(SLOW);
+                        }
+                        break;
+                    }
+                    SendAttempt::Interrupted => {
+                        if now().saturating_duration_since(since) >= self.deadline {
+                            return Err(SLOW);
+                        }
+                    }
+                }
+                continue;
+            }
+            let at = now();
+            if let Some((_, bytes)) = publisher.poll_transmit(at) {
+                if matches!(
+                    self.send_fresh(socket, &bytes, at)?,
+                    SendAttempt::WouldBlock
+                ) {
+                    break;
+                }
+            } else if !publisher.has_immediate_work() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DatagramLink<S> {
+    socket: S,
+    peer: SocketAddr,
+    outbox: Outbox,
+}
+
 fn pump(
-    socket: &UdpSocket,
+    link: &mut DatagramLink<impl DatagramSocket>,
     publisher: &mut SrtPublisher,
     first: Frame,
     audio: AacConfig,
@@ -278,7 +466,6 @@ fn pump(
     let mut stopping = None;
     let mut drained = None;
     let mut latency = Duration::ZERO;
-    let peer = socket.peer_addr().map_err(|_| CONNECTION)?;
     loop {
         // The operator can stop this feed even after the primary fails.
         // Only a normal end of take drains the remaining audio.
@@ -298,8 +485,8 @@ fn pump(
         publisher.handle_timeout(now);
         // Neither a busy peer nor a large audio packet can starve cancellation.
         for _ in 0..16 {
-            match socket.recv(&mut packet) {
-                Ok(n) => publisher.handle_datagram(Instant::now(), peer, &packet[..n]),
+            match link.socket.recv_datagram(&mut packet) {
+                Ok(n) => publisher.handle_datagram(Instant::now(), link.peer, &packet[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     break;
                 }
@@ -317,12 +504,13 @@ fn pump(
                 PublisherEvent::Sending => {}
             }
         }
-        if publisher.is_ready() {
+        let can_send = link.outbox.flush_pending(&mut link.socket, Instant::now)?;
+        if publisher.is_ready() && can_send {
             if let Some(frame) = pending.take().or_else(|| rx.try_recv().ok()) {
                 last_offer = frame.offered;
                 let sample = frame.sample(origin, audio.sample_rate(), &codec)?;
                 publisher.push(Instant::now(), sample).map_err(|_| MEDIA)?;
-            } else if stopping.is_none() && now.duration_since(last_offer) > MAX_AGE {
+            } else if stopping.is_none() && now.saturating_duration_since(last_offer) > MAX_AGE {
                 return Err(MEDIA);
             } else if stopping.is_some() && publisher.stats().transport.send.buffered_packets == 0 {
                 // Acknowledgement precedes timed delivery at the listener.
@@ -333,24 +521,22 @@ fn pump(
                 }
             }
         }
-        for _ in 0..16 {
-            if let Some((_, bytes)) = publisher.poll_transmit(Instant::now()) {
-                if socket.send(&bytes).map_err(|_| CONNECTION)? != bytes.len() {
-                    return Err(CONNECTION);
-                }
-            } else if !publisher.has_immediate_work() {
-                break;
-            }
+        if can_send {
+            link.outbox
+                .transmit(&mut link.socket, publisher, Instant::now)?;
         }
         if publisher.stats().transport.send.expired_packets > 0 {
             return Err(SLOW);
         }
+        let max_wait = if link.outbox.is_empty() {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(1)
+        };
         let wait = publisher
             .poll_timeout()
-            .map_or(Duration::from_millis(4), |at| {
-                at.saturating_duration_since(Instant::now())
-            })
-            .clamp(Duration::from_micros(100), Duration::from_millis(4));
+            .map_or(max_wait, |at| at.saturating_duration_since(Instant::now()))
+            .clamp(Duration::from_micros(100), max_wait);
         thread::sleep(wait);
     }
 }
@@ -434,6 +620,24 @@ mod tests {
         sender.offer(69, &Packet::Sound(vec![1; MAX_AAC + 1]));
         assert_eq!(ending(&sender.state), Err(MEDIA));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn backup_accepts_a_full_handshake_then_rejects_stale_sound() {
+        let codec = Arc::new(CodecConfig::Aac(
+            AacConfig::new(&AacRate::Hz48000.config()).unwrap(),
+        ));
+        let frame = |age| {
+            Frame {
+                offered: Instant::now() - age,
+                ms: 0,
+                bytes: Arc::from(SILENCE),
+            }
+            .sample(0, 48000, &codec)
+        };
+        assert!(frame(CONNECT + Duration::from_millis(500)).is_ok());
+        assert!(frame(MAX_AGE + Duration::from_millis(1)).is_err());
+        assert!(QUEUE as u128 * 1_024_000 >= MAX_AGE.as_millis() * 48_000);
     }
 
     #[test]
@@ -597,5 +801,411 @@ mod tests {
         assert_eq!((audio.sample_rate, audio.channels), (48000, 2));
         assert_eq!(progress.read(), Status::Starting);
         assert_eq!(progress.secondary(), Some(Status::Stopped));
+    }
+
+    struct MockSocket {
+        outcomes: std::collections::VecDeque<std::io::Result<usize>>,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl DatagramSocket for MockSocket {
+        fn send_datagram(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.sent.push(bytes.to_vec());
+            self.outcomes.pop_front().unwrap_or(Ok(bytes.len()))
+        }
+
+        fn recv_datagram(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+
+    #[test]
+    fn outbox_retries_would_block_and_interrupted_without_discarding_until_deadline() {
+        use std::collections::VecDeque;
+        let t0 = Instant::now();
+        let mut outbox = Outbox::new(Duration::from_millis(500));
+        let mut socket = MockSocket {
+            outcomes: VecDeque::from([
+                Err(ErrorKind::WouldBlock.into()),
+                Err(ErrorKind::WouldBlock.into()),
+                Ok(5),
+                Err(ErrorKind::Interrupted.into()),
+                Err(ErrorKind::Interrupted.into()),
+                Ok(5),
+            ]),
+            sent: Vec::new(),
+        };
+        assert!(matches!(
+            outbox.send_fresh(&mut socket, b"pkt-1", t0),
+            Ok(SendAttempt::WouldBlock)
+        ));
+        assert!(!outbox.is_empty());
+        assert_eq!(
+            outbox.flush_pending(&mut socket, || t0 + Duration::from_millis(499)),
+            Ok(false)
+        );
+        assert!(!outbox.is_empty());
+        assert_eq!(
+            outbox.flush_pending(&mut socket, || t0 + Duration::from_millis(499)),
+            Ok(true)
+        );
+        assert!(outbox.is_empty());
+        assert!(matches!(
+            outbox.send_fresh(&mut socket, b"pkt-2", t0),
+            Ok(SendAttempt::Interrupted)
+        ));
+        assert_eq!(
+            outbox.flush_pending(&mut socket, || t0 + Duration::from_millis(10)),
+            Ok(true)
+        );
+        assert!(outbox.is_empty());
+        assert_eq!(socket.sent.len(), 6);
+        assert!(
+            socket.sent[0..3]
+                .iter()
+                .all(|p| p.as_slice() == &b"pkt-1"[..])
+        );
+        assert!(
+            socket.sent[3..6]
+                .iter()
+                .all(|p| p.as_slice() == &b"pkt-2"[..])
+        );
+
+        for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+            let mut stalled = Outbox::new(Duration::from_millis(500));
+            let mut socket = MockSocket {
+                outcomes: VecDeque::from([Err(kind.into()), Err(kind.into())]),
+                sent: Vec::new(),
+            };
+            assert!(stalled.send_fresh(&mut socket, b"pkt-3", t0).is_ok());
+            assert_eq!(
+                stalled.flush_pending(&mut socket, || t0 + Duration::from_millis(500)),
+                Err(SLOW)
+            );
+        }
+
+        let mut failing = Outbox::new(Duration::from_millis(500));
+        let mut socket = MockSocket {
+            outcomes: VecDeque::from([Ok(2), Err(ErrorKind::ConnectionReset.into())]),
+            sent: Vec::new(),
+        };
+        assert_eq!(
+            failing.send_fresh(&mut socket, b"pkt-4", t0).err(),
+            Some(CONNECTION)
+        );
+        assert_eq!(
+            failing.send_fresh(&mut socket, b"pkt-5", t0).err(),
+            Some(CONNECTION)
+        );
+    }
+
+    struct FaultySocket {
+        inner: UdpSocket,
+        faults: std::collections::VecDeque<Option<ErrorKind>>,
+        injected: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DatagramSocket for FaultySocket {
+        fn send_datagram(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(Some(kind)) = self.faults.pop_front() {
+                self.injected.fetch_add(1, Relaxed);
+                return Err(kind.into());
+            }
+            self.inner.send(bytes)
+        }
+
+        fn recv_datagram(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.recv(buf)
+        }
+    }
+
+    #[test]
+    fn transient_would_block_and_interrupted_on_srt_send_deliver_complete_audio() {
+        use std::{collections::VecDeque, sync::atomic::AtomicUsize};
+        let listener_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener_socket
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let peer = listener_socket.local_addr().unwrap();
+        let target = Secondary::new(&peer.to_string(), PATH, PASSPHRASE).unwrap();
+        let mut listener = Listener::new(
+            Config {
+                crypto: target.crypto.clone(),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client_socket.connect(peer).unwrap();
+        client_socket.set_nonblocking(true).unwrap();
+        let injected = Arc::new(AtomicUsize::new(0));
+        let faults = VecDeque::from([
+            Some(ErrorKind::WouldBlock),
+            Some(ErrorKind::Interrupted),
+            None,
+            None,
+            Some(ErrorKind::WouldBlock),
+            Some(ErrorKind::WouldBlock),
+            Some(ErrorKind::Interrupted),
+        ]);
+        let mut link = DatagramLink {
+            socket: FaultySocket {
+                inner: client_socket,
+                faults,
+                injected: injected.clone(),
+            },
+            peer,
+            outbox: Outbox::new(SEND_DEADLINE),
+        };
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let state = Arc::new(AtomicU8::new(ACTIVE));
+        let progress = Progress::default();
+        progress.set_secondary(Status::Starting);
+        let first = Frame {
+            offered: Instant::now(),
+            ms: 0,
+            bytes: Arc::from(SILENCE),
+        };
+        for ms in [21, 43] {
+            tx.try_send(Frame {
+                offered: Instant::now(),
+                ms,
+                bytes: Arc::from(SILENCE),
+            })
+            .unwrap();
+        }
+        let worker_state = state.clone();
+        let worker_progress = progress.clone();
+        let worker = thread::spawn(move || {
+            let audio = AacConfig::new(&AacRate::Hz48000.config()).unwrap();
+            let config = PublisherConfig {
+                mux: MpegTsConfig {
+                    audio: Some(audio),
+                    max_sample_bytes: MAX_AAC,
+                    ..Default::default()
+                },
+                caller: CallerConfig {
+                    stream_id: target.stream_id,
+                    crypto: target.crypto,
+                    connect_timeout: CONNECT,
+                    latency: Duration::from_millis(300),
+                    send: SendConfig {
+                        max_packets: 256,
+                        max_bytes: 384 * 1024,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut publisher = SrtPublisher::new(config, peer, Instant::now()).unwrap();
+            let result = pump(
+                &mut link,
+                &mut publisher,
+                first,
+                audio,
+                &rx,
+                &worker_state,
+                &worker_progress,
+            );
+            publisher.stop(Instant::now());
+            worker_state.store(CLOSED, Relaxed);
+            result
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        let mut datagram = [0; 2048];
+        let mut connected = false;
+        let mut ended = false;
+        while state.load(Relaxed) != CLOSED {
+            assert!(Instant::now() < deadline, "SRT loopback timeout");
+            match listener_socket.recv_from(&mut datagram) {
+                Ok((n, from)) => listener.handle_datagram(Instant::now(), from, &datagram[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) => panic!("listener: {e}"),
+            }
+            listener.handle_timeout(Instant::now());
+            while let Some(event) = listener.poll_event() {
+                match event {
+                    Event::Connect { id, .. } => {
+                        assert!(listener.accept(id, Instant::now()));
+                        connected = true;
+                    }
+                    Event::Data { payload, .. } => {
+                        received.extend(payload);
+                        if !ended {
+                            assert_eq!(progress.secondary(), Some(Status::AudioOnly));
+                            tx.try_send(Frame {
+                                offered: Instant::now(),
+                                ms: 64,
+                                bytes: Arc::from(SILENCE),
+                            })
+                            .unwrap();
+                            let _ = state.compare_exchange(ACTIVE, ENDING, Relaxed, Relaxed);
+                            ended = true;
+                        }
+                    }
+                    Event::Closed { .. } => {}
+                }
+            }
+            while let Some((from, bytes)) = listener.poll_transmit() {
+                listener_socket.send_to(&bytes, from).unwrap();
+            }
+        }
+        worker.join().unwrap().unwrap();
+        assert!(connected && ended);
+        assert_eq!(injected.load(Relaxed), 5);
+        let mut frame = vec![0xff, 0xf1, 0x4c, 0x80, 1, 0xbf, 0xfc];
+        frame.extend_from_slice(SILENCE);
+        assert_eq!(
+            received
+                .windows(frame.len())
+                .filter(|&bytes| bytes == frame)
+                .count(),
+            4
+        );
+        let mut ingest = sapflow_hls::TsIngest::new(sapflow_hls::MuxerConfig::default());
+        let now = std::time::SystemTime::UNIX_EPOCH;
+        for chunk in received.chunks(1316) {
+            ingest.push(chunk, now).expect("Sapflow accepts MPEG-TS");
+        }
+        ingest.finish(now).expect("complete AAC tail");
+        let muxer = ingest.muxer().expect("audio programme");
+        assert!(muxer.has_content() && muxer.video().is_none());
+    }
+
+    struct BlockingSendSocket {
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+        first: Option<Vec<u8>>,
+    }
+
+    impl DatagramSocket for BlockingSendSocket {
+        fn send_datagram(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.attempts.fetch_add(1, Relaxed);
+            match &self.first {
+                Some(expected) => assert_eq!(bytes, expected.as_slice()),
+                None => self.first = Some(bytes.to_vec()),
+            }
+            Err(ErrorKind::WouldBlock.into())
+        }
+
+        fn recv_datagram(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+
+    #[test]
+    fn sustained_would_block_keeps_one_datagram_fails_at_deadline_and_allows_stop() {
+        use std::sync::atomic::AtomicUsize;
+        let audio = AacConfig::new(&AacRate::Hz48000.config()).unwrap();
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 9000));
+        let make_publisher = || {
+            let config = PublisherConfig {
+                mux: MpegTsConfig {
+                    audio: Some(audio),
+                    max_sample_bytes: MAX_AAC,
+                    ..Default::default()
+                },
+                caller: CallerConfig {
+                    stream_id: "publish:live/event-secondary".into(),
+                    crypto: None,
+                    connect_timeout: CONNECT,
+                    latency: Duration::from_millis(300),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            SrtPublisher::new(config, peer, Instant::now()).unwrap()
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut link = DatagramLink {
+            socket: BlockingSendSocket {
+                attempts: attempts.clone(),
+                first: None,
+            },
+            peer,
+            outbox: Outbox::new(Duration::from_millis(60)),
+        };
+        let mut publisher = make_publisher();
+        let (_tx, rx) = mpsc::sync_channel(QUEUE);
+        let state = AtomicU8::new(ACTIVE);
+        let progress = Progress::default();
+        progress.set_secondary(Status::Starting);
+        let first = Frame {
+            offered: Instant::now(),
+            ms: 0,
+            bytes: Arc::from(SILENCE),
+        };
+        let result = pump(
+            &mut link,
+            &mut publisher,
+            first,
+            audio,
+            &rx,
+            &state,
+            &progress,
+        );
+        assert_eq!(result, Err(SLOW));
+        assert!(attempts.load(Relaxed) >= 2);
+        assert!(!link.outbox.is_empty());
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut link = DatagramLink {
+            socket: BlockingSendSocket {
+                attempts: attempts.clone(),
+                first: None,
+            },
+            peer,
+            outbox: Outbox::new(Duration::from_secs(5)),
+        };
+        let (_tx, rx) = mpsc::sync_channel(QUEUE);
+        let state = Arc::new(AtomicU8::new(ACTIVE));
+        let progress = Progress::default();
+        progress.set_secondary(Status::Starting);
+        let first = Frame {
+            offered: Instant::now(),
+            ms: 0,
+            bytes: Arc::from(SILENCE),
+        };
+        let worker_state = state.clone();
+        let worker_progress = progress.clone();
+        let worker = thread::spawn(move || {
+            let audio = AacConfig::new(&AacRate::Hz48000.config()).unwrap();
+            let config = PublisherConfig {
+                mux: MpegTsConfig {
+                    audio: Some(audio),
+                    max_sample_bytes: MAX_AAC,
+                    ..Default::default()
+                },
+                caller: CallerConfig {
+                    stream_id: "publish:live/event-secondary".into(),
+                    crypto: None,
+                    connect_timeout: CONNECT,
+                    latency: Duration::from_millis(300),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut publisher = SrtPublisher::new(config, peer, Instant::now()).unwrap();
+            pump(
+                &mut link,
+                &mut publisher,
+                first,
+                audio,
+                &rx,
+                &worker_state,
+                &worker_progress,
+            )
+        });
+        let start = Instant::now();
+        while attempts.load(Relaxed) < 2 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let cancelled = Instant::now();
+        progress.stop_sending();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert!(cancelled.elapsed() < Duration::from_secs(1));
     }
 }

@@ -409,3 +409,485 @@ fn stop_sending_also_stops_the_secondary_after_a_primary_failure() {
     assert!(!progress.secondary_active());
     assert_eq!(progress.read(), Status::Failed(CONNECTION));
 }
+
+#[test]
+fn failed_write_recovers_only_definitely_unsent_sound_in_order() {
+    let mut queue = queues(true);
+    queue.push(43, sound()).unwrap();
+    queue.retain_unwritten(21, sound(), false);
+    queue.retain_unwritten(0, sound(), true);
+    queue.retain_unwritten(0, picture(true), false);
+    assert_eq!(queue.pop(true).unwrap().0, 21);
+    assert_eq!(queue.pop(true).unwrap().0, 43);
+    assert!(queue.pop(true).is_none());
+}
+
+#[test]
+fn a_late_camera_fault_reports_failure_after_all_sound_reaches_the_peer() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
+    let receiver = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut rt = sapflow_rtmp::Connection::new(457);
+        let mut buf = [0; 2048];
+        let mut heard = vec![];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            assert!(n > 0);
+            rt.feed(&buf[..n]).unwrap();
+            while let Some(ev) = rt.poll().unwrap() {
+                match ev {
+                    sapflow_rtmp::Event::Publish { .. } => rt.accept_publish(),
+                    sapflow_rtmp::Event::Audio { timestamp, data } if data[1] == 1 => {
+                        heard.push(timestamp)
+                    }
+                    sapflow_rtmp::Event::Finished => return heard,
+                    _ => (),
+                }
+            }
+            socket.write_all(&rt.take_output()).unwrap();
+        }
+    });
+    let mut live = Broadcast::open(
+        Destination::Local(server),
+        Some(AacRate::Hz48000),
+        Progress::default(),
+    )
+    .unwrap();
+    live.push(0, picture(true)).unwrap();
+    live.push(33, picture(false)).unwrap();
+    let expected: Vec<u32> = (0..20).map(|i| i * 1024 / 48).collect();
+    for &ms in &expected {
+        live.push(ms.into(), sound()).unwrap();
+    }
+    assert!(live.finish().unwrap_err().contains("out of sync"));
+    assert_eq!(receiver.join().unwrap(), expected);
+}
+
+fn sf1_status(code: &str, description: Option<&str>) -> Vec<u8> {
+    let mut fields = vec![
+        (
+            "level".into(),
+            sapflow_rtmp::amf0::Value::String("status".into()),
+        ),
+        (
+            "code".into(),
+            sapflow_rtmp::amf0::Value::String(code.into()),
+        ),
+    ];
+    if let Some(text) = description {
+        fields.push((
+            "description".into(),
+            sapflow_rtmp::amf0::Value::String(text.into()),
+        ));
+    }
+    let mut payload = vec![];
+    for value in [
+        sapflow_rtmp::amf0::Value::String("onStatus".into()),
+        sapflow_rtmp::amf0::Value::Number(0.),
+        sapflow_rtmp::amf0::Value::Null,
+        sapflow_rtmp::amf0::Value::Object(fields),
+    ] {
+        sapflow_rtmp::amf0::encode(&value, &mut payload);
+    }
+    payload
+}
+
+fn sf1_chunk(code: &str, description: Option<&str>) -> Vec<u8> {
+    let mut out = vec![];
+    let writer = sapflow_rtmp::chunk::ChunkWriter::default();
+    writer.write(&mut out, 2, 1, 0, 0, &128u32.to_be_bytes());
+    writer.write(&mut out, 3, 20, 1, 0, &sf1_status(code, description));
+    out
+}
+
+fn open_test_tls_broadcast(addr: SocketAddr, progress: Progress) -> Result<Broadcast> {
+    let socket = transport::test_tls::connect(addr, true, &progress)?;
+    let config = PublisherConfig::new("live".into(), "test".into(), format!("rtmps://{addr}/live"));
+    let wire = Wire::new(
+        socket,
+        config,
+        Some(AacRate::Hz48000),
+        true,
+        progress.clone(),
+    )?;
+    Ok(Broadcast {
+        wire,
+        receiver: None,
+        progress,
+        pending: Ordered {
+            initial_pictures: 0,
+            queues: Default::default(),
+            latest: [None; 2],
+            audio: true,
+        },
+        audio_only: true,
+        config: None,
+    })
+}
+
+fn spawn_rtmps_successor(epoch: u128) -> (SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut server, mut tcp) = transport::test_tls::accept(&listener);
+        let mut rt = sapflow_rtmp::Connection::new(702);
+        let mut buf = [0; 2048];
+        loop {
+            let n = match server.reader().read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    match server.read_tls(&mut tcp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            if server.process_new_packets().is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => return,
+            };
+            rt.feed(&buf[..n]).unwrap();
+            while let Some(ev) = rt.poll().unwrap() {
+                match ev {
+                    sapflow_rtmp::Event::Publish { .. } => {
+                        let pre = rt.take_output();
+                        if !pre.is_empty() {
+                            transport::test_tls::write_all(&mut server, &mut tcp, &pre);
+                        }
+                        rt.accept_publish();
+                        let _ = rt.take_output();
+                        let start = sf1_chunk(
+                            "NetStream.Publish.Start",
+                            Some(&format!("Started publishing. SF1:{epoch:032x}:0")),
+                        );
+                        transport::test_tls::write_all(&mut server, &mut tcp, &start);
+                    }
+                    sapflow_rtmp::Event::Finished => return,
+                    _ => (),
+                }
+            }
+            let out = rt.take_output();
+            if !out.is_empty() {
+                transport::test_tls::write_all(&mut server, &mut tcp, &out);
+            }
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
+    for close_notify in [true, false] {
+        let epoch1 = 0x11u128;
+        let epoch2 = 0x22u128;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr1 = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let server1 = thread::spawn(move || {
+            let (mut server, mut tcp) = transport::test_tls::accept(&listener);
+            let mut rt = sapflow_rtmp::Connection::new(701);
+            let mut buf = [0; 2048];
+            let mut audio_seen = 0usize;
+            loop {
+                let n = transport::test_tls::read(&mut server, &mut tcp, &mut buf);
+                rt.feed(&buf[..n]).unwrap();
+                while let Some(ev) = rt.poll().unwrap() {
+                    match ev {
+                        sapflow_rtmp::Event::Publish { .. } => {
+                            let pre = rt.take_output();
+                            if !pre.is_empty() {
+                                transport::test_tls::write_all(&mut server, &mut tcp, &pre);
+                            }
+                            rt.accept_publish();
+                            let _ = rt.take_output();
+                            let start = sf1_chunk(
+                                "NetStream.Publish.Start",
+                                Some(&format!("Started publishing. SF1:{epoch1:032x}:0")),
+                            );
+                            transport::test_tls::write_all(&mut server, &mut tcp, &start);
+                        }
+                        sapflow_rtmp::Event::Audio { data, .. } if data.get(1) == Some(&1) => {
+                            audio_seen += 1;
+                            if audio_seen == 5 {
+                                ready_rx.recv_timeout(TIMEOUT).unwrap();
+                                let mut shutdown = vec![];
+                                let writer = sapflow_rtmp::chunk::ChunkWriter::default();
+                                // Exceed one 16 KiB read buffer and one TLS record before the receipt.
+                                for i in 1u32..=1500 {
+                                    // A peer cannot acknowledge more bytes than it
+                                    // received. Pad the shutdown with valid RTMP
+                                    // ping responses, independent of the AAC size.
+                                    let mut pong = [0, 7, 0, 0, 0, 0];
+                                    pong[2..].copy_from_slice(&i.to_be_bytes());
+                                    writer.write(&mut shutdown, 2, 4, 0, 0, &pong);
+                                }
+                                writer.write(
+                                    &mut shutdown,
+                                    3,
+                                    20,
+                                    1,
+                                    0,
+                                    &sf1_status(
+                                        "NetStream.Publish.Notify",
+                                        Some(&format!("Stopped publishing. SF1:{epoch1:032x}:3")),
+                                    ),
+                                );
+                                server.writer().write_all(&shutdown).unwrap();
+                                if close_notify {
+                                    server.send_close_notify();
+                                }
+                                while server.wants_write() {
+                                    server.write_tls(&mut tcp).unwrap();
+                                }
+                                drop(tcp);
+                                done_tx.send(()).unwrap();
+                                return;
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                let out = rt.take_output();
+                if !out.is_empty() {
+                    transport::test_tls::write_all(&mut server, &mut tcp, &out);
+                }
+            }
+        });
+        let progress = Progress::default();
+        let mut live = open_test_tls_broadcast(addr1, progress.clone()).unwrap();
+        for i in 0u64..5 {
+            live.push(i * 21, Packet::Sound(vec![i as u8 + 10]))
+                .unwrap();
+        }
+        ready_tx.send(()).unwrap();
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+        transport::test_tls::wait_readable(&live.wire.socket);
+        assert_eq!(live.push(105, Packet::Sound(vec![15])), Err(CONNECTION));
+        let unsent = live.take_sound();
+        assert_eq!(unsent.len(), 1);
+        assert_eq!(unsent[0].0, 105);
+        let tail1 = live.take_tail();
+        drop(live);
+        server1.join().unwrap();
+
+        let (addr2, server2) = spawn_rtmps_successor(epoch2);
+        let next = open_test_tls_broadcast(addr2, progress.clone()).unwrap();
+        let recovered = next.missing_sound(tail1);
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].0, 63);
+        assert!(matches!(&recovered[0].1, Packet::Sound(b) if b.as_slice() == [13]));
+        assert_eq!(recovered[1].0, 84);
+        assert!(matches!(&recovered[1].1, Packet::Sound(b) if b.as_slice() == [14]));
+        assert_eq!(
+            progress.delivery(),
+            Delivery {
+                reconciled: 1,
+                unverified: 0,
+                requeued: 2,
+                expired: 0,
+                outside_tail: 0,
+                earliest_expiry_ms: None,
+                latest_expiry_ms: None,
+                report_failed: false,
+            }
+        );
+        next.stop_sending().unwrap();
+        server2.join().unwrap();
+    }
+}
+
+#[test]
+fn opening_closing_is_retryable_and_trailing_feed_none_keeps_new_epoch_recovery() {
+    // Part 1: pump(true) must honour Stopped publishing instead of failing non-retryably.
+    {
+        let epoch = 0x33u128;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut server, mut tcp) = transport::test_tls::accept(&listener);
+            let mut rt = sapflow_rtmp::Connection::new(703);
+            let mut buf = [0; 2048];
+            loop {
+                let n = transport::test_tls::read(&mut server, &mut tcp, &mut buf);
+                rt.feed(&buf[..n]).unwrap();
+                while let Some(ev) = rt.poll().unwrap() {
+                    if let sapflow_rtmp::Event::Publish { .. } = ev {
+                        let pre = rt.take_output();
+                        if !pre.is_empty() {
+                            transport::test_tls::write_all(&mut server, &mut tcp, &pre);
+                        }
+                        rt.accept_publish();
+                        let _ = rt.take_output();
+                        let mut burst = sf1_chunk(
+                            "NetStream.Publish.Start",
+                            Some(&format!("Started publishing. SF1:{epoch:032x}:5")),
+                        );
+                        let writer = sapflow_rtmp::chunk::ChunkWriter::default();
+                        writer.write(
+                            &mut burst,
+                            3,
+                            20,
+                            1,
+                            0,
+                            &sf1_status(
+                                "NetStream.Publish.Notify",
+                                Some(&format!("Stopped publishing. SF1:{epoch:032x}:5")),
+                            ),
+                        );
+                        server.writer().write_all(&burst).unwrap();
+                        server.send_close_notify();
+                        while server.wants_write() {
+                            if server.write_tls(&mut tcp).is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                }
+                let out = rt.take_output();
+                if !out.is_empty() {
+                    transport::test_tls::write_all(&mut server, &mut tcp, &out);
+                }
+            }
+        });
+        let err = open_test_tls_broadcast(addr, Progress::default())
+            .err()
+            .unwrap();
+        assert_eq!(err, CONNECTION);
+        assert!(retryable(err));
+        server.join().unwrap();
+    }
+
+    // Part 2: trailing non-SF1 feed None keeps valid stopped; duplicate stop is rejected.
+    for duplicate_stop in [false, true] {
+        let epoch1 = 0x44u128;
+        let epoch2 = 0x55u128;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr1 = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let server1 = thread::spawn(move || {
+            let (mut server, mut tcp) = transport::test_tls::accept(&listener);
+            let mut rt = sapflow_rtmp::Connection::new(704);
+            let mut buf = [0; 2048];
+            let mut audio_seen = 0usize;
+            loop {
+                let n = transport::test_tls::read(&mut server, &mut tcp, &mut buf);
+                rt.feed(&buf[..n]).unwrap();
+                while let Some(ev) = rt.poll().unwrap() {
+                    match ev {
+                        sapflow_rtmp::Event::Publish { .. } => {
+                            let pre = rt.take_output();
+                            if !pre.is_empty() {
+                                transport::test_tls::write_all(&mut server, &mut tcp, &pre);
+                            }
+                            rt.accept_publish();
+                            let _ = rt.take_output();
+                            let start = sf1_chunk(
+                                "NetStream.Publish.Start",
+                                Some(&format!("Started publishing. SF1:{epoch1:032x}:0")),
+                            );
+                            transport::test_tls::write_all(&mut server, &mut tcp, &start);
+                        }
+                        sapflow_rtmp::Event::Audio { data, .. } if data.get(1) == Some(&1) => {
+                            audio_seen += 1;
+                            if audio_seen == 3 {
+                                ready_rx.recv_timeout(TIMEOUT).unwrap();
+                                let mut shutdown = vec![];
+                                let writer = sapflow_rtmp::chunk::ChunkWriter::default();
+                                writer.write(
+                                    &mut shutdown,
+                                    3,
+                                    20,
+                                    1,
+                                    0,
+                                    &sf1_status(
+                                        "NetStream.Publish.Notify",
+                                        Some(&format!("Stopped publishing. SF1:{epoch1:032x}:1")),
+                                    ),
+                                );
+                                if duplicate_stop {
+                                    writer.write(
+                                        &mut shutdown,
+                                        3,
+                                        20,
+                                        1,
+                                        0,
+                                        &sf1_status(
+                                            "NetStream.Publish.Notify",
+                                            Some(&format!(
+                                                "Stopped publishing. SF1:{epoch1:032x}:2"
+                                            )),
+                                        ),
+                                    );
+                                } else {
+                                    // Malformed SetChunkSize forces Opening::feed to return None.
+                                    writer.write(&mut shutdown, 2, 1, 0, 0, &[0; 3]);
+                                }
+                                server.writer().write_all(&shutdown).unwrap();
+                                server.send_close_notify();
+                                while server.wants_write() {
+                                    server.write_tls(&mut tcp).unwrap();
+                                }
+                                drop(tcp);
+                                done_tx.send(()).unwrap();
+                                return;
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                let out = rt.take_output();
+                if !out.is_empty() {
+                    transport::test_tls::write_all(&mut server, &mut tcp, &out);
+                }
+            }
+        });
+        let progress = Progress::default();
+        let mut live = open_test_tls_broadcast(addr1, progress.clone()).unwrap();
+        for i in 0u64..3 {
+            live.push(i * 21, Packet::Sound(vec![i as u8 + 20]))
+                .unwrap();
+        }
+        ready_tx.send(()).unwrap();
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+        transport::test_tls::wait_readable(&live.wire.socket);
+        let push_result = live.push(63, Packet::Sound(vec![23]));
+        if duplicate_stop {
+            assert!(push_result.is_err());
+        } else {
+            assert_eq!(push_result, Err(CONNECTION));
+        }
+        let tail1 = live.take_tail();
+        drop(live);
+        server1.join().unwrap();
+
+        let (addr2, server2) = spawn_rtmps_successor(epoch2);
+        let next = open_test_tls_broadcast(addr2, progress.clone()).unwrap();
+        let recovered = next.missing_sound(tail1);
+        let report = progress.delivery();
+        if duplicate_stop {
+            assert!(recovered.is_empty());
+            assert_eq!(
+                (report.reconciled, report.unverified, report.requeued),
+                (0, 1, 0)
+            );
+        } else {
+            assert_eq!(recovered.len(), 2);
+            assert_eq!(recovered[0].0, 21);
+            assert_eq!(recovered[1].0, 42);
+            assert_eq!(
+                (report.reconciled, report.unverified, report.requeued),
+                (1, 0, 2)
+            );
+        }
+        next.stop_sending().unwrap();
+        server2.join().unwrap();
+    }
+}

@@ -4,6 +4,8 @@
 mod listen;
 pub use listen::{ListenState, Listener, Viewer};
 mod quality;
+mod receipt;
+pub use receipt::Tail;
 mod secondary;
 pub use secondary::{Secondary, SecondarySender};
 mod transport;
@@ -119,8 +121,23 @@ impl Status {
     }
 }
 
+/// AAC access units on the primary connection only. Requeued units can
+/// still expire before transmission. Never use these as a playout receipt.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub reconciled: u32,
+    pub unverified: u32,
+    pub requeued: u64,
+    pub expired: u64,
+    pub outside_tail: u64,
+    pub earliest_expiry_ms: Option<u64>,
+    pub latest_expiry_ms: Option<u64>,
+    pub report_failed: bool,
+}
+
 #[derive(Default)]
 struct Activity {
+    delivery: Delivery,
     secondary: Option<Status>,
     status: Status,
     sent: Option<Instant>,
@@ -213,6 +230,19 @@ impl Progress {
         } else {
             Ok(())
         }
+    }
+    pub fn delivery(&self) -> Delivery {
+        self.activity().delivery
+    }
+    pub fn report_failed(&self) {
+        self.activity().delivery.report_failed = true;
+    }
+    pub fn expire_audio(&self, ms: u64) {
+        let mut state = self.activity();
+        let report = &mut state.delivery;
+        report.expired = report.expired.saturating_add(1);
+        report.earliest_expiry_ms = Some(report.earliest_expiry_ms.map_or(ms, |old| old.min(ms)));
+        report.latest_expiry_ms = Some(report.latest_expiry_ms.map_or(ms, |old| old.max(ms)));
     }
     pub fn recoveries(&self) -> u32 {
         self.activity().recoveries
@@ -326,6 +356,8 @@ struct Wire {
     socket: Transport,
     progress: Progress,
     publisher: Publisher,
+    opening: Option<receipt::Opening>,
+    tail: Tail,
 }
 
 impl Wire {
@@ -346,6 +378,9 @@ impl Wire {
         audio_only: bool,
         progress: Progress,
     ) -> Result<Self> {
+        if audio_only {
+            socket.audio_buffer()?;
+        }
         config.startup_timeout_ms = 2500;
         // A large picture can span several socket writes. Keep its remaining
         // chunks on the same deadline as the socket while video adapts.
@@ -364,9 +399,14 @@ impl Wire {
             start: Instant::now(),
             socket,
             publisher,
+            opening: audio.map(|_| receipt::Opening::new()),
+            tail: Tail::default(),
             progress,
         };
         wire.pump(true)?;
+        if let Some(opening) = &wire.opening {
+            wire.tail = opening.finish();
+        }
         if let Some(rate) = audio {
             wire.publisher
                 .send_aac_config(&rate.config())
@@ -377,6 +417,47 @@ impl Wire {
 
     fn now(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
+    }
+
+    fn drain_reads(&mut self, buf: &mut [u8], deadline: Instant) -> Result<bool> {
+        let mut drained = false;
+        for _ in 0..16 {
+            match self.socket.read(buf) {
+                Ok(0) => return Err(CONNECTION),
+                Ok(n) => {
+                    drained = true;
+                    // A matched final status deliberately ends this wire.
+                    // Inspect it before passing other messages to older RTMP
+                    // publishers which reject notifications during media.
+                    if let Some(parser) = &mut self.opening {
+                        let ok = parser.feed(&buf[..n]).is_some();
+                        if parser.closing(&mut self.tail) {
+                            return Err(CONNECTION);
+                        }
+                        if !ok {
+                            self.opening = None;
+                        }
+                    }
+                    self.publisher
+                        .feed(&buf[..n], self.now())
+                        .map_err(protocol)?;
+                    if Instant::now() >= deadline {
+                        return Err(SLOW);
+                    }
+                    self.progress.check()?;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => return Err(CONNECTION),
+            }
+        }
+        Ok(drained)
     }
 
     // Service acknowledgement windows and deadlines even when the peer stops
@@ -391,24 +472,23 @@ impl Wire {
                 return Err(SLOW);
             }
             self.progress.check()?;
-            self.socket.service()?;
-            self.publisher.tick(self.now()).map_err(protocol)?;
-            match self.socket.read(&mut buf) {
-                Ok(0) => return Err(CONNECTION),
-                Ok(n) => self
-                    .publisher
-                    .feed(&buf[..n], self.now())
-                    .map_err(protocol)?,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                Err(_) => return Err(CONNECTION),
+            if let Err(err) = self.socket.service() {
+                if err == CONNECTION {
+                    let _ = self.drain_reads(&mut buf, deadline);
+                }
+                return Err(err);
             }
+            self.publisher.tick(self.now()).map_err(protocol)?;
+            let drained_read = self.drain_reads(&mut buf, deadline)?;
+            let more_read = drained_read || self.socket.read_pending();
             if offset == bytes.len() {
                 self.publisher.recycle_output(bytes);
                 bytes = self.publisher.take_output();
                 offset = 0;
             }
             if bytes.is_empty() {
-                if self.socket.flushed()
+                if !more_read
+                    && self.socket.flushed()
                     && self.publisher.queued_output_bytes() == 0
                     && (!opening || self.publisher.state() == PublisherState::Publishing)
                 {
@@ -416,10 +496,14 @@ impl Wire {
                 }
             } else {
                 match self.socket.write(&bytes[offset..]) {
-                    Ok(0) => return Err(CONNECTION),
+                    Ok(0) => {
+                        let _ = self.drain_reads(&mut buf, deadline);
+                        return Err(CONNECTION);
+                    }
                     Ok(n) => {
                         offset += n;
-                        if offset == bytes.len()
+                        if !more_read
+                            && offset == bytes.len()
                             && self.socket.flushed()
                             && !opening
                             && self.publisher.queued_output_bytes() == 0
@@ -429,9 +513,19 @@ impl Wire {
                         }
                         continue;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                    Err(_) => return Err(CONNECTION),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => {
+                        let _ = self.drain_reads(&mut buf, deadline);
+                        return Err(CONNECTION);
+                    }
                 }
+            }
+            if more_read {
+                continue;
             }
             thread::sleep(Duration::from_millis(2));
         }
@@ -456,6 +550,12 @@ struct Ordered {
 }
 
 impl Ordered {
+    fn retain_unwritten(&mut self, ms: u64, packet: Packet, accepted: bool) {
+        if !accepted && matches!(packet, Packet::Sound(_)) {
+            self.queues[1].push_front((ms, packet));
+        }
+    }
+
     // Decide before mutating the queue so that handover still owns the
     // incoming packet as well as every unoffered AAC frame. Keep room for
     // both supported sample clocks and a delayed video callback.
@@ -627,28 +727,16 @@ impl Broadcast {
 
     fn drain(&mut self, flush: bool) -> Result<()> {
         while let Some((ms, packet)) = self.pending.pop(flush) {
-            // RTMP timestamps wrap at 2^32 milliseconds.
-            let ms = ms as u32;
-            let now = self.wire.now();
-            let p = &mut self.wire.publisher;
-            p.tick(now).map_err(protocol)?;
-            match packet {
-                Packet::Picture { avcc, data } => {
-                    let keyframe = avcc.is_some();
-                    if let Some(new) = avcc {
-                        if self.config.as_ref().is_some_and(|old| *old != new) {
-                            return Err("Stream picture format changed. Check the camera.");
-                        }
-                        if self.config.is_none() {
-                            p.send_avc_config_at(ms, &new).map_err(protocol)?;
-                            self.config = Some(new);
-                        }
-                    }
-                    p.send_avc(ms, 0, keyframe, &data).map_err(protocol)?;
-                }
-                Packet::Sound(data) => p.send_aac(ms, &data).map_err(protocol)?,
+            // A rustls buffer accepting plaintext is not a TCP write.
+            let before = self.wire.socket.writes;
+            let result = self.send_packet(ms as u32, &packet);
+            let accepted = self.wire.socket.writes != before;
+            if result.is_err() && !accepted {
+                self.pending.retain_unwritten(ms, packet, accepted);
+            } else if let Packet::Sound(data) = packet {
+                self.wire.tail.remember(ms, data);
             }
-            self.wire.pump(false)?;
+            result?;
             if self.receiver.is_none() {
                 self.progress.set(if self.audio_only {
                     Status::AudioOnly
@@ -660,9 +748,59 @@ impl Broadcast {
         Ok(())
     }
 
+    // A read or service error can precede the first write. Keep ownership
+    // until then. Even a partial successful write makes delivery ambiguous.
+    fn send_packet(&mut self, ms: u32, packet: &Packet) -> Result<()> {
+        let now = self.wire.now();
+        let p = &mut self.wire.publisher;
+        p.tick(now).map_err(protocol)?;
+        match packet {
+            Packet::Picture { avcc, data } => {
+                if let Some(new) = avcc {
+                    if self.config.as_ref().is_some_and(|old| old != new) {
+                        return Err("Stream picture format changed. Check the camera.");
+                    }
+                    if self.config.is_none() {
+                        p.send_avc_config_at(ms, new).map_err(protocol)?;
+                        self.config = Some(new.clone());
+                    }
+                }
+                p.send_avc(ms, 0, avcc.is_some(), data).map_err(protocol)?;
+            }
+            Packet::Sound(data) => p.send_aac(ms, data).map_err(protocol)?,
+        }
+        self.wire.pump(false)
+    }
+
+    pub fn take_tail(&mut self) -> Tail {
+        std::mem::take(&mut self.wire.tail)
+    }
+
+    pub fn missing_sound(&self, previous: Tail) -> VecDeque<(u64, Packet)> {
+        previous.reconcile(&self.wire.tail, &self.progress)
+    }
+
+    /// Last AAC timestamp on the current connection's media clock.
+    pub fn latest_sound(&self) -> Option<u64> {
+        self.pending.latest[1]
+    }
+
     /// Retain AAC held for the next picture when deliberately shedding video.
     pub fn take_sound(&mut self) -> VecDeque<(u64, Packet)> {
         std::mem::take(&mut self.pending.queues[1])
+    }
+
+    /// Close an audio-only connection cleanly before a planned return to
+    /// video. Keep the shared progress alive for the new connection.
+    pub fn handover(&mut self) -> Result<()> {
+        if !self.audio_only || self.receiver.is_some() {
+            return Err(MEDIA);
+        }
+        self.drain(true)?;
+        self.wire.publisher.finish().map_err(protocol)?;
+        self.wire.pump(false)?;
+        self.wire.socket.close();
+        Ok(())
     }
 
     pub fn stop_sending(mut self) -> Result<()> {
@@ -677,17 +815,15 @@ impl Broadcast {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        match self.pending.latest {
-            [None, Some(_)] if self.audio_only => (),
+        // The camera can stop before the microphone. Finish the accepted
+        // AAC tail and the RTMP stream before reporting the sync fault.
+        let out_of_sync = match self.pending.latest {
+            [None, Some(_)] if self.audio_only => false,
             [Some(v), a] if !self.audio_only => {
-                if self.pending.audio && a.is_none_or(|a| a.abs_diff(v) > 250) {
-                    return Err(
-                        "Stream picture and sound ended out of sync. Check the local take.",
-                    );
-                }
+                self.pending.audio && a.is_none_or(|a| a.abs_diff(v) > 250)
             }
             _ => return Err(MEDIA),
-        }
+        };
         self.drain(true)?;
         self.wire.publisher.finish().map_err(protocol)?;
         self.wire.pump(false)?;
@@ -697,6 +833,9 @@ impl Broadcast {
             Some(handle) => Status::Saved(handle.join().map_err(|_| CONNECTION)??),
             None => Status::Sent,
         };
+        if out_of_sync {
+            return Err("Stream picture and sound ended out of sync. Check the local take.");
+        }
         self.progress.set(done);
         Ok(())
     }
