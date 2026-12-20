@@ -657,27 +657,28 @@ impl Ordered {
         }
     }
 
+    // The first IDR is decoded at zero to admit leading music. Use the
+    // same absolute clock as picture_clock, even if AAC starts after zero.
+    // Also bound the gap to the second picture on the actual wire clock.
+    fn late_opening(&self, ms: u64, packet: &Packet) -> bool {
+        if !self.audio || !matches!(packet, Packet::Picture { .. }) {
+            return false;
+        }
+        match self.initial_pictures as usize + self.queues[0].len() {
+            0 => Duration::from_millis(ms) > OPENING_HOLD,
+            1 => ms >= 1000,
+            _ => false,
+        }
+    }
+
     // Decide before mutating the queue so that handover still owns the
-    // incoming packet as well as every unoffered AAC frame. Keep room for
-    // both supported sample clocks and a delayed video callback.
+    // incoming packet as well as every unoffered AAC frame.
     fn picture_starved(&self, ms: u64, packet: &Packet) -> bool {
         if !self.audio {
             return false;
         }
-        // A late callback with an opening timestamp is harmless. A retry
-        // whose first IDR is actually seconds into the music is different.
-        // Sending that IDR first could discard the whole earlier AAC prefix.
-        if self.initial_pictures == 0 {
-            let lead = match packet {
-                Packet::Sound(_) => self.queues[0].front().map(|(v, _)| v.saturating_sub(ms)),
-                Packet::Picture { avcc: Some(_), .. } if self.latest[0].is_none() => {
-                    self.queues[1].front().map(|(a, _)| ms.saturating_sub(*a))
-                }
-                Packet::Picture { .. } => None,
-            };
-            if lead.is_some_and(|ms| Duration::from_millis(ms) > OPENING_HOLD) {
-                return true;
-            }
+        if self.late_opening(ms, packet) {
+            return true;
         }
         match packet {
             Packet::Sound(_) if self.opening_audio() => {
@@ -714,6 +715,9 @@ impl Ordered {
         };
         if size == 0 || size > (1 << 20) - 5 {
             return Err(MEDIA);
+        }
+        if self.late_opening(ms, &packet) {
+            return Err("Opening picture too late for the sound. Check the local master.");
         }
         if self.latest[track].is_some_and(|last| ms <= last || ms - last >= 1000) {
             return Err(if track == 0 {

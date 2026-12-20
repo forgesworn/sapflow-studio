@@ -190,11 +190,15 @@ impl Link<'_> {
                 }
                 continue;
             };
+            // A discarded candidate keyframe is not part of the new clock.
+            // Use the actual first AAC timestamp if known. Its 21/22 or
+            // 23/24 ms step need not equal the lower bound in the anchor.
             let origin = held
                 .sound
                 .front()
-                .map_or(first_ms, |(t, _)| first_ms.min(*t));
-            let origin = anchor.map_or(origin, |lead| origin.min(lead));
+                .map(|(t, _)| *t)
+                .or(anchor)
+                .map_or(first_ms, |lead| first_ms.min(lead));
             let latest = held.sound.back().map_or(ms, |(t, _)| ms.max(*t));
             if ms <= first_ms || Duration::from_millis(latest - origin) > MAX_HOLD {
                 return Ok(None);
@@ -275,15 +279,32 @@ impl Epoch {
     // Video can arrive before the AAC encoder releases the sound leading
     // into this keyframe. Start the new connection at the earliest possible
     // next AAC unit. The first picture retains its own presentation time.
-    fn restore_origin(&self, key: u64, last: Option<u64>, rate: Option<AacRate>) -> Option<u64> {
+    fn next_sound(&self, last: Option<u64>, rate: Option<AacRate>) -> Option<u64> {
         let step = match rate? {
             AacRate::Hz44100 => 23,
             AacRate::Hz48000 => 21,
         };
-        let origin = self.origin?;
-        let next = origin.checked_add(last?)?.checked_add(step)?;
-        (key >= origin && key.abs_diff(next) <= MAX_HOLD.as_millis() as u64)
-            .then_some(key.min(next))
+        self.origin?.checked_add(last?)?.checked_add(step)
+    }
+
+    fn restore_origin(&self, key: u64, last: Option<u64>, rate: Option<AacRate>) -> Option<u64> {
+        let next = self.next_sound(last, rate)?;
+        (key >= self.origin? && key.abs_diff(next) <= MAX_HOLD.as_millis() as u64).then_some(next)
+    }
+
+    fn accounted_time(
+        &mut self,
+        audio_only: bool,
+        at: Instant,
+        ms: u64,
+        packet: &Packet,
+        progress: &Progress,
+    ) -> Option<u64> {
+        let time = self.time(audio_only, at, ms, packet);
+        if time.is_none() && matches!(packet, Packet::Sound(_)) {
+            progress.expire_audio(ms);
+        }
+        time
     }
 
     fn time(&mut self, audio_only: bool, at: Instant, ms: u64, packet: &Packet) -> Option<u64> {
@@ -327,6 +348,12 @@ fn queue_age(
         at
     };
     now.saturating_duration_since(start)
+}
+
+// Do not count authorisation time against the congestion threshold
+// for packet two onwards. MAX_AGE still bounds genuinely stale media.
+fn congested_since_open(at: Instant, opened: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at.max(opened)) >= SHED_VIDEO
 }
 
 pub(super) fn publish(
@@ -389,7 +416,9 @@ pub(super) fn publish(
             && anchor.is_some()
             && matches!(packet, Packet::Picture { avcc: Some(_), .. })
             && at.elapsed() < Duration::from_millis(200);
-        let Some(relative) = epoch.time(link.audio_only && !candidate, at, ms, &packet) else {
+        let Some(relative) =
+            epoch.accounted_time(link.audio_only && !candidate, at, ms, &packet, progress)
+        else {
             queue.sent.fetch_max(ms, Relaxed);
             continue;
         };
@@ -401,7 +430,8 @@ pub(super) fn publish(
             queue.sent.fetch_max(ms, Relaxed);
             continue;
         };
-        let old = queue_age(at, opened, fallback, status, Instant::now());
+        let now = Instant::now();
+        let old = queue_age(at, opened, fallback, status, now);
         let established = matches!(status, StreamStatus::Sending | StreamStatus::AudioOnly);
         // Broadcast::open has already received an authorised Publish.Start.
         // A late first IDR must not exhaust the bounded opening AAC queue.
@@ -410,7 +440,7 @@ pub(super) fn publish(
             && fallback
             && !link.audio_only
             && (queue.shed.load(Relaxed)
-                || old >= SHED_VIDEO
+                || congested_since_open(at, opened, now)
                 || stream.picture_starved(relative, &packet));
         let mut handover = None;
         let problem = if switch || restore {
@@ -452,6 +482,7 @@ pub(super) fn publish(
         // take_sound returns only the AAC still waiting for pictures.
         // A failed write itself may already have reached the receiver.
         let base = ms - relative;
+        let next_audio = epoch.next_sound(stream.latest_sound(), audio);
         let mut held = Backlog {
             progress: Some(progress.clone()),
             ..Default::default()
@@ -493,8 +524,7 @@ pub(super) fn publish(
             let mut failed = false;
             let quick = !link.audio_only && fallback;
             if quick {
-                let Some(opening) = link.opening(&mut held, if restore { anchor } else { None })?
-                else {
+                let Some(opening) = link.opening(&mut held, next_audio)? else {
                     // A new manual request is needed to try restoring again.
                     // Even a successful handshake can be too slow for an
                     // A/V restart. Use the next audio-only attempt instead.
@@ -665,6 +695,21 @@ mod tests {
             .filter_map(|w| (w == packet(w[3])).then_some(w[3]))
             .collect();
         assert_eq!(heard, (0..180).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn slow_connect_does_not_shed_the_second_queued_packet() {
+        let at = Instant::now();
+        let opened = at + Duration::from_millis(1700);
+        let age = queue_age(at, opened, true, StreamStatus::Sending, opened);
+        assert!(age >= SHED_VIDEO && age <= MAX_AGE);
+        assert!(!congested_since_open(at, opened, opened));
+        assert!(congested_since_open(at, opened, opened + SHED_VIDEO));
+        assert!(!congested_since_open(
+            opened + Duration::from_millis(1),
+            opened,
+            opened + SHED_VIDEO
+        ));
     }
 
     #[test]
@@ -997,6 +1042,15 @@ mod tests {
         second_picture: u64,
         end: bool,
     ) -> (Option<Opening>, Backlog) {
+        opening_with_audio(Some(first_audio), second_picture, end, 100)
+    }
+
+    fn opening_with_audio(
+        sound: Option<u64>,
+        second_picture: u64,
+        end: bool,
+        anchor: u64,
+    ) -> (Option<Opening>, Backlog) {
         let (tx, rx) = mpsc::sync_channel(8);
         let queue = Arc::new(Queue {
             rescue_audio: true,
@@ -1022,38 +1076,76 @@ mod tests {
             healthy: None,
         };
         let mut held = Backlog::default();
-        held.push(first_audio, Packet::Sound(vec![1]));
+        if let Some(first_audio) = sound {
+            held.push(first_audio, Packet::Sound(vec![1]));
+        }
         let picture = |key: bool, n| Packet::Picture {
             avcc: key.then(|| vec![1]),
             data: vec![n],
         };
         owner.offer(934, picture(false, 1)).unwrap();
-        owner
-            .offer(first_audio + 21, Packet::Sound(vec![2]))
-            .unwrap();
+        if let Some(first_audio) = sound {
+            owner
+                .offer(first_audio + 21, Packet::Sound(vec![2]))
+                .unwrap();
+        }
         owner.offer(967, picture(true, 2)).unwrap();
-        owner
-            .offer(first_audio + 43, Packet::Sound(vec![3]))
-            .unwrap();
+        if let Some(first_audio) = sound {
+            owner
+                .offer(first_audio + 43, Packet::Sound(vec![3]))
+                .unwrap();
+        }
         if end {
             owner.end();
             assert!(matches!(link.opening(&mut held, None), Err(INTERRUPTED)));
             return (None, held);
         }
         owner.offer(second_picture, picture(false, 3)).unwrap();
-        let opening = link.opening(&mut held, None).unwrap();
+        // A discarded earlier key or rounded-down AAC step must not
+        // move the real first held unit, even at the 750 ms limit.
+        let opening = link.opening(&mut held, Some(anchor)).unwrap();
         assert!(owner.take_keyframe_request());
         assert!(!owner.take_keyframe_request());
         assert_eq!(queue.bytes.load(Relaxed), 0);
-        assert_eq!(
-            held.sound,
-            [
-                (first_audio, vec![1]),
-                (first_audio + 21, vec![2]),
-                (first_audio + 43, vec![3])
-            ]
-        );
+        if let Some(first_audio) = sound {
+            assert_eq!(
+                held.sound,
+                [
+                    (first_audio, vec![1]),
+                    (first_audio + 21, vec![2]),
+                    (first_audio + 43, vec![3])
+                ]
+            );
+        } else {
+            assert!(held.sound.is_empty());
+        }
         (opening, held)
+    }
+
+    #[test]
+    fn empty_backlog_reserves_the_next_unit_and_accounts_for_any_earlier_expiry() {
+        let clock = Epoch {
+            origin: Some(400),
+            after: None,
+        };
+        let next = clock.next_sound(Some(500), Some(AacRate::Hz48000)).unwrap();
+        let new = opening_with_audio(None, 1000, false, next).0.unwrap();
+        assert_eq!((new.origin, new.first_ms), (921, 46));
+        let mut clock = Epoch {
+            origin: Some(new.origin),
+            after: None,
+        };
+        let progress = Progress::default();
+        let aac = Packet::Sound(vec![1]);
+        let at = Instant::now();
+        assert_eq!(clock.accounted_time(false, at, 920, &aac, &progress), None);
+        assert_eq!(
+            clock.accounted_time(false, at, 921, &aac, &progress),
+            Some(0)
+        );
+        assert_eq!(progress.delivery().expired, 1);
+        assert_eq!(progress.delivery().earliest_expiry_ms, Some(920));
+        assert!(opening_with_audio(None, 1000, false, 249).0.is_none());
     }
 
     #[test]
@@ -1105,7 +1197,7 @@ mod tests {
         );
         assert_eq!(
             clock.restore_origin(10_999, Some(1000), Some(AacRate::Hz48000)),
-            Some(10_999)
+            Some(11_021)
         );
         clock.origin = clock.restore_origin(11_081, Some(1000), Some(AacRate::Hz48000));
         assert_eq!(

@@ -514,12 +514,35 @@ fn a_restarted_first_picture_cannot_overrun_the_opening_audio_clock() {
             audio_first.picture_starved(first_picture, &picture(true)),
             first_picture > 750
         );
-        let mut video_first = queues(true);
-        video_first.push(first_picture, picture(true)).unwrap();
+        let late = first_picture > 750;
         assert_eq!(
-            video_first.picture_starved(0, &sound()),
-            first_picture > 750
+            audio_first.push(first_picture, picture(true)).is_err(),
+            late
         );
+        assert_eq!(audio_first.queues[1].len(), 96);
+        let mut video_first = queues(true);
+        assert_eq!(
+            video_first.picture_starved(first_picture, &picture(true)),
+            late
+        );
+        assert_eq!(
+            video_first.push(first_picture, picture(true)).is_err(),
+            late
+        );
+        assert_eq!(video_first.latest[0].is_none(), late);
+        video_first.push(0, sound()).unwrap();
+        assert_eq!(video_first.queues[1].len(), 1);
+    }
+    for ms in [999, 1000] {
+        let mut opened = queues(true);
+        opened.push(32, sound()).unwrap();
+        assert!(opened.picture_starved(751, &picture(true)));
+        assert!(opened.push(751, picture(true)).is_err());
+        opened.push(750, picture(true)).unwrap();
+        opened.pop(false).unwrap();
+        assert_eq!(opened.picture_starved(ms, &picture(false)), ms >= 1000);
+        assert_eq!(opened.push(ms, picture(false)).is_err(), ms >= 1000);
+        assert_eq!(opened.queues[1].len(), 1);
     }
 }
 
@@ -686,6 +709,20 @@ fn failed_write_recovers_only_definitely_unsent_sound_in_order() {
 
 #[test]
 fn a_late_camera_fault_reports_failure_after_all_sound_reaches_the_peer() {
+    let (mut live, receiver) = loopback_tracks();
+    live.push(0, picture(true)).unwrap();
+    live.push(33, picture(false)).unwrap();
+    let expected: Vec<u32> = (0..20).map(|i| i * 1024 / 48).collect();
+    for &ms in &expected {
+        live.push(ms.into(), sound()).unwrap();
+    }
+    assert!(live.finish().unwrap_err().contains("out of sync"));
+    assert_eq!(receiver.join().unwrap().0, expected);
+}
+
+type Tracks = (Vec<u32>, Vec<(u32, i32)>);
+
+fn loopback_tracks() -> (Broadcast, thread::JoinHandle<Tracks>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
     let receiver = thread::spawn(move || {
@@ -694,6 +731,7 @@ fn a_late_camera_fault_reports_failure_after_all_sound_reaches_the_peer() {
         let mut rt = sapflow_rtmp::Connection::new(457);
         let mut buf = [0; 2048];
         let mut heard = vec![];
+        let mut pictures = vec![];
         loop {
             let n = socket.read(&mut buf).unwrap();
             assert!(n > 0);
@@ -704,27 +742,40 @@ fn a_late_camera_fault_reports_failure_after_all_sound_reaches_the_peer() {
                     sapflow_rtmp::Event::Audio { timestamp, data } if data[1] == 1 => {
                         heard.push(timestamp)
                     }
-                    sapflow_rtmp::Event::Finished => return heard,
+                    sapflow_rtmp::Event::Video { timestamp, data } if data[1] == 1 => {
+                        let offset = i32::from_be_bytes([0, data[2], data[3], data[4]]);
+                        pictures.push((timestamp, offset));
+                    }
+                    sapflow_rtmp::Event::Finished => return (heard, pictures),
                     _ => (),
                 }
             }
             socket.write_all(&rt.take_output()).unwrap();
         }
     });
-    let mut live = Broadcast::open(
+    let live = Broadcast::open(
         Destination::Local(server),
         Some(AacRate::Hz48000),
         Progress::default(),
     )
     .unwrap();
-    live.push(0, picture(true)).unwrap();
-    live.push(33, picture(false)).unwrap();
-    let expected: Vec<u32> = (0..20).map(|i| i * 1024 / 48).collect();
+    (live, receiver)
+}
+
+#[test]
+fn late_first_idr_keeps_composition_and_every_early_aac_unit_on_the_wire() {
+    let (mut live, receiver) = loopback_tracks();
+    let expected: Vec<u32> = (0..36).map(|i| i * 1024 / 48).collect();
     for &ms in &expected {
         live.push(ms.into(), sound()).unwrap();
     }
-    assert!(live.finish().unwrap_err().contains("out of sync"));
-    assert_eq!(receiver.join().unwrap(), expected);
+    live.push(750, picture(true)).unwrap();
+    live.push(783, picture(false)).unwrap();
+    live.push(816, picture(true)).unwrap();
+    live.finish().unwrap();
+    let (audio, video) = receiver.join().unwrap();
+    assert_eq!(audio, expected);
+    assert_eq!(video, [(0, 750), (783, 0), (816, 0)]);
 }
 
 fn sf1_status(code: &str, description: Option<&str>) -> Vec<u8> {
