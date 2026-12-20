@@ -241,6 +241,10 @@ impl Tail {
         self.confirm_close && self.attempted && self.stopped.is_none()
     }
 
+    pub(super) fn stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
     pub(super) fn missing(&self, next: &Self) -> Option<u64> {
         let (Some(sent), Some(heard)) = (self.receipt, next.receipt) else {
             return None;

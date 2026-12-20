@@ -532,43 +532,51 @@ impl Wire {
     // already decrypted bytes. A timeout is a transport failure and pays
     // the usual retry delay. Only a receipt can attest media delivery.
     fn wait_for_release(&mut self, deadline: Instant) -> Result<()> {
-        self.read_release(deadline, true)
+        loop {
+            if self.drain_release()? {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SLOW);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
     }
 
-    // Re-enter TLS service between records, including after a failed
-    // write. A control record can precede the final SF1 count. A legacy
-    // close needs only the evidence already available, never a new wait.
-    fn read_release(&mut self, deadline: Instant, wait: bool) -> Result<()> {
+    // An expired write deadline forbids another send or sleep. It does
+    // not invalidate a receipt already queued behind TLS control records.
+    // Decode only immediately available input, independently of a failed
+    // RTMP publisher. Limit both work and bytes even on a busy peer.
+    fn drain_release(&mut self) -> Result<bool> {
         let mut buf = [0; 16384];
-        while Instant::now() < deadline {
+        let mut remaining = 65536;
+        for _ in 0..32 {
             self.progress.check()?;
-            self.socket.service()?;
-            match self.socket.read(&mut buf) {
-                Ok(0) => return Ok(()),
+            self.socket.receive_only()?;
+            let limit = buf.len().min(remaining);
+            match self.socket.read(&mut buf[..limit]) {
+                Ok(0) => return Ok(true),
                 Ok(n) => {
                     if let Some(parser) = &mut self.opening {
                         let ok = parser.feed(&buf[..n]).is_some();
                         if parser.closing(&mut self.tail) {
-                            return Ok(());
+                            return Ok(true);
                         }
                         if !ok {
                             self.opening = None;
                         }
                     }
+                    remaining -= n;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    if self.socket.read_pending() {
-                        continue;
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if !self.socket.read_pending() {
+                        return Ok(false);
                     }
-                    if !wait {
-                        return Ok(());
-                    }
-                    thread::sleep(Duration::from_millis(2));
                 }
                 Err(_) => return Err(CONNECTION),
             }
@@ -576,22 +584,28 @@ impl Wire {
         Err(SLOW)
     }
 
-    // Service acknowledgement windows and deadlines even when the peer stops
-    // reading. Bound both retained wire bytes and time outside the publisher.
     #[cfg(test)]
     fn pump(&mut self, opening: bool) -> Result<()> {
         self.pump_until(opening, Instant::now() + DRAIN_TIMEOUT)
     }
 
-    fn read_after_write_error(&mut self, closing: bool, buf: &mut [u8], deadline: Instant) {
-        if closing {
-            let _ = self.read_release(deadline, false);
-        } else {
-            let _ = self.drain_reads(buf, deadline);
+    fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
+        let result = self.drive(opening, deadline);
+        if !opening
+            && matches!(result, Err(CONNECTION | SLOW))
+            && self.opening.is_some()
+            && !self.tail.stopped()
+        {
+            // Harvest proof even if the final TLS write failed or never
+            // flushed. Only verify_close may resolve a delivery verdict.
+            let _ = self.drain_release();
         }
+        result
     }
 
-    fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
+    // Service acknowledgement windows and deadlines even when the peer stops
+    // reading. Bound both retained wire bytes and time outside the publisher.
+    fn drive(&mut self, opening: bool, deadline: Instant) -> Result<()> {
         let mut buf = [0; 16384];
         let closing = self.publisher.state() == PublisherState::Finishing;
         let mut bytes = Vec::new();
@@ -613,12 +627,7 @@ impl Wire {
             } else {
                 self.socket.service()
             };
-            if let Err(err) = service {
-                if err == CONNECTION {
-                    self.read_after_write_error(closing, &mut buf, deadline);
-                }
-                return Err(err);
-            }
+            service?;
             if sealing {
                 if !self.socket.flushed() {
                     thread::sleep(Duration::from_millis(2));
@@ -646,7 +655,6 @@ impl Wire {
             } else {
                 match self.socket.write(&bytes[offset..]) {
                     Ok(0) => {
-                        self.read_after_write_error(closing, &mut buf, deadline);
                         return Err(CONNECTION);
                     }
                     Ok(n) => {
@@ -668,7 +676,6 @@ impl Wire {
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
                     Err(_) => {
-                        self.read_after_write_error(closing, &mut buf, deadline);
                         return Err(CONNECTION);
                     }
                 }
@@ -1264,7 +1271,7 @@ impl Broadcast {
 impl Wire {
     fn verify_close(&mut self, close: Result<()>, deadline: Instant) -> Result<()> {
         if close.is_ok() && self.tail.terminal().is_none() && self.opening.is_some() {
-            self.read_release(deadline, false)?;
+            self.drain_release()?;
         }
         if self.tail.terminal().is_some() {
             // A final socket write can succeed even when the receiver

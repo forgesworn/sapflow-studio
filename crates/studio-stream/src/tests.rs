@@ -492,6 +492,9 @@ fn deliberate_handover_waits_for_release_but_has_a_deadline() {
         // A spent write deadline cannot receive a fresh release budget.
         assert_eq!(stream.wire.pump_until(false, Instant::now()), Err(SLOW));
         assert_eq!(stream.wire.wait_for_release(Instant::now()), Err(SLOW));
+        // A legacy close that has already flushed does not need a new
+        // acknowledgement or fail merely because the deadline elapsed.
+        assert_eq!(stream.wire.verify_close(Ok(()), Instant::now()), Ok(()));
         if release {
             stream.handover().unwrap();
             rx.try_recv()
@@ -994,6 +997,9 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
         (false, "legacy"),
         (true, "failed write"),
         (true, "failed seal"),
+        (false, "blocked seal"),
+        (false, "spent legacy"),
+        (true, "spent media"),
     ] {
         let epoch1 = 0x11u128;
         let (release, wait_for_verdict) = std::sync::mpsc::sync_channel(1);
@@ -1059,7 +1065,7 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
                                     server.write_tls(&mut tcp).unwrap();
                                 }
                                 done_tx.send(()).unwrap();
-                                if path == "legacy" {
+                                if matches!(path, "legacy" | "blocked seal" | "spent legacy") {
                                     // No FIN or second receipt. A short count must
                                     // be conclusive before we close this socket.
                                     wait_for_verdict.recv_timeout(TIMEOUT).unwrap();
@@ -1096,6 +1102,27 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
                 );
                 assert_eq!(live.wire.tail.terminal(), Some(false));
             }
+            "blocked seal" => {
+                live.wire.socket.block_seal = true;
+                live.wire.publisher.finish().unwrap();
+                let until = Instant::now() + Duration::from_millis(90);
+                assert_eq!(live.wire.pump_until(false, until), Err(SLOW));
+                assert!(!live.wire.socket.block_seal);
+                assert!(live.wire.socket.blocked_writes > 0);
+                assert!(!live.wire.socket.flushed());
+                assert_eq!(live.wire.tail.terminal(), Some(false));
+            }
+            "spent legacy" => {
+                let until = Instant::now();
+                assert_eq!(live.wire.verify_close(Ok(()), until), Err(CONNECTION));
+                assert_eq!(live.wire.tail.terminal(), Some(false));
+            }
+            "spent media" => {
+                let writes = live.wire.socket.writes;
+                assert_eq!(live.wire.pump_until(false, Instant::now()), Err(SLOW));
+                assert_eq!(live.wire.tail.terminal(), Some(false));
+                assert_eq!(live.wire.socket.writes, writes);
+            }
             "failed seal" => {
                 live.wire.socket.fail_seal = true;
                 live.wire.publisher.finish().unwrap();
@@ -1116,7 +1143,7 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
                 assert_eq!(unsent[0].0, 105);
             }
         }
-        if path == "legacy" {
+        if matches!(path, "legacy" | "blocked seal" | "spent legacy") {
             release.send(()).unwrap();
         }
         let tail1 = live.take_tail();

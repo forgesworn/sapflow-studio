@@ -225,6 +225,8 @@ pub(super) struct Transport {
     pub(super) blocked_writes: u8,
     #[cfg(test)]
     pub(super) fail_seal: bool,
+    #[cfg(test)]
+    pub(super) block_seal: bool,
 }
 
 impl Transport {
@@ -248,6 +250,8 @@ impl Transport {
             blocked_writes: 0,
             #[cfg(test)]
             fail_seal: false,
+            #[cfg(test)]
+            block_seal: false,
         })
     }
 
@@ -335,6 +339,11 @@ impl Transport {
         })
     }
 
+    pub(super) fn receive_only(&mut self) -> Result<()> {
+        self.read_more = matches!(self.service_read()?, ReadStep::More);
+        Ok(())
+    }
+
     fn service_step(&mut self, write_with_plaintext: bool) -> Result<()> {
         if self.tls.is_none() {
             return Ok(());
@@ -387,7 +396,7 @@ impl Transport {
         // Deliver the queued peer records only after the final
         // application write has entered TLS, not in an earlier pump.
         #[cfg(test)]
-        if self.fail_seal {
+        if self.fail_seal || self.block_seal {
             return Ok(());
         }
         self.service_step(false)
@@ -400,7 +409,12 @@ impl Transport {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_seal) {
             assert!(self.app_buffered);
-            self.write_failed = true;
+            self.socket.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.block_seal) {
+            assert!(self.app_buffered);
+            self.blocked_writes = u8::MAX;
         }
         self.service_step(true)?;
         if self.write_failed {
