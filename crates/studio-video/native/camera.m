@@ -607,6 +607,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             self->_movie.simulateWriterStall = SFWriterFinish;
         self->_movie.simulateEncoderFailure = test && !strcmp(test, "encoder");
         self->_movie.simulateEncoderStall = test && !strcmp(test, "encoder-stall");
+        self->_movie.simulateLowSpace = test && !strcmp(test, "low-inflight");
         [self clearLevels];
         self->_exerciseEncoders = !self->_camera && envEnabled("STUDIO_TEST_ENCODER");
         self->_testClockFault = self->_exerciseEncoders && envEnabled("STUDIO_TEST_CLOCK_FAULT");

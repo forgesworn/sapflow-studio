@@ -87,11 +87,12 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 fn create_file(path: &Path) -> io::Result<File> {
@@ -118,12 +119,37 @@ struct Take {
     dir: PathBuf,
     backup: Option<PathBuf>,
     logs: Vec<CueLog>,
+    cue_stop: OnceLock<Instant>,
+    cue_timeout: AtomicBool,
 }
 
 struct CueLog {
     cues: mpsc::SyncSender<String>,
     pending: Arc<AtomicUsize>,
-    writer: thread::JoinHandle<io::Result<()>>,
+    writer: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+// A drive stuck in sync_data can outlive the take. Bound even abandoned
+// workers, without refusing a fresh WAV on a healthy volume if all cue
+// workers are still busy. The disconnected log uses the same UI warning.
+static CUE_WRITERS: AtomicUsize = AtomicUsize::new(0);
+struct CuePermit;
+
+impl CuePermit {
+    fn reserve() -> Option<Self> {
+        CUE_WRITERS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 8).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for CuePermit {
+    fn drop(&mut self) {
+        CUE_WRITERS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Take {
@@ -153,6 +179,8 @@ impl Take {
                 dir,
                 backup: None,
                 logs: vec![log],
+                cue_stop: OnceLock::new(),
+                cue_timeout: AtomicBool::new(false),
             });
         }
         Err(io::ErrorKind::AlreadyExists.into())
@@ -182,11 +210,25 @@ impl Take {
     }
 
     fn saving_cues(&self) -> bool {
-        self.logs.iter().any(CueLog::saving_cues)
+        self.saving_cues_at(Instant::now())
+    }
+
+    // Called only once capture has stopped. Both drives share the same
+    // deadline. A blocked sync may still finish on its own worker later.
+    // Never join it on the UI thread or forget the warning after timeout.
+    fn saving_cues_at(&self, now: Instant) -> bool {
+        if self.cue_timeout.load(Ordering::Acquire) || !self.logs.iter().any(CueLog::saving_cues) {
+            return false;
+        }
+        if now.duration_since(*self.cue_stop.get_or_init(|| now)) >= Duration::from_secs(2) {
+            self.cue_timeout.store(true, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     fn cue_error(&self) -> bool {
-        self.logs.iter().any(|log| log.writer.is_finished())
+        self.cue_timeout.load(Ordering::Acquire) || self.logs.iter().any(CueLog::failed)
     }
 }
 
@@ -194,19 +236,34 @@ impl CueLog {
     fn new(dir: &Path) -> io::Result<Self> {
         // A drive pause during a cue must leave Stop and the meters responsive.
         let mut out = create_file(&dir.join("Cues.jsonl"))?;
+        Self::start(CuePermit::reserve(), move |line| {
+            out.write_all(line.as_bytes())?;
+            out.sync_data()
+        })
+    }
+
+    fn start(
+        permit: Option<CuePermit>,
+        save: impl FnMut(&str) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let (cues, rx) = mpsc::sync_channel::<String>(64);
         let pending = Arc::new(AtomicUsize::new(0));
         let backlog = pending.clone();
-        let writer = thread::Builder::new()
-            .name("Studio cues".into())
-            .spawn(move || {
-                for line in rx {
-                    out.write_all(line.as_bytes())?;
-                    out.sync_data()?;
-                    backlog.fetch_sub(1, Ordering::Release);
-                }
-                Ok(())
-            })?;
+        let writer = permit
+            .map(|permit| {
+                thread::Builder::new()
+                    .name("Studio cues".into())
+                    .spawn(move || {
+                        let _permit = permit;
+                        let mut save = save; // Close the file before returning the permit.
+                        for line in rx {
+                            save(&line)?;
+                            backlog.fetch_sub(1, Ordering::Release);
+                        }
+                        Ok(())
+                    })
+            })
+            .transpose()?;
         Ok(Self {
             cues,
             pending,
@@ -234,8 +291,14 @@ impl Status {
 }
 
 impl CueLog {
+    fn failed(&self) -> bool {
+        self.writer
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
+
     fn saving_cues(&self) -> bool {
-        self.pending.load(Ordering::Acquire) != 0 && !self.writer.is_finished()
+        self.pending.load(Ordering::Acquire) != 0 && !self.failed()
     }
 }
 
@@ -300,7 +363,6 @@ impl Session {
 #[cfg(test)]
 mod programme_tests {
     use super::*;
-    use std::time::{Duration, Instant};
     use studio_audio::{Audience, ChannelRoute, PreRoll, Tracks, programme::Mix};
 
     struct Local(PathBuf);
@@ -309,6 +371,68 @@ mod programme_tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn stalled_cue_sync_cannot_wedge_stop_or_silently_clear_its_warning() {
+        let path = std::env::temp_dir().join(format!("studio-cue-stop-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let local = Local(path);
+        let mut take = Take::new(&local.0, true).unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        take.logs.push(
+            CueLog::start(CuePermit::reserve(), move |line| {
+                entered.send(line.to_owned()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .unwrap(),
+        );
+        take.mark("Encore", 1250, 36, 2, Some((60000, 48000)))
+            .unwrap();
+        let line = waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stop = Instant::now();
+        assert!(take.saving_cues_at(stop));
+        assert!(take.saving_cues_at(stop + Duration::from_millis(1999)));
+        assert!(!take.cue_error());
+        assert!(!take.saving_cues_at(stop + Duration::from_secs(2)));
+        assert!(take.cue_error());
+        release.send(()).unwrap();
+        for log in take.logs.drain(..) {
+            drop(log.cues);
+            log.writer.unwrap().join().unwrap().unwrap();
+            assert_eq!(log.pending.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(
+            fs::read_to_string(take.dir.join("Cues.jsonl")).unwrap(),
+            line
+        );
+        assert!(!take.saving_cues());
+        assert!(take.cue_error());
+    }
+
+    #[test]
+    fn unavailable_cue_worker_reports_the_gap_without_holding_up_the_take() {
+        let log = CueLog::start(None, |_| unreachable!()).unwrap();
+        assert!(log.failed());
+        assert!(log.cues.try_send("unwritten".into()).is_err());
+        assert!(!log.saving_cues());
+    }
+
+    #[test]
+    fn cue_synced_before_final_poll_wins_over_an_expired_deadline() {
+        let path = std::env::temp_dir().join(format!("studio-cue-saved-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let local = Local(path);
+        let take = Take::new(&local.0, true).unwrap();
+        let pending = &take.logs[0].pending;
+        pending.store(1, Ordering::Release);
+        let stop = Instant::now();
+        assert!(take.saving_cues_at(stop));
+        pending.store(0, Ordering::Release);
+        assert!(!take.saving_cues_at(stop + Duration::from_secs(3)));
+        assert!(!take.cue_error());
     }
 
     fn samples(dir: &Path) -> Vec<i32> {
@@ -469,12 +593,13 @@ mod programme_tests {
     #[test]
     #[ignore = "requires a hardware H.264 encoder on macOS"]
     fn local_movie_faults_leave_the_wav_and_rehearsal_running_until_stopped() {
-        const FAULTS: [&str; 9] = [
+        const FAULTS: [&str; 10] = [
             "encoder-open",
             "writer-open",
             "encoder",
             "encoder-stall",
             "movie",
+            "low-inflight",
             "writer-start-stall",
             "writer-audio-stall",
             "writer-video-stall",
@@ -531,7 +656,7 @@ mod programme_tests {
         session.mark("After the local video fault").unwrap();
         // Cross the two-second live watchdog in one blocked-append case.
         // In the other, stop just before that deadline and ensure it holds.
-        let wait_until = if fault == "writer-audio-stall" {
+        let wait_until = if fault == "writer-audio-stall" || fault == "low-inflight" {
             3500
         } else {
             2700
@@ -572,7 +697,35 @@ mod programme_tests {
         );
         let received = readback(&session.folder().unwrap().join("Stream.mp4"), true).unwrap();
         assert!(received.peak.is_some_and(|level| level > 4000));
-        if fault.ends_with("-stall") {
+        if fault == "low-inflight" {
+            assert_eq!(broken.movie_error(), Some(LOW_MOVIE));
+            assert!(session.status().short_rehearsal(session.stream_status()));
+            assert!(matches!(session.master_status(),Some(MasterStatus::Saved(n)) if n>=168000));
+            if std::env::var_os("STUDIO_TEST_DECODE_MIX").is_some() {
+                let probe = std::process::Command::new("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_type,duration",
+                        "-of",
+                        "json",
+                    ])
+                    .arg(session.folder().unwrap().join("Stream.mp4"))
+                    .output()
+                    .unwrap();
+                assert!(probe.status.success());
+                let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+                let tracks = info["streams"].as_array().unwrap();
+                assert_eq!(tracks.len(), 2);
+                for track in tracks {
+                    let seconds = track["duration"].as_str().unwrap().parse::<f64>().unwrap();
+                    assert!((2.5..2.75).contains(&seconds), "{track}");
+                }
+                println!("Private stream at the 2.6 second cut {info}");
+            }
+        }
+        if fault.ends_with("-stall") || fault == "low-inflight" {
             let saved = session.status();
             let pcm = samples(session.folder().unwrap());
             assert_eq!(

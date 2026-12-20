@@ -42,6 +42,7 @@ typedef struct {
 _Static_assert(sizeof(SFStatus) == 264, "Rust camera snapshot size");
 
 enum { SFMusicRate = 320000, SFVideoRate = 4000000 };
+enum { SFRehearsalGrace = 500 * NSEC_PER_MSEC };
 typedef NS_ENUM(uint8_t, SFPCMResult) { SFPCMFailed, SFPCMOK, SFPCMSlow, SFPCMLow };
 // Borrowed stereo floats are valid until the next serial mix or release.
 extern const float *studio_mix(void *bus, void *master, bool recording, const void *data,
@@ -120,6 +121,7 @@ typedef NS_ENUM(uint8_t, SFWriterStall) {
 @property(nonatomic) SFWriterStall simulateWriterStall;
 @property(nonatomic) BOOL simulateEncoderFailure;
 @property(nonatomic) BOOL simulateEncoderStall;
+@property(nonatomic) BOOL simulateLowSpace;
 @property(nonatomic) BOOL simulateBusy;
 @property(readonly) uint64_t skipped;
 @property(readonly) int64_t frames, milliseconds, audioBuffers, masterFrame, videoPending;

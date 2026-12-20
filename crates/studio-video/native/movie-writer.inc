@@ -2,6 +2,7 @@
 // It holds immutable compressed pictures and stereo PCM, never a reference
 // to the camera, mixer, WAV or relay. The owner bounds outstanding work.
 @interface SFMovieFile : NSObject
++ (BOOL)verifyClosing;
 - (instancetype)initAt:(NSURL *)url audio:(BOOL)audio stall:(SFWriterStall)stall;
 - (void)append:(CMSampleBufferRef)sample audio:(BOOL)audio origin:(CMTime)origin
     completion:(void (^)(SFProblem))done;
@@ -12,12 +13,12 @@
 @implementation SFMovieFile {
     dispatch_queue_t _io;
     dispatch_semaphore_t _slot, _releaseTest;
-    atomic_bool _abandoned;
+    atomic_bool _abandoned, _closing;
     NSURL *_url;
     AVAssetWriter *_writer;
     AVAssetWriterInput *_picture, *_sound;
     SFWriterStall _stall;
-    BOOL _withAudio, _failed, _closing;
+    BOOL _withAudio, _failed;
     int64_t _pictures;
 }
 
@@ -38,6 +39,7 @@
     if (stall)
         _releaseTest = dispatch_semaphore_create(0);
     atomic_init(&_abandoned, false);
+    atomic_init(&_closing, false);
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
         DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
     _io = dispatch_queue_create("studio.movie.file", attr);
@@ -131,12 +133,12 @@
         done(complete);
 }
 
-// Called once from the camera queue, after all accepted samples. Try to
-// finish the playable prefix even if a fault retired the movie early.
+// The camera queue closes after its last sample. SFMovie may release its
+// last reference on another queue. Abandonment and regular completion must
+// share one claim on the same playable prefix and writer teardown.
 - (void)finish:(void (^)(BOOL))done {
-    if (_closing)
+    if (atomic_exchange(&_closing, true))
         return;
-    _closing = YES;
     dispatch_async(_io, ^{
         if (self->_writer.status != AVAssetWriterStatusWriting) {
             [self releaseFile:done];
@@ -158,5 +160,24 @@
     if (_releaseTest)
         dispatch_semaphore_signal(_releaseTest);
     [self finish:nil];
+}
+
++ (BOOL)verifyClosing {
+    SFMovieFile *file = [[SFMovieFile alloc] initAt:nil audio:NO stall:SFWriterNormal];
+    if (!file)
+        return NO;
+    __block NSUInteger completions = 0;
+    __block BOOL saved = NO;
+    // Race the two callers with no actual writer or drive open.
+    dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t index) {
+        (void)index;
+        [file finish:^(BOOL complete) {
+            completions++;
+            saved = complete;
+        }];
+    });
+    [file abandon];
+    dispatch_sync(file->_io, ^{});
+    return completions == 1 && !saved && atomic_load(&file->_abandoned);
 }
 @end

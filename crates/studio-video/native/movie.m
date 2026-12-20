@@ -39,6 +39,7 @@ enum { SFOpeningPictures = 4 };
 - (void)submitPicture:(CVPixelBufferRef)image time:(CMTime)pts duration:(CMTime)duration;
 + (BOOL)verifyOpeningCancellation;
 + (BOOL)verifyLowSpace:(SFRelay *)relay;
++ (BOOL)verifyRetiringStop;
 + (BOOL)verifyWriterPressure;
 @end
 
@@ -109,7 +110,8 @@ bool sf_movie_flight_selftest(void) {
         pending != 1 || !settleMovieFrame(&pending, &successful) || pending != 0)
         return false;
     uint64_t submitted = NSEC_PER_SEC, deadline = submitted + 400 * NSEC_PER_MSEC;
-    return [SFMovie verifyOpeningCancellation] && [SFMovie verifyWriterPressure] &&
+    return [SFMovieFile verifyClosing] && [SFMovie verifyOpeningCancellation] &&
+           [SFMovie verifyWriterPressure] && [SFMovie verifyRetiringStop] &&
            !movieEncoderStalled(16, submitted, deadline - 1) &&
            !movieEncoderStalled(0, submitted, deadline) &&
            movieEncoderStalled(12, submitted, deadline) &&
@@ -123,6 +125,8 @@ bool sf_movie_flight_selftest(void) {
     dispatch_queue_t _queue;
     NSURL *_url;
     SFMovieFile *_file;
+    SFRelay *_retiringRehearsal;
+    dispatch_block_t _stopAfterRehearsal;
     NSUInteger _fileAudio, _fileSamples, _fileVideo, _fileBytes;
     double _fileDeadline;
     BOOL _watchingFile;
@@ -478,6 +482,31 @@ bool sf_movie_flight_selftest(void) {
     }
 }
 
+- (void)finishRetiringRehearsal {
+    [_retiringRehearsal finishForLowSpace];
+    _retiringRehearsal = nil;
+    dispatch_block_t stop = _stopAfterRehearsal;
+    _stopAfterRehearsal = nil;
+    if (stop)
+        stop();
+}
+
+- (void)retireRehearsal {
+    // Freeze both input clocks now. Only accept callbacks from the shared
+    // encoder's already submitted pictures until the last one or a deadline.
+    _retiringRehearsal = _relay;
+    _relay = nil;
+    if (!_inFlight || _encoderFailed) {
+        [self finishRetiringRehearsal];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SFRehearsalGrace), _queue, ^{
+        if (self->_retiringRehearsal && self->_inFlight)
+            [self encoderFailed:SFHardware];
+        [self finishRetiringRehearsal];
+    });
+}
+
 - (int64_t)videoPending {
     // Once the local movie retires, future encoder callbacks can go only
     // to the rehearsal. Do not count those as unwritten MP4 pictures.
@@ -507,6 +536,8 @@ bool sf_movie_flight_selftest(void) {
     _masterFrame = CMTimeConvertScale(audioElapsed, 48000, kCMTimeRoundingMethod_Default).value;
     _milliseconds = CMTimeConvertScale(audioElapsed, 1000, kCMTimeRoundingMethod_Default).value;
     [self savePCM:sample sourceTime:sourcePts];
+    if (_simulateLowSpace && _milliseconds >= 2600)
+        _movieIssue = SFPCMLow;
     // The public encoder and optional SRT copy must never wait for the
     // first local video callback. Ordered delivery is handled downstream.
     if (_relay.adaptive)
@@ -527,10 +558,8 @@ bool sf_movie_flight_selftest(void) {
     }
     // Include every opening block and this last accepted block. Only a
     // private rehearsal competes for the local drive's remaining space.
-    if (_movieIssue == SFPCMLow && _relay && !_relay.adaptive) {
-        [_relay finishForLowSpace];
-        _relay = nil;
-    }
+    if (_movieIssue == SFPCMLow && _relay && !_relay.adaptive)
+        [self retireRehearsal];
 }
 
 - (void)encoded:(CMSampleBufferRef)sample {
@@ -538,7 +567,7 @@ bool sf_movie_flight_selftest(void) {
     if (_problem)
         return;
     if (!_relay.adaptive)
-        [_relay offer:sample audio:NO origin:_origin];
+        [(_relay ?: _retiringRehearsal) offer:sample audio:NO origin:_origin];
     if (!_movieIssue) {
         if (_simulateMovieFailure && _milliseconds >= 2000)
             [self movieFailed:SFWrite];
@@ -585,8 +614,9 @@ bool sf_movie_flight_selftest(void) {
         _rehearsalSlot = slot;
     }
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!_encoderFailed && ((_simulateEncoderFailure && _milliseconds >= 1000) ||
-                            movieEncoderStalled(_inFlight, _progress, now)))
+    if (!_encoderFailed && !_retiringRehearsal &&
+        ((_simulateEncoderFailure && _milliseconds >= 1000) ||
+         movieEncoderStalled(_inFlight, _progress, now)))
         [self encoderFailed:SFHardware];
     BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive));
     BOOL localEncode = !localPaused && _inFlight < 16 && !_simulateBusy;
@@ -652,29 +682,46 @@ bool sf_movie_flight_selftest(void) {
     _inFlight++;
     if (_simulateEncoderStall && _milliseconds >= 1000)
         return; // Synthetic missing callback, including a successful submission.
+    // Generated fixture only. Leave the last 300 ms of submitted H.264
+    // outstanding at the cut while sound continues at its normal cadence.
+    BOOL late = _simulateLowSpace && _milliseconds >= 2300;
     __block BOOL settled = NO;
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
         _encoder, programme, pts, duration, NULL, NULL,
         ^(OSStatus code, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
             if (sample)
                 CFRetain(sample);
-            dispatch_async(self->_queue, ^{
+            dispatch_block_t deliver = ^{
                 if (settleMovieFrame(&self->_inFlight, &settled)) {
                     self->_progress = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     if (code || !sample || (flags & kVTEncodeInfo_FrameDropped))
                         [self encoderFailed:SFOverrun];
                     else if (!self->_problem && !self->_encoderFailed)
                         [self encoded:sample];
+                    if (self->_retiringRehearsal && (!self->_inFlight || self->_encoderFailed))
+                        [self finishRetiringRehearsal];
                 }
                 if (sample)
                     CFRelease(sample);
-            });
+            };
+            if (late)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 330 * NSEC_PER_MSEC), self->_queue, deliver);
+            else
+                dispatch_async(self->_queue, deliver);
         });
     if (result && settleMovieFrame(&_inFlight, &settled))
         [self encoderFailed:SFHardware];
 }
 
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done {
+    if (_retiringRehearsal) {
+        // The WAV is already draining. A simultaneous Stop must neither
+        // discard the final pictures nor wait in CompleteFrames for a
+        // callback that might never come. Reuse the existing deadline.
+        __weak SFMovie *movie = self;
+        _stopAfterRehearsal = ^{ [movie finishClean:clean completion:done]; };
+        return;
+    }
     [self cancelOpening];
     if (_encoder) {
         // A failed generation may have stopped returning callbacks.
@@ -722,6 +769,25 @@ bool sf_movie_flight_selftest(void) {
         ok = ok && movie.videoPending == 1;
     });
     return ok;
+}
+
++ (BOOL)verifyRetiringStop {
+    dispatch_queue_t queue = dispatch_queue_create("studio.test.low.stop", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    SFRelay *relay = [[SFRelay alloc] initWithOwner:NULL];
+    SFMovie *movie = [[SFMovie alloc] initAudio:YES queue:queue relay:relay];
+    __block BOOL deferred = NO;
+    dispatch_sync(queue, ^{
+        movie->_movieIssue = SFPCMLow;
+        movie->_inFlight = 1; // No callback will arrive for this frame.
+        [movie retireRehearsal];
+        [movie finishClean:YES completion:^{ dispatch_semaphore_signal(finished); }];
+        deferred = movie->_stopAfterRehearsal && !movie->_encoderFailed;
+    });
+    if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
+        return NO;
+    return deferred && movie->_encoderFailed && !movie->_retiringRehearsal &&
+           !movie->_stopAfterRehearsal && movie.movieIssue == SFPCMLow && !movie.problem;
 }
 
 + (BOOL)verifyLowSpace:(SFRelay *)relay {
