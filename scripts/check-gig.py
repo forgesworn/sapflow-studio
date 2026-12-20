@@ -308,8 +308,11 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 check_pilots(verify, path)
             print(f"Received {received} AAC samples per channel, {(sum(frames)-received)/48000:.3f}s shorter than WAV including codec padding", flush=True)
             if audit:
-                print("Primary across all faults", flush=True)
+                delivery = json.loads((take / "Stream-check.json").read_bytes())
+                print("Primary across all faults", delivery, flush=True)
                 verify_packets(trace, recordings, sum(frames))
+                assert delivery["sender_finished_normally"]
+                assert delivery["expired_units"] == delivery["outside_tail_units"] == 0
             work.result()
             assert publisher.returncode == 0
             assert 1 in seen.values() and list(seen.values())[-1] == 2

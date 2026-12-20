@@ -176,10 +176,14 @@ impl Opening {
     }
 }
 
-const MAX_UNITS: usize = 320;
-const MAX_BYTES: usize = 320 * 1024;
+// Keep the full 12-second rescue budget even when a resumed connection
+// accepts every queued byte locally and immediately breaks. At 48 kHz,
+// 563 AAC packets can start in that interval. A receipt still has to
+// establish the precise suffix, even for a second cut during recovery.
+const MAX_UNITS: usize = 576;
+const MAX_BYTES: usize = 1 << 20;
 
-/// At most 320 access units and 320 KiB for uncertain delivery. A server
+/// At most 576 access units and 1 MiB for uncertain delivery. A server
 /// restart, expired grace or impossible count must never cause blind replay.
 #[derive(Default)]
 pub struct Tail {
@@ -287,14 +291,19 @@ mod tests {
         let progress = super::super::Progress::default();
         let send = || {
             let mut tail = at(6, 0);
-            for i in 0..325 {
+            for i in 0..MAX_UNITS as u64 + 5 {
                 tail.remember(i * 21, vec![7]);
             }
             tail
         };
         assert!(send().reconcile(&at(7, 0), &progress).is_empty());
         assert!(send().reconcile(&at(6, 2), &progress).is_empty());
-        assert_eq!(send().reconcile(&at(6, 322), &progress).len(), 3);
+        assert_eq!(
+            send()
+                .reconcile(&at(6, MAX_UNITS as u64 + 2), &progress)
+                .len(),
+            3
+        );
         let mut plain = Tail::default();
         plain.remember(0, vec![42]);
         assert!(plain.reconcile(&Tail::default(), &progress).is_empty());
@@ -305,7 +314,10 @@ mod tests {
         );
         let report = progress.delivery();
         assert_eq!((report.unverified, report.reconciled), (2, 2));
-        assert_eq!((report.requeued, report.outside_tail), (3, 323));
+        assert_eq!(
+            (report.requeued, report.outside_tail),
+            (3, MAX_UNITS as u64 + 3)
+        );
     }
 
     #[test]
@@ -313,7 +325,7 @@ mod tests {
         let sender = || {
             let mut t = at(1, 100);
             for i in 0..80 {
-                t.remember(i * 21, vec![i as u8; 10240]);
+                t.remember(i * 21, vec![i as u8; MAX_BYTES / 32]);
             }
             assert_eq!(t.bytes, MAX_BYTES);
             assert_eq!(t.units.len(), 32);
@@ -336,13 +348,29 @@ mod tests {
     #[test]
     fn audio_only_drain_survives_a_full_socket_queue() {
         let mut t = at(7, 0);
-        for i in 0..400 {
+        for i in 0..700 {
             t.remember(i * 21, vec![i as u8; 856]);
         }
         assert_eq!(t.units.len(), MAX_UNITS);
-        let recovered = t.recover(&at(7, 160));
+        let recovered = t.recover(&at(7, 460));
         assert_eq!(recovered.len(), 240);
-        assert_eq!(recovered[0].0, 160 * 21);
+        assert_eq!(recovered[0].0, 460 * 21);
+    }
+
+    #[test]
+    fn a_second_cut_during_the_drain_recovers_every_confirmed_packet() {
+        for (sent, heard) in [(396, 74), (563, 0), (576, 0)] {
+            let mut t = at(7, 0);
+            for i in 0..sent {
+                t.remember(i * 1024 / 48, vec![i as u8; 1024]);
+            }
+            let recovered = t.recover(&at(7, heard));
+            assert_eq!(recovered.len() as u64, sent - heard);
+            for (i, (ms, unit)) in (heard..sent).zip(recovered) {
+                assert_eq!(ms, i * 1024 / 48);
+                assert!(matches!(unit, Packet::Sound(data) if data == vec![i as u8; 1024]));
+            }
+        }
     }
 
     #[test]
