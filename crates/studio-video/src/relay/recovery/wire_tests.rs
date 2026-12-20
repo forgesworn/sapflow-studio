@@ -30,7 +30,7 @@ fn wait_until(deadline: Instant, mut ready: impl FnMut() -> bool) {
 }
 
 // Offer AAC until the publisher's main loop consumes the restore request
-// and clears `discarding`, avoiding any race with `collect_available`
+// and opens the picture gate, avoiding any race with `collect_available`
 // inside the previous catch-up drain loop.
 fn activate_restore(
     owner: &mut Owner,
@@ -46,7 +46,7 @@ fn activate_restore(
         owner.offer(ms, Packet::Sound(vec![i as u8])).unwrap();
         let step = Instant::now() + Duration::from_millis(25);
         while Instant::now() < step {
-            if !owner.queue.discarding.load(Relaxed) && owner.queue.sent.load(Relaxed) >= ms {
+            if owner.queue.gate.ticket().is_some() && owner.queue.sent.load(Relaxed) >= ms {
                 return ms;
             }
             thread::sleep(Duration::from_millis(2));
@@ -408,7 +408,7 @@ fn take_end_on_sending_flushes_all_audio_without_handover() {
         }
         wait_until(deadline, || progress.read() == StreamStatus::Sending);
         progress.end_take();
-        owner.queue.shed.store(true, Relaxed);
+        owner.queue.gate.shed(owner.queue.gate.ticket());
         for i in 2u64..4 {
             owner
                 .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
@@ -534,7 +534,7 @@ fn prepare_handover_returns_true_after_collecting_audio_up_to_end() {
     };
     let mut held = Backlog::default();
     assert!(link.prepare_handover(&mut held));
-    assert!(queue.discarding.load(Relaxed));
+    assert!(queue.gate.ticket().is_none());
     assert_eq!(queue.samples.load(Relaxed), 0);
     assert_eq!(held.sound, [(21, vec![1]), (42, vec![2])]);
 }
@@ -645,7 +645,7 @@ fn direct_audio_only_retries_a_disconnect_before_the_first_media_write() {
             },
         )
         .unwrap();
-    owner.invalid_picture().unwrap();
+    owner.invalid_picture(owner.queue.gate.ticket()).unwrap();
     let dest = mock.server(true);
     let worker =
         thread::spawn(move || publish(dest, Some(AacRate::Hz48000), &queue.progress, &queue, rx));
@@ -728,7 +728,7 @@ fn restore_after_pair(tail: PairTail) {
                 audio_only: false,
                 ..
             }
-        ) && !owner.queue.discarding.load(Relaxed)
+        ) && owner.queue.gate.ticket().is_some()
             && owner.take_keyframe_request()
     });
 
@@ -1019,7 +1019,7 @@ fn rejected_or_stalled_restore_resets_discarding_and_clears_shed() {
         let last_ms = activate_restore(&mut owner, &progress, &mut next_i, deadline);
         let marker = last_ms + 40;
         if stall_with_shed {
-            owner.queue.shed.store(true, Relaxed);
+            owner.queue.gate.shed(owner.queue.gate.ticket());
             owner
                 .offer(
                     marker,
@@ -1048,8 +1048,8 @@ fn rejected_or_stalled_restore_resets_discarding_and_clears_shed() {
         wait_until(deadline, || {
             owner.queue.samples.load(Relaxed) == 0 && owner.queue.sent.load(Relaxed) >= marker
         });
-        assert!(owner.queue.discarding.load(Relaxed));
-        assert!(!owner.queue.shed.load(Relaxed));
+        assert!(owner.queue.gate.ticket().is_none());
+        assert!(!owner.queue.gate.lost());
         assert!(!owner.take_keyframe_request());
         assert_eq!(progress.read(), StreamStatus::AudioOnly);
 
@@ -1144,7 +1144,7 @@ fn non_fallback_reconnect_drains_stale_queue_and_avoids_full() {
     assert_eq!(queue.bytes.load(Relaxed), 0);
     assert!(held.sound.is_empty());
     assert_eq!(progress.delivery().expired, 0);
-    assert!(!queue.discarding.load(Relaxed));
+    assert!(queue.gate.ticket().is_some());
 
     for i in 0..20u64 {
         owner

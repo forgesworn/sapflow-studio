@@ -2,7 +2,7 @@ use std::sync::{
     Arc,
     atomic::{
         AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
-        Ordering::{Acquire, Relaxed, Release},
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
 use std::{
@@ -54,15 +54,83 @@ const INVALID_PICTURE: &str = "Stream picture exceeds the encoder limits.";
 const FULL: &str = "Stream fell behind. Check the receiver.";
 #[cfg(target_os = "macos")]
 const AUDIO_FULL: &str = "Stream audio queue filled. Check the computer load.";
+
+// A lost reference both closes admission and requests sound-only delivery.
+// The publisher can retire an entire GOP between the producer checking the
+// gate and reporting a loss. A ticket from that GOP must not close the next.
+#[derive(Default)]
+struct PictureGate(AtomicU64);
+
+impl PictureGate {
+    const CLOSED: u64 = 1;
+    const SHED: u64 = 2;
+
+    fn ticket(&self) -> Option<u64> {
+        let state = self.0.load(Acquire);
+        (state & Self::CLOSED == 0).then_some(state)
+    }
+
+    fn shed(&self, ticket: Option<u64>) {
+        if let Some(open) = ticket {
+            let _ =
+                self.0
+                    .compare_exchange(open, open | Self::CLOSED | Self::SHED, AcqRel, Acquire);
+        }
+    }
+
+    fn lost(&self) -> bool {
+        self.0.load(Acquire) & Self::SHED != 0
+    }
+
+    fn take_loss(&self) -> bool {
+        self.0.fetch_and(!Self::SHED, AcqRel) & Self::SHED != 0
+    }
+
+    // Only the network worker advances the generation. Reset both flags in
+    // the same transition so a new loss cannot be cleared after reopening.
+    fn reset(&self, closed: bool) {
+        self.0
+            .fetch_update(AcqRel, Acquire, |old| {
+                let next = (old | Self::CLOSED | Self::SHED).wrapping_add(1);
+                Some(next | u64::from(closed))
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_retired_gop_cannot_shed_the_new_opening_or_clear_its_loss() {
+    let gate = PictureGate::default();
+    let old = gate.ticket();
+    assert!(old.is_some());
+    gate.reset(true);
+    let closed = gate.ticket();
+    assert!(closed.is_none());
+    gate.reset(false);
+    let fresh = gate.ticket();
+    assert_ne!(old, fresh);
+    gate.shed(old);
+    gate.shed(closed);
+    assert_eq!(gate.ticket(), fresh);
+    assert!(!gate.lost());
+    gate.shed(fresh);
+    gate.shed(old);
+    assert!(gate.ticket().is_none() && gate.lost());
+    assert!(gate.take_loss());
+    assert!(gate.ticket().is_none() && !gate.take_loss());
+    gate.reset(false);
+    gate.shed(fresh);
+    assert!(gate.ticket().is_some() && !gate.lost());
+}
+
 #[derive(Default)]
 struct Queue {
     progress: Progress,
     samples: AtomicUsize,
     pictures: AtomicUsize,
     picture_bytes: AtomicUsize,
-    shed: AtomicBool,
+    gate: PictureGate,
     sent: AtomicU64,
-    discarding: AtomicBool,
     keyframe: AtomicBool,
     rescue_audio: bool,
     encoded: std::sync::OnceLock<EncodedAudio>,
@@ -322,9 +390,8 @@ impl Owner {
     }
 
     fn offer_primary(&mut self, ms: u64, packet: Packet) -> Result<u32, &'static str> {
-        if self.queue.discarding.load(Relaxed)
-            && !(self.queue.rescue_audio && matches!(packet, Packet::Sound(_)))
-        {
+        let ticket = self.queue.gate.ticket();
+        if ticket.is_none() && !(self.queue.rescue_audio && matches!(packet, Packet::Sound(_))) {
             self.queue.sent.fetch_max(ms, Relaxed);
             return Ok(self.video.target());
         }
@@ -340,7 +407,7 @@ impl Owner {
                         .as_ref()
                         .is_some_and(|v| v.is_empty() || v.len() > MAX_CONFIG_BYTES)
                 {
-                    return self.invalid_picture();
+                    return self.invalid_picture(ticket);
                 }
                 // Measure only work already offered to the publisher. Counting
                 // this picture too would mistake a slow camera, skipped frame
@@ -360,7 +427,8 @@ impl Owner {
                 || self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
                 || self.queue.bytes.load(Relaxed).saturating_add(bytes) > QUEUE_BYTES)
         {
-            return Ok(self.shed_picture());
+            self.queue.gate.shed(ticket);
+            return Ok(self.video.target());
         }
         // There is a single producer. The other thread only releases space.
         if self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
@@ -397,26 +465,13 @@ impl Owner {
         Ok(self.video.target())
     }
 
-    fn invalid_picture(&self) -> Result<u32, &'static str> {
+    fn invalid_picture(&self, ticket: Option<u64>) -> Result<u32, &'static str> {
         if !self.queue.rescue_audio {
             self.queue.progress.fail(INVALID_PICTURE);
             return Err(INVALID_PICTURE);
         }
-        // The native encoder can reject pictures even while its output
-        // is gated. Do not poison a future, explicitly requested restore.
-        if self.queue.discarding.load(Relaxed) {
-            return Ok(self.video.target());
-        }
-        Ok(self.shed_picture())
-    }
-
-    fn shed_picture(&self) -> u32 {
-        // Dropping one reference picture invalidates further inter
-        // frames. Do not let another through until the network worker
-        // has switched to audio and asked for a fresh keyframe.
-        self.queue.discarding.store(true, Relaxed);
-        self.queue.shed.store(true, Release);
-        self.video.target()
+        self.queue.gate.shed(ticket);
+        Ok(self.video.target())
     }
 
     pub(crate) fn end(&self) {
@@ -477,7 +532,8 @@ unsafe extern "C" fn studio_offer(
         // Reject the reference in the native encoder too. Its AAC path
         // stays alive for fallback or the independent secondary sender.
         if !audio {
-            let _ = unsafe { &*owner }.invalid_picture();
+            let sender = unsafe { &*owner };
+            let _ = sender.invalid_picture(sender.queue.gate.ticket());
         }
         return 0;
     }
@@ -657,7 +713,7 @@ fn picture_limit_reserves_the_flv_header_without_charging_the_config_twice() {
         let result = owner.offer(33, picture((1 << 20) - 4));
         if rescue_audio {
             result.unwrap();
-            assert!(owner.queue.shed.load(Relaxed));
+            assert!(owner.queue.gate.lost());
             owner
                 .offer(
                     66,
@@ -722,8 +778,8 @@ fn oversized_native_picture_signals_the_owner_without_reading_any_bytes() {
             assert_eq!(accepted, 0);
             assert!(rx.try_recv().is_err());
             if rescue_audio {
-                assert!(owner.queue.shed.load(Acquire));
-                assert!(owner.queue.discarding.load(Relaxed));
+                assert!(owner.queue.gate.lost());
+                assert!(owner.queue.gate.ticket().is_none());
                 owner.offer(0, Packet::Sound(vec![1])).unwrap();
                 assert!(matches!(
                     rx.try_recv(),
@@ -784,7 +840,7 @@ fn a_slow_open_does_not_charge_music_to_the_picture_budget() {
             )
             .unwrap();
     }
-    assert!(!owner.queue.shed.load(Relaxed));
+    assert!(!owner.queue.gate.lost());
     assert_eq!(owner.queue.pictures.load(Relaxed), PICTURE_LIMIT);
     assert_eq!(owner.queue.samples.load(Relaxed), PICTURE_LIMIT * 2);
     while let Ok(Message::Sample(_, _, size, packet)) = rx.try_recv() {
@@ -820,7 +876,7 @@ fn a_stalled_publisher_sheds_the_gop_and_keeps_an_ordered_end_slot() {
             )
             .unwrap();
     }
-    assert!(owner.queue.shed.load(Relaxed));
+    assert!(owner.queue.gate.lost());
     for at in PICTURE_LIMIT..MEDIA_SLOTS {
         owner.offer(at as u64, Packet::Sound(vec![3])).unwrap();
     }

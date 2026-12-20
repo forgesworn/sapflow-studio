@@ -142,7 +142,7 @@ impl Drop for Link<'_> {
     fn drop(&mut self) {
         // After cancellation or exhaustion, let the producer see the
         // disconnected channel and release its stream encoder.
-        self.queue.discarding.store(false, Relaxed);
+        self.queue.gate.reset(false);
     }
 }
 
@@ -180,7 +180,7 @@ impl Link<'_> {
     // Reserve capacity before attempting even the last write on the
     // old socket. Keep queued sound in order behind the interleaver.
     fn prepare_handover(&self, held: &mut Backlog) -> bool {
-        self.queue.discarding.store(true, Relaxed);
+        self.queue.gate.reset(true);
         collect_available(self.rx, self.queue, held)
     }
 
@@ -256,7 +256,7 @@ impl Link<'_> {
             }
             // A dropped reference never enters rx. Abandon the GOP now,
             // including while waiting for an IDR or the first sound.
-            if self.queue.shed.load(Acquire) || start.elapsed() >= MAX_HOLD || held.exceeds_hold() {
+            if self.queue.gate.lost() || start.elapsed() >= MAX_HOLD || held.exceeds_hold() {
                 return Ok(Restart::AudioOnly);
             }
             if !requested {
@@ -316,7 +316,7 @@ impl Link<'_> {
             if !held.sound.is_empty() {
                 // The AAC waking recv_timeout can follow a rejected picture.
                 // Keep that sound in held, never release the broken pair.
-                if self.queue.shed.load(Acquire) {
+                if self.queue.gate.lost() {
                     return Ok(Restart::AudioOnly);
                 }
                 return Ok(Restart::Pair(Opening { origin, pictures }));
@@ -364,7 +364,7 @@ impl Link<'_> {
             // reserve the producer queue for AAC. Ask for a fresh IDR once
             // the link is ready, never send P-frames from a discarded GOP.
             let discard_picture = !keep || self.audio_only || self.queue.rescue_audio;
-            self.queue.discarding.store(discard_picture, Relaxed);
+            self.queue.gate.reset(discard_picture);
             if self.audio_only {
                 self.queue.keyframe.store(false, Relaxed);
             }
@@ -412,10 +412,9 @@ impl Link<'_> {
                     if discard_picture && !self.queue.rescue_audio {
                         self.collect(held)?;
                     }
-                    self.queue.shed.store(false, Relaxed);
                     self.queue
-                        .discarding
-                        .store(self.audio_only || self.queue.rescue_audio, Relaxed);
+                        .gate
+                        .reset(self.audio_only || self.queue.rescue_audio);
                     return Ok(stream);
                 }
                 Err(e) if retryable(e) => continue,
@@ -573,7 +572,7 @@ pub(super) fn publish(
     // An oversized first IDR can be rejected before even one AAC unit
     // reaches this thread. Open the requested audio fallback directly,
     // leaving pictures gated until an explicit restore.
-    let audio_only = fallback && queue.shed.swap(false, Acquire);
+    let audio_only = fallback && queue.gate.take_loss();
     let mut stream = Broadcast::open_tracks(dest.clone(), audio, audio_only, progress.clone())?;
     let opened = Instant::now();
     let mut link = Link {
@@ -621,20 +620,16 @@ pub(super) fn publish(
         let ending = progress.ending() || queue.ended.load(Acquire);
         if link.audio_only && progress.take_restore_request() && !ending {
             restoring = Some(Instant::now());
-            queue.discarding.store(false, Relaxed);
+            queue.gate.reset(false);
             queue.keyframe.store(true, Relaxed);
         }
         if let Some(started) = restoring
-            && (!link.audio_only
-                || ending
-                || queue.shed.load(Relaxed)
-                || started.elapsed() >= SHED_VIDEO)
+            && (!link.audio_only || ending || queue.gate.lost() || started.elapsed() >= SHED_VIDEO)
         {
             restoring = None;
             if link.audio_only {
-                queue.discarding.store(true, Relaxed);
+                queue.gate.reset(true);
                 queue.keyframe.store(false, Relaxed);
-                queue.shed.store(false, Relaxed);
             }
         }
         // Keep transmitting music until a picture can actually start a
@@ -659,9 +654,8 @@ pub(super) fn publish(
             && progress.reconnect(1, retry_delays(true).len() as u8, false).is_ok();
         if candidate && !restore {
             restoring = None;
-            queue.discarding.store(true, Relaxed);
+            queue.gate.reset(true);
             queue.keyframe.store(false, Relaxed);
-            queue.shed.store(false, Relaxed);
             queue.sent.fetch_max(ms, Relaxed);
             continue;
         };
@@ -677,7 +671,7 @@ pub(super) fn publish(
         let mut switch = can_switch
             && fallback
             && !link.audio_only
-            && (queue.shed.load(Relaxed)
+            && (queue.gate.lost()
                 || congested_since_open(at, opened, now)
                 || stream.picture_starved(relative, &packet)
                 || stream.picture_config_changed(&packet));
@@ -818,7 +812,7 @@ pub(super) fn publish(
                     if restore {
                         queue.sent.fetch_max(ms, Relaxed);
                     }
-                    queue.discarding.store(false, Relaxed);
+                    queue.gate.reset(false);
                     link.opening(&mut held, next_audio)?
                 };
                 let Restart::Pair(opening) = opening else {
@@ -1103,7 +1097,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            assert!(owner.queue.shed.load(Relaxed));
+            assert!(owner.queue.gate.lost());
             // Even before the first AAC, opening must see the shed flag
             // without reading through the stale pictures or asking for an IDR.
             let queue = owner.queue.clone();
@@ -1370,7 +1364,7 @@ mod tests {
                 newest: 0,
                 rate: Arc::default(),
             };
-            queue.discarding.store(true, Relaxed);
+            queue.gate.reset(true);
             owner
                 .offer(
                     100,
