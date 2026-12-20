@@ -49,6 +49,8 @@ pub fn retryable(reason: &str) -> bool {
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// One budget for a release of the interleaver, including all its packets.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum time a new keyframe can cover while preserving the music clock.
+pub const OPENING_HOLD: Duration = Duration::from_millis(750);
 
 /// A private self-test creates its own matched sockets and received copy.
 /// A separate server must be selected explicitly. Remote output requires TLS.
@@ -57,6 +59,17 @@ pub enum Destination {
     Rehearsal(PathBuf),
     Local(LocalServer),
     Remote(RemoteServer),
+}
+
+impl Destination {
+    pub fn rescue_audio(&self, audio: Option<AacRate>) -> bool {
+        audio.is_some()
+            && match self {
+                Self::Rehearsal(_) => false,
+                Self::Local(s) => s.audio_fallback,
+                Self::Remote(s) => s.audio_fallback,
+            }
+    }
 }
 
 #[derive(Clone)]
@@ -143,6 +156,7 @@ struct Activity {
     reporting: usize,
     secondary: Option<Status>,
     status: Status,
+    authorised_fallback: bool,
     sent: Option<Instant>,
     ending: bool,
     restore: bool,
@@ -310,11 +324,13 @@ impl Progress {
     }
     pub fn reconnect(&self, attempt: u8, limit: u8, audio_only: bool) -> Result<()> {
         let mut state = self.activity();
+        let rescue = audio_only && state.authorised_fallback && state.status == Status::Starting;
         if state.ending
-            || !matches!(
-                state.status,
-                Status::Sending | Status::AudioOnly | Status::Reconnecting { .. }
-            )
+            || !(rescue
+                || matches!(
+                    state.status,
+                    Status::Sending | Status::AudioOnly | Status::Reconnecting { .. }
+                ))
         {
             return Err("Stream ended before it could reconnect.");
         }
@@ -645,22 +661,39 @@ impl Ordered {
     // incoming packet as well as every unoffered AAC frame. Keep room for
     // both supported sample clocks and a delayed video callback.
     fn picture_starved(&self, ms: u64, packet: &Packet) -> bool {
-        self.audio
-            && match packet {
-                Packet::Sound(_) if self.opening_audio() => {
-                    self.queues[1].len() >= 104
-                        || self.queues[1]
-                            .front()
-                            .is_some_and(|(first, _)| ms.saturating_sub(*first) >= 2300)
+        if !self.audio {
+            return false;
+        }
+        // A late callback with an opening timestamp is harmless. A retry
+        // whose first IDR is actually seconds into the music is different.
+        // Sending that IDR first could discard the whole earlier AAC prefix.
+        if self.initial_pictures == 0 {
+            let lead = match packet {
+                Packet::Sound(_) => self.queues[0].front().map(|(v, _)| v.saturating_sub(ms)),
+                Packet::Picture { avcc: Some(_), .. } if self.latest[0].is_none() => {
+                    self.queues[1].front().map(|(a, _)| ms.saturating_sub(*a))
                 }
-                Packet::Sound(_) => {
-                    self.queues[1].len() >= 40
-                        || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 900)
-                }
-                Packet::Picture { .. } => {
-                    self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 1000)
-                }
+                Packet::Picture { .. } => None,
+            };
+            if lead.is_some_and(|ms| Duration::from_millis(ms) > OPENING_HOLD) {
+                return true;
             }
+        }
+        match packet {
+            Packet::Sound(_) if self.opening_audio() => {
+                self.queues[1].len() >= 104
+                    || self.queues[1]
+                        .front()
+                        .is_some_and(|(first, _)| ms.saturating_sub(*first) >= 2300)
+            }
+            Packet::Sound(_) => {
+                self.queues[1].len() >= 40
+                    || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 900)
+            }
+            Packet::Picture { .. } => {
+                self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 1000)
+            }
+        }
     }
 
     fn push(&mut self, ms: u64, packet: Packet) -> Result<()> {
@@ -773,9 +806,11 @@ impl Broadcast {
         progress: Progress,
     ) -> Result<Self> {
         progress.check()?;
+        progress.activity().authorised_fallback = false;
         if audio_only && (audio.is_none() || matches!(destination, Destination::Rehearsal(_))) {
             return Err(MEDIA);
         }
+        let fallback = !audio_only && destination.rescue_audio(audio);
         let (wire, receiver) = match destination {
             Destination::Rehearsal(path) => {
                 let (socket, receiver) = rehearsal::start(path, progress.clone(), audio.is_some())?;
@@ -811,6 +846,10 @@ impl Broadcast {
                 )
             }
         };
+        // Wire has received Publish.Start, but we only advertise Sending
+        // after a media write. Allow opted-in sound to escape an encoder
+        // stall during this interval, never a refused or unfinished open.
+        progress.activity().authorised_fallback = fallback;
         Ok(Self {
             wire,
             receiver,

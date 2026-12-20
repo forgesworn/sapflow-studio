@@ -44,8 +44,12 @@ const PICTURE_LIMIT: usize = 124;
 const MEDIA_SLOTS: usize = PICTURE_LIMIT + 448;
 const QUEUE_BYTES: usize = 4 << 20;
 const PICTURE_BYTES: usize = 3 << 20;
+const FULL: &str = "Stream fell behind. Check the receiver.";
+#[cfg(target_os = "macos")]
+const AUDIO_FULL: &str = "Stream audio queue filled. Check the computer load.";
 #[derive(Default)]
 struct Queue {
+    progress: Progress,
     samples: AtomicUsize,
     shed: AtomicBool,
     sent: AtomicU64,
@@ -64,7 +68,7 @@ impl Queue {
     }
 }
 pub(crate) struct Owner {
-    secondary: Option<(studio_stream::SecondarySender, Progress)>,
+    secondary: Option<studio_stream::SecondarySender>,
     tx: SyncSender<Message>,
     queue: Arc<Queue>,
     video: VideoBudget,
@@ -78,27 +82,20 @@ pub(crate) fn publisher(
     audio: Option<AacRate>,
 ) -> (Progress, Arc<AtomicU32>, Option<Owner>) {
     let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
-    let rescue_audio = audio.is_some()
-        && match &dest {
-            Destination::Rehearsal(_) => false,
-            Destination::Local(s) => s.audio_fallback,
-            Destination::Remote(s) => s.audio_fallback,
-        };
     let queue = Arc::new(Queue {
-        rescue_audio,
+        rescue_audio: dest.rescue_audio(audio),
         ..Queue::default()
     });
     let video = VideoBudget::default();
     let rate = Arc::new(AtomicU32::new(video.target()));
-    let progress = Progress::default();
+    let progress = queue.progress.clone();
     let secondary = match &mut dest {
         Destination::Rehearsal(_) => None,
         Destination::Local(server) => server.secondary.take(),
         Destination::Remote(server) => server.secondary.take(),
     }
     .zip(audio)
-    .and_then(|(config, rate)| config.start(rate, progress.clone()).ok())
-    .map(|sender| (sender, progress.clone()));
+    .and_then(|(config, rate)| config.start(rate, progress.clone()).ok());
     let owner = Owner {
         secondary,
         tx,
@@ -291,8 +288,9 @@ impl Owner {
     pub(crate) fn offer(&mut self, ms: u64, packet: Packet) -> Result<u32, &'static str> {
         // An independent copy of encoded music leaves before any primary
         // admission or shedding. A broken primary must not stop that copy.
-        if let Some((sender, progress)) = &self.secondary {
+        if let Some(sender) = &self.secondary {
             sender.offer(ms, &packet);
+            let progress = &self.queue.progress;
             if progress.read().finished() {
                 return if progress.secondary_active() {
                     Ok(self.video.target())
@@ -302,11 +300,7 @@ impl Owner {
             }
         }
         let result = self.offer_primary(ms, packet);
-        if let Err(reason) = result
-            && let Some((_, progress)) = &self.secondary
-            && progress.secondary_active()
-        {
-            progress.fail(reason);
+        if result.is_err() && self.secondary.is_some() && self.queue.progress.secondary_active() {
             return Ok(self.video.target());
         }
         result
@@ -319,7 +313,6 @@ impl Owner {
             self.queue.sent.fetch_max(ms, Relaxed);
             return Ok(self.video.target());
         }
-        const FULL: &str = "Stream fell behind. Check the receiver.";
         let bytes = match &packet {
             Packet::Sound(data) => data.len(),
             Packet::Picture { avcc, data } => {
@@ -350,23 +343,28 @@ impl Owner {
         if self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
             || self.queue.bytes.load(Relaxed).saturating_add(bytes) > QUEUE_BYTES
         {
+            self.queue.progress.fail(FULL);
             return Err(FULL);
         }
         self.queue.samples.fetch_add(1, Relaxed);
         self.queue.bytes.fetch_add(bytes, Relaxed);
-        if self
+        if let Err(error) = self
             .tx
             .try_send(Message::Sample(Instant::now(), ms, bytes, packet))
-            .is_err()
         {
             self.queue.consumed(bytes);
+            if matches!(error, mpsc::TrySendError::Disconnected(_)) {
+                // The worker owns its diagnostic, including a refused publish.
+                return Err("Stream connection ended.");
+            }
+            self.queue.progress.fail(FULL);
             return Err(FULL);
         }
         Ok(self.video.target())
     }
 
     pub(crate) fn end(&self) {
-        if let Some((sender, _)) = &self.secondary {
+        if let Some(sender) = &self.secondary {
             sender.end();
         }
         self.queue.ended.store(true, Relaxed);
@@ -379,7 +377,7 @@ impl Drop for Owner {
     fn drop(&mut self) {
         let _ = self.queue.sealed.set(());
         if !self.queue.ended.swap(true, Relaxed)
-            && let Some((sender, _)) = &self.secondary
+            && let Some(sender) = &self.secondary
         {
             sender.source_lost();
         }
@@ -469,9 +467,11 @@ unsafe extern "C" fn studio_encoded_audio(
 // the last offer. A missing End (including queue overflow) means incomplete.
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn studio_end(owner: *mut Owner, complete: bool) {
+unsafe extern "C" fn studio_end(owner: *mut Owner, complete: bool, audio_overflow: bool) {
     let owner = unsafe { Box::from_raw(owner) };
-    if complete {
+    if audio_overflow {
+        owner.queue.progress.fail(AUDIO_FULL);
+    } else if complete {
         owner.end();
     }
 }
@@ -527,7 +527,31 @@ fn sparse_pictures_do_not_hold_a_drained_connection_at_low_quality() {
 
 #[test]
 fn failed_admission_releases_the_full_byte_reservation() {
-    let (tx, _rx) = mpsc::sync_channel(1);
+    for size in [64, 4 << 20] {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut owner = Owner {
+            secondary: None,
+            tx,
+            queue: Arc::default(),
+            video: VideoBudget::default(),
+            newest: 0,
+            rate: Arc::default(),
+        };
+        owner.offer(0, Packet::Sound(vec![1; 16])).unwrap();
+        assert_eq!(owner.offer(21, Packet::Sound(vec![2; size])), Err(FULL));
+        assert_eq!(owner.queue.bytes.load(Relaxed), 16);
+        assert_eq!(owner.queue.samples.load(Relaxed), 1);
+        let state = owner.queue.progress.clone();
+        assert_eq!(state.read(), StreamStatus::Failed(FULL));
+        drop(owner);
+        state.fail("Encoder stopped before finishing the stream.");
+        assert_eq!(state.read(), StreamStatus::Failed(FULL));
+    }
+}
+
+#[test]
+fn a_full_video_only_queue_cannot_silently_drop_the_gop() {
+    let (tx, _rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
     let mut owner = Owner {
         secondary: None,
         tx,
@@ -536,11 +560,34 @@ fn failed_admission_releases_the_full_byte_reservation() {
         newest: 0,
         rate: Arc::default(),
     };
-    owner.offer(0, Packet::Sound(vec![1; 16])).unwrap();
-    for size in [64, 4 << 20] {
-        assert!(owner.offer(21, Packet::Sound(vec![2; size])).is_err());
-        assert_eq!(owner.queue.bytes.load(Relaxed), 16);
+    let frame = || Packet::Picture {
+        avcc: None,
+        data: vec![1],
+    };
+    for i in 0..MEDIA_SLOTS {
+        owner.offer(i as u64 * 33, frame()).unwrap();
     }
+    assert_eq!(owner.offer(MEDIA_SLOTS as u64 * 33, frame()), Err(FULL));
+    assert_eq!(owner.queue.progress.read(), StreamStatus::Failed(FULL));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_pcm_overflow_fails_before_pending_delivery_can_report_success() {
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let owner = Box::new(Owner {
+        secondary: None,
+        tx,
+        queue: Arc::default(),
+        video: VideoBudget::default(),
+        newest: 0,
+        rate: Arc::default(),
+    });
+    let queue = owner.queue.clone();
+    // SAFETY: pass the unique sender to its final callback exactly once.
+    unsafe { studio_end(Box::into_raw(owner), false, true) };
+    assert_eq!(queue.progress.read(), StreamStatus::Failed(AUDIO_FULL));
+    assert!(queue.sealed.get().is_some());
 }
 
 #[test]

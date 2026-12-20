@@ -74,7 +74,7 @@ impl Backlog {
 // A first reconnect can keep both tracks. Hold just the opening picture
 // over the queued sound. The next picture resumes the capture clock. Leave
 // headroom under Ordered's one-second limit and its 48-packet audio queue.
-const MAX_HOLD: Duration = Duration::from_millis(750);
+const MAX_HOLD: Duration = studio_stream::OPENING_HOLD;
 
 struct Opening {
     origin: u64,
@@ -401,7 +401,10 @@ pub(super) fn publish(
         };
         let old = queue_age(at, opened, fallback, status, Instant::now());
         let established = matches!(status, StreamStatus::Sending | StreamStatus::AudioOnly);
-        let switch = established
+        // Broadcast::open has already received an authorised Publish.Start.
+        // A late first IDR must not exhaust the bounded opening AAC queue.
+        let opening_rescue = fallback && status == StreamStatus::Starting;
+        let switch = (established || opening_rescue)
             && fallback
             && !link.audio_only
             && (queue.shed.load(Relaxed)
@@ -435,6 +438,7 @@ pub(super) fn publish(
         };
         if let Some(reason) = problem
             && (!(established
+                || opening_rescue
                 || matches!(
                     progress.read(),
                     StreamStatus::Sending | StreamStatus::Reconnecting { .. }
@@ -468,6 +472,7 @@ pub(super) fn publish(
         drop(stream);
         link.audio_only = !restore
             && (link.audio_only
+                || opening_rescue
                 || switch
                 || fallback && problem.is_some_and(|e| e == STALE || studio_stream::congested(e)));
         restoring = false;
@@ -563,6 +568,103 @@ pub(super) fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "set SAPFLOW_BIN to a local Sapflow server binary"]
+    fn absent_first_picture_delivers_every_opening_aac_unit_to_sapflow() {
+        use std::{
+            fs,
+            net::{Ipv4Addr, TcpListener, TcpStream},
+            process::{Child, Command},
+        };
+        struct Receiver(Child, std::path::PathBuf);
+        impl Drop for Receiver {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let binary = std::env::var_os("SAPFLOW_BIN").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("studio-aac-{}-{}", std::process::id(), addr.port()));
+        fs::create_dir(&dir).unwrap();
+        drop(listener);
+        let server = Receiver(
+            Command::new(binary)
+                .env_clear()
+                .env("SAPFLOW_OPEN_PUBLISH", "1")
+                .env("SAPFLOW_HTTP_ADDR", "127.0.0.1:0")
+                .env("SAPFLOW_HTTP_THREADS", "2")
+                .env("SAPFLOW_RTMP_ADDR", addr.to_string())
+                .env("SAPFLOW_SRT_ADDR", "127.0.0.1:0")
+                .env("SAPFLOW_RECORDINGS", &dir)
+                .env("SAPFLOW_RECONNECT_GRACE", "1")
+                .spawn()
+                .unwrap(),
+            dir,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(addr).is_err() {
+            assert!(Instant::now() < deadline, "receiver did not open");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut destination = LocalServer::new(addr.port(), "event-opening").unwrap();
+        destination.audio_fallback = true;
+        let (progress, _, owner) = publisher(
+            Destination::Local(destination),
+            &server.1,
+            Some(AacRate::Hz48000),
+        );
+        let mut owner = owner.unwrap();
+        // Generated stereo AAC-LC silence with a distinct data-stream element
+        // in every unit. Exceed even the extended opening queue, with no IDR.
+        let packet = |i: u8| [0x81, 2, 0, i, 0x21, 0x10, 4, 0x60, 0x8c, 0x1c];
+        for i in 0..180 {
+            owner
+                .offer(u64::from(i) * 1024 / 48, Packet::Sound(packet(i).to_vec()))
+                .unwrap();
+        }
+        while progress.read() != StreamStatus::AudioOnly {
+            assert!(
+                !progress.read().finished() && Instant::now() < deadline,
+                "{:?}",
+                progress.read()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        owner.end();
+        drop(owner);
+        while !progress.read().finished() || progress.report_pending() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(progress.read(), StreamStatus::Sent);
+        assert_eq!(progress.recoveries(), 1);
+        let path = server.1.join("live/event-opening");
+        let file = loop {
+            if let Some(entry) = fs::read_dir(&path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find(|e| e.path().extension().is_some_and(|ext| ext == "mp4"))
+            {
+                break fs::read(entry.path()).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "receiver did not close the recording"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        let heard: Vec<_> = file
+            .windows(packet(0).len())
+            .filter_map(|w| (w == packet(w[3])).then_some(w[3]))
+            .collect();
+        assert_eq!(heard, (0..180).collect::<Vec<_>>());
+    }
+
     #[test]
     fn a_full_open_and_one_congested_drain_still_fit_beside_the_picture_budget() {
         let offered = Instant::now();

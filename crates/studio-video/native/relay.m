@@ -13,7 +13,7 @@
 extern uint32_t studio_offer(void *owner, bool audio, int64_t ms, const void *data, size_t size,
                              const void *config, size_t configSize);
 extern bool studio_request_keyframe(const void *owner);
-extern void studio_end(void *owner, bool complete);
+extern void studio_end(void *owner, bool complete, bool audioOverflow);
 extern void studio_encoded_audio(void *owner, const uint8_t *digest, uint64_t packets,
                                  int64_t first, int64_t frames, int64_t leading, int64_t trailing);
 
@@ -21,7 +21,7 @@ typedef struct {
     uint32_t (*offer)(void *owner, bool audio, int64_t ms, const void *data, size_t size,
                       const void *config, size_t configSize);
     bool (*requestKeyframe)(const void *owner);
-    void (*end)(void *owner, bool complete);
+    void (*end)(void *owner, bool complete, bool audioOverflow);
 } SFRelaySink;
 
 static const SFRelaySink SFDefaultSink = {
@@ -162,6 +162,26 @@ enum {
     SFMaxConfigBytes = 65536
 };
 
+// A stuck VideoToolbox service must not retain a take, a camera surface
+// or a microphone buffer. Only test encoders have an Objective-C context.
+@interface SFRelayRetry : NSObject {
+@public
+    const SFVideoOps *ops;
+    id context;
+    VTCompressionSessionRef encoder;
+    dispatch_group_t work;
+}
+@end
+
+@implementation SFRelayRetry
+- (void)dealloc {
+    if (encoder) {
+        ops->invalidate((__bridge void *)context, encoder);
+        ops->release((__bridge void *)context, encoder);
+    }
+}
+@end
+
 @interface SFRelay ()
 - (instancetype)initWithOwner:(void *)owner
                          sink:(const SFRelaySink *)sink
@@ -185,6 +205,7 @@ enum {
 - (uint32_t)appliedBitrateForTest;
 - (void)setTestAudioBitrate:(UInt32)rate;
 - (void)failVideoForTest;
+- (BOOL)waitForRetryForTest;
 @end
 
 @implementation SFRelay {
@@ -195,9 +216,11 @@ enum {
     dispatch_queue_t _queue;
     dispatch_semaphore_t _videoSlots, _audioSlots;
     atomic_uint _queuedAudioFrames;
+    atomic_bool _audioOverflow;
     // Even values are active video generations; odd values mark an interrupted GOP.
     atomic_uint_fast64_t _videoState;
     CMTime _retryVideo;
+    SFRelayRetry *_retryJob;
     BOOL _injected;
     atomic_bool _failed;
     atomic_bool _finishing;
@@ -234,7 +257,7 @@ enum {
     const SFRelaySink *activeSink = sink ? sink : &SFDefaultSink;
     if (!(self = [super init])) {
         if (owner)
-            activeSink->end(owner, false);
+            activeSink->end(owner, false, false);
         return nil;
     }
     _owner = owner;
@@ -243,6 +266,7 @@ enum {
     _videoCtx = videoCtx;
     atomic_init(&_videoState, 0);
     atomic_init(&_queuedAudioFrames, 0);
+    atomic_init(&_audioOverflow, false);
     atomic_init(&_failed, false);
     atomic_init(&_finishing, false);
     atomic_init(&_finished, false);
@@ -593,6 +617,38 @@ enum {
     return out;
 }
 
+// Only the capture queue adopts a generation. It never waits for creation.
+// Even if a take ends with a hung job, cap outstanding retries process-wide.
+- (BOOL)retryReady {
+    SFRelayRetry *job = _retryJob;
+    if (!job) {
+        static dispatch_semaphore_t slots;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ slots = dispatch_semaphore_create(2); });
+        if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW))
+            return NO;
+        job = _retryJob = [SFRelayRetry new];
+        job->ops = _videoOps;
+        job->context = (__bridge id)_videoCtx;
+        job->work = dispatch_group_create();
+        dispatch_group_async(job->work, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                job->encoder = job->ops->create((__bridge void *)job->context);
+                dispatch_semaphore_signal(slots);
+            }
+        });
+        return NO;
+    }
+    if (dispatch_group_wait(job->work, DISPATCH_TIME_NOW))
+        return NO;
+    _retryJob = nil;
+    _retryVideo = kCMTimeInvalid;
+    if (![self adoptOpeningEncoder:job->encoder])
+        return NO;
+    job->encoder = NULL;
+    return YES;
+}
+
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration origin:(CMTime)origin {
     if (atomic_load(&_failed) || atomic_load(&_finishing))
         return;
@@ -625,11 +681,10 @@ enum {
             [self endVideo:NO];
             _retryVideo = CMTimeAdd(pts, CMTimeMake(2, 1));
         }
-        if (CMTimeCompare(pts, _retryVideo) < 0) {
+        if (CMTimeCompare(pts, _retryVideo) < 0 || ![self retryReady]) {
             _skipped++;
             return;
         }
-        _retryVideo = kCMTimeInvalid;
         atomic_store(&_keyframe, true);
         // Only the owning queue resumes from the interrupted (odd) state.
         state = atomic_fetch_add(&_videoState, 1) + 1;
@@ -719,11 +774,15 @@ enum {
 - (unsigned int)reserveAudio:(CMSampleBufferRef)sample {
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     size_t bytes = block ? CMBlockBufferGetDataLength(block) : 0;
-    if (!bytes || bytes > SFMaxAudioBlockBytes || bytes % 8 ||
-        dispatch_semaphore_wait(_audioSlots, DISPATCH_TIME_NOW))
+    if (!bytes || bytes > SFMaxAudioBlockBytes || bytes % 8)
         return 0;
+    if (dispatch_semaphore_wait(_audioSlots, DISPATCH_TIME_NOW)) {
+        atomic_store(&_audioOverflow, true);
+        return 0;
+    }
     unsigned int frames = (unsigned int)(bytes / 8);
     if (atomic_fetch_add(&_queuedAudioFrames, frames) > SFMaxQueuedAudioFrames - frames) {
+        atomic_store(&_audioOverflow, true);
         atomic_fetch_sub(&_queuedAudioFrames, frames);
         dispatch_semaphore_signal(_audioSlots);
         return 0;
@@ -789,7 +848,7 @@ enum {
                 studio_encoded_audio(_owner, digest, _packetCount, _first, _inputFrames, _leading,
                                      _lastEmittedAudioEnd - _inputFrames);
         }
-        _sink->end(_owner, complete);
+        _sink->end(_owner, complete, atomic_load(&_audioOverflow));
         _owner = NULL;
     }
 }
@@ -797,6 +856,7 @@ enum {
 - (void)finish:(BOOL)clean {
     if (atomic_exchange(&_finishing, true))
         return;
+    _retryJob = nil;
     if (!clean)
         atomic_store(&_failed, true);
     [self endVideo:clean && !atomic_load(&_failed) && !(atomic_load(&_videoState) & 1)];
@@ -812,6 +872,11 @@ enum {
 
 - (void)drainQueueForTest {
     dispatch_sync(_queue, ^{});
+}
+
+- (BOOL)waitForRetryForTest {
+    return _retryJob && !dispatch_group_wait(_retryJob->work,
+                                             dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
 }
 
 - (void)pauseQueueForTest:(BOOL)paused {
@@ -875,6 +940,7 @@ enum {
 @property(nonatomic) NSUInteger audioCount;
 @property(nonatomic) NSUInteger endCount;
 @property(nonatomic) BOOL endComplete;
+@property(nonatomic) BOOL audioOverflow;
 @property(nonatomic) BOOL sawOfferAfterEnd;
 @property(nonatomic) BOOL firstVideoHadConfig;
 @property(nonatomic) size_t lastVideoConfigSize;
@@ -952,12 +1018,13 @@ static bool testSinkRequestKeyframe(const void *owner) {
     return true;
 }
 
-static void testSinkEnd(void *owner, bool complete) {
+static void testSinkEnd(void *owner, bool complete, bool audioOverflow) {
     SFTestSinkState *state = (__bridge_transfer SFTestSinkState *)owner;
     if (!state)
         return;
     state.endCount++;
     state.endComplete = complete;
+    state.audioOverflow = audioOverflow;
 }
 
 static const SFRelaySink SFTestSink = {
@@ -1072,6 +1139,10 @@ typedef NS_ENUM(NSInteger, SFFakeEncodeMode) {
 };
 
 @interface SFFakeVideoState : NSObject
+@property(nonatomic, strong) dispatch_semaphore_t createStarted;
+@property(nonatomic, strong) dispatch_semaphore_t allowCreate;
+@property(nonatomic, strong) dispatch_semaphore_t released;
+@property(nonatomic) BOOL timedOut;
 @property(nonatomic) NSUInteger createCount;
 @property(nonatomic) NSUInteger setPropertiesCount;
 @property(nonatomic) NSUInteger encodeCount;
@@ -1099,6 +1170,11 @@ typedef NS_ENUM(NSInteger, SFFakeEncodeMode) {
 static VTCompressionSessionRef fakeVideoCreate(void *ctx) {
     SFFakeVideoState *state = (__bridge SFFakeVideoState *)ctx;
     state.createCount++;
+    if (state.allowCreate) {
+        dispatch_semaphore_signal(state.createStarted);
+        state.timedOut = dispatch_semaphore_wait(state.allowCreate,
+                                                 dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0;
+    }
     return (VTCompressionSessionRef)(uintptr_t)state.createCount;
 }
 
@@ -1169,6 +1245,8 @@ static void fakeVideoRelease(void *ctx, VTCompressionSessionRef session) {
     SFFakeVideoState *state = (__bridge SFFakeVideoState *)ctx;
     if (session)
         state.releaseCount++;
+    if (state.released)
+        dispatch_semaphore_signal(state.released);
 }
 
 static const SFVideoOps SFFakeVideoOps = {
@@ -1182,6 +1260,54 @@ static const SFVideoOps SFFakeVideoOps = {
 
 extern bool sf_movie_flight_selftest(void);
 
+// Only synthetic clocks can jump through the whole holdoff in one call.
+// Give the real worker a chance to return before advancing that clock.
+static void testVideoAtFrame(SFRelay *relay, CVPixelBufferRef pixel, int64_t frame) {
+    CMTime pts = CMTimeMake(frame, 30), duration = CMTimeMake(1, 30);
+    [relay video:pixel time:pts duration:duration origin:kCMTimeZero];
+    if ([relay waitForRetryForTest])
+        [relay video:pixel time:pts duration:duration origin:kCMTimeZero];
+}
+
+static BOOL testBlockedOpeningRetry(CVPixelBufferRef pixel) {
+    SFTestSinkState *sink = [SFTestSinkState new];
+    SFFakeVideoState *video = [SFFakeVideoState new];
+    video.createStarted = dispatch_semaphore_create(0);
+    video.allowCreate = dispatch_semaphore_create(0);
+    video.released = dispatch_semaphore_create(0);
+    SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                               sink:&SFTestSink videoOps:&SFFakeVideoOps
+                                           videoCtx:(__bridge void *)video];
+    relay.adaptive = YES;
+    relay.hasAudio = YES;
+    BOOL ok = ![relay adoptOpeningEncoder:NULL];
+    CMTime duration = CMTimeMake(1, 30);
+    [relay video:pixel time:kCMTimeZero duration:duration origin:kCMTimeZero];
+    [relay video:pixel time:CMTimeMake(2, 1) duration:duration origin:kCMTimeZero];
+    ok = ok && !dispatch_semaphore_wait(video.createStarted,
+                                         dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    // A blocked retry does not own capture, the AAC queue, or the take.
+    for (int i = 0; ok && i < 15; ++i) {
+        CMSampleBufferRef audio = SFPulse(i);
+        if (!audio) {
+            ok = NO;
+            break;
+        }
+        [relay offer:audio audio:YES origin:kCMTimeZero];
+        CFRelease(audio);
+        [relay video:pixel time:CMTimeMake(i + 61, 30) duration:duration origin:kCMTimeZero];
+    }
+    [relay drainQueueForTest];
+    ok = ok && relay.videoInterruptedForTest && sink.audioCount && !sink.videoCount;
+    [relay finish:YES];
+    [relay drainQueueForTest];
+    dispatch_semaphore_signal(video.allowCreate);
+    if (dispatch_semaphore_wait(video.released, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)))
+        return NO;
+    return ok && !video.timedOut && video.createCount == 1 && video.releaseCount == 1 &&
+           sink.endComplete && sink.endCount == 1 && sink.audioStepsValid && !sink.sawOfferAfterEnd;
+}
+
 int sf_relay_sync_vt_error_recovery_selftest(void) {
     @autoreleasepool {
         if (!sf_movie_flight_selftest())
@@ -1189,6 +1315,10 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
         CVPixelBufferRef pixel = SFPattern(0);
         if (!pixel)
             return 1;
+        if (!testBlockedOpeningRetry(pixel)) {
+            CVPixelBufferRelease(pixel);
+            return 23;
+        }
 
         // Subtest A: 12 consecutive sync VT errors (> 8) must never leak _inFlight or wedge video.
         {
@@ -1204,10 +1334,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
 
             int64_t frame = 0;
             for (int err = 0; err < 12; err++) {
-                [relay video:pixel
-                        time:CMTimeMake(frame, 30)
-                    duration:CMTimeMake(1, 30)
-                      origin:kCMTimeZero];
+                testVideoAtFrame(relay, pixel, frame);
                 if (relay.inFlightForTest != 0 || !relay.videoInterruptedForTest) {
                     CVPixelBufferRelease(pixel);
                     return 2;
@@ -1232,10 +1359,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
             // Recovery on attempt 13 must succeed with a forced IDR and subsequent P-frames.
             video.mode = SFFakeEncodeEmitSync;
             video.nextFrameSync = NO;
-            [relay video:pixel
-                    time:CMTimeMake(frame, 30)
-                duration:CMTimeMake(1, 30)
-                  origin:kCMTimeZero];
+            testVideoAtFrame(relay, pixel, frame);
             if (!video.lastForcedKeyframe || relay.inFlightForTest != 0) {
                 CVPixelBufferRelease(pixel);
                 return 5;
@@ -1281,10 +1405,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
                 duration:CMTimeMake(1, 30)
                   origin:kCMTimeZero];
             video.mode = SFFakeEncodeEmitSync;
-            [relay video:pixel
-                    time:CMTimeMake(61, 30)
-                duration:CMTimeMake(1, 30)
-                  origin:kCMTimeZero];
+            testVideoAtFrame(relay, pixel, 61);
             [relay finish:YES];
             [relay drainQueueForTest];
             if (sink.videoCount != 1 || relay.inFlightForTest != 0 || sink.endCount != 1 ||
@@ -1349,10 +1470,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
             // After 2 seconds, recovery creates a fresh session and delivers frames.
             video.nextCompleteStatus = noErr;
             video.mode = SFFakeEncodeEmitSync;
-            [relay video:pixel
-                    time:CMTimeMake(97, 30)
-                duration:CMTimeMake(1, 30)
-                  origin:kCMTimeZero];
+            testVideoAtFrame(relay, pixel, 97);
             [relay finish:YES];
             [relay drainQueueForTest];
             if (sink.videoCount != 1 || !video.lastForcedKeyframe || video.completeCount != 1 ||
@@ -1395,10 +1513,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
                   origin:kCMTimeZero];
             video.mode = SFFakeEncodeEmitSync;
             video.nextFrameSync = NO;
-            [relay video:pixel
-                    time:CMTimeMake(62, 30)
-                duration:CMTimeMake(1, 30)
-                  origin:kCMTimeZero];
+            testVideoAtFrame(relay, pixel, 62);
             [relay drainQueueForTest];
             if (sink.videoCount != 1 || !sink.firstVideoHadConfig || relay.videoInterruptedForTest) {
                 CVPixelBufferRelease(pixel);
@@ -1489,7 +1604,7 @@ static BOOL testAudioBurst(UInt32 frames, UInt32 blocks, BOOL overflow) {
     [relay pauseQueueForTest:NO];
     [relay finish:YES];
     [relay drainQueueForTest];
-    if (!ok || relay.queuedAudioFramesForTest || sink.endCount != 1 ||
+    if (!ok || relay.queuedAudioFramesForTest || sink.endCount != 1 || sink.audioOverflow != overflow ||
         sink.sawOfferAfterEnd || relay.hasOwnerForTest ||
         relay.hasAudioConverterForTest || relay.hasDanglingSourceForTest)
         return NO;
@@ -2088,10 +2203,7 @@ int sf_relay_hardware_generated_path_selftest(void) {
                 CVPixelBufferRelease(basePattern);
                 return 3;
             }
-            [relay video:pixel
-                    time:CMTimeMake(frame, 30)
-                duration:CMTimeMake(1, 30)
-                  origin:kCMTimeZero];
+            testVideoAtFrame(relay, pixel, frame);
             CVPixelBufferRelease(pixel);
 
             if ((frame % 30) == 29)

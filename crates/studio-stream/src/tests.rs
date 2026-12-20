@@ -289,6 +289,89 @@ fn only_media_delivery_counts_as_recovery_and_restore_is_explicit() {
 }
 
 #[test]
+fn rescue_before_the_first_media_write_requires_an_authorised_opted_in_stream() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        OptedOut,
+        VideoOnly,
+        Stop,
+        NoIdr,
+        SlowIdr,
+        Refused,
+    }
+    use Case::*;
+    for case in [OptedOut, VideoOnly, Stop, NoIdr, SlowIdr, Refused] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
+        server.audio_fallback = !matches!(case, OptedOut);
+        let audio = !matches!(case, VideoOnly);
+        let receiver = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut rt = sapflow_rtmp::Connection::new(456);
+            let mut buf = [0; 2048];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    return;
+                }
+                rt.feed(&buf[..n]).unwrap();
+                while let Some(ev) = rt.poll().unwrap() {
+                    if let sapflow_rtmp::Event::Publish { .. } = ev {
+                        if matches!(case, Refused) {
+                            rt.refuse_publish("NetStream.Publish.Denied", "Denied");
+                            socket.write_all(&rt.take_output()).unwrap();
+                            return;
+                        }
+                        rt.accept_publish();
+                    }
+                }
+                socket.write_all(&rt.take_output()).unwrap();
+            }
+        });
+        let state = Progress::default();
+        assert!(state.reconnect(1, 9, true).is_err());
+        let opened = Broadcast::open(
+            Destination::Local(server),
+            audio.then_some(AacRate::Hz48000),
+            state.clone(),
+        );
+        if matches!(case, Refused) {
+            assert!(matches!(opened, Err(REFUSED)));
+            assert!(state.reconnect(1, 9, true).is_err());
+            receiver.join().unwrap();
+            continue;
+        }
+        let mut stream = opened.unwrap();
+        if audio {
+            for i in 0..104 {
+                stream.push(i * 1024 / 48, sound()).unwrap();
+            }
+            assert!(stream.picture_starved(104 * 1024 / 48, &sound()));
+            if matches!(case, SlowIdr) {
+                assert_eq!(
+                    stream.push_until(0, picture(true), Instant::now()),
+                    Err(SLOW)
+                );
+            }
+            assert_eq!(stream.take_sound().len(), 104);
+        }
+        assert_eq!(state.read(), Status::Starting);
+        assert!(state.last_sent().is_none());
+        assert!(state.reconnect(1, 9, false).is_err());
+        if matches!(case, Stop) {
+            state.end_take();
+        }
+        assert_eq!(
+            state.reconnect(1, 9, true).is_ok(),
+            matches!(case, NoIdr | SlowIdr)
+        );
+        drop(stream);
+        receiver.join().unwrap();
+    }
+}
+
+#[test]
 fn radio_declares_only_sound_and_preserves_the_44100_clock() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
@@ -406,6 +489,26 @@ fn deliberate_handover_waits_for_release_but_has_a_deadline() {
             assert_eq!(stream.handover(), Err(SLOW));
         }
         receiver.join().unwrap();
+    }
+}
+
+#[test]
+fn a_restarted_first_picture_cannot_overrun_the_opening_audio_clock() {
+    for first_picture in [750, 751, 2054] {
+        let mut audio_first = queues(true);
+        for i in 0..96 {
+            audio_first.push(i * 1024 / 48, sound()).unwrap();
+        }
+        assert_eq!(
+            audio_first.picture_starved(first_picture, &picture(true)),
+            first_picture > 750
+        );
+        let mut video_first = queues(true);
+        video_first.push(first_picture, picture(true)).unwrap();
+        assert_eq!(
+            video_first.picture_starved(0, &sound()),
+            first_picture > 750
+        );
     }
 }
 

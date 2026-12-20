@@ -499,6 +499,19 @@ bool sf_movie_flight_selftest(void) {
     if (!_opening)
         [self submitPicture:programme time:pts duration:duration];
     else if (_openingCount == SFOpeningPictures) {
+        // Preserve the opening pair and the newest programme picture.
+        // Anchor the remaining slot near halfway through the one-second
+        // preparation limit to avoid a single long jump on adoption.
+        const NSUInteger last = SFOpeningPictures - 1, middle = last - 1;
+        if (CMTimeCompare(CMTimeSubtract(_openingTimes[last], _openingTimes[0]),
+                          CMTimeMake(1, 2)) <= 0) {
+            _openingImages[middle] = _openingImages[last];
+            _openingTimes[middle] = _openingTimes[last];
+            _openingDurations[middle] = _openingDurations[last];
+        }
+        _openingImages[last] = (__bridge id)programme;
+        _openingTimes[last] = pts;
+        _openingDurations[last] = duration;
         _skipped++;
         if (_relay.adaptive)
             [_relay skipOpeningPictures:1];
@@ -618,7 +631,7 @@ bool sf_movie_flight_selftest(void) {
     dispatch_sync(queue, ^{
         CVPixelBufferRef pixel = SFPattern(0);
         if (pixel) {
-            for (int i = 0; i < SFOpeningPictures + 2; ++i) {
+            for (int i = 0; i < 30; ++i) {
                 CMSampleBufferRef audio = SFPulse(i);
                 if (!audio)
                     break;
@@ -628,9 +641,12 @@ bool sf_movie_flight_selftest(void) {
             }
             CVPixelBufferRelease(pixel);
         }
-        buffered = movie.videoPending == SFOpeningPictures && movie.skipped == 2 &&
-                   movie.masterFrame == (SFOpeningPictures + 1) * 1600 &&
-                   movie->_pendingAudio.count == SFOpeningPictures + 2;
+        buffered = movie.videoPending == SFOpeningPictures && movie.skipped == 30 - SFOpeningPictures &&
+                   movie.masterFrame == 29 * 1600 && movie->_pendingAudio.count == 30 &&
+                   !CMTimeCompare(movie->_openingTimes[0], kCMTimeZero) &&
+                   !CMTimeCompare(movie->_openingTimes[1], CMTimeMake(1, 30)) &&
+                   !CMTimeCompare(movie->_openingTimes[2], CMTimeMake(15, 30)) &&
+                   !CMTimeCompare(movie->_openingTimes[3], CMTimeMake(29, 30));
         [movie finishClean:YES completion:^{ dispatch_semaphore_signal(finished); }];
     });
     long pending = dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
