@@ -78,6 +78,8 @@ pub(super) struct Playback {
     oldest: Option<usize>,
     phase: u64,
     step: u64,
+    #[cfg(feature = "audit-monitor")]
+    consumed: u64,
 }
 
 impl Playback {
@@ -92,7 +94,20 @@ impl Playback {
             oldest: None,
             phase: LOOKAHEAD,
             step: SCALE,
+            #[cfg(feature = "audit-monitor")]
+            consumed: 0,
         }
+    }
+
+    /// Source frames presented and frames still ahead of the centre tap.
+    #[cfg(feature = "audit-monitor")]
+    pub(super) fn audit_position(&self) -> (u64, u64) {
+        let ahead = if self.oldest.is_some() {
+            LOOKAHEAD / SCALE
+        } else {
+            0
+        };
+        (self.consumed.saturating_sub(ahead), ahead)
     }
 
     /// Check the exact input needed for a complete callback before taking
@@ -115,6 +130,10 @@ impl Playback {
         while self.phase >= SCALE {
             self.phase -= SCALE;
             let mut frame = rx.pop().ok()?;
+            #[cfg(feature = "audit-monitor")]
+            {
+                self.consumed += 1;
+            }
             if now.saturating_sub(frame.at) > STALE_MS {
                 return None;
             }

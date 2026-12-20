@@ -222,7 +222,7 @@ fn main() -> Result<(), &'static str> {
     #[cfg(target_os = "macos")]
     let mut title_state = 0;
     #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
-    let mut monitor_result = None;
+    let mut monitor_result: Option<studio_audio::headphones::MonitorReport> = None;
     let card = if desk {
         Some(studio_video::SceneCard::from_rgb(&vec![
             240;
@@ -285,8 +285,11 @@ fn main() -> Result<(), &'static str> {
                 assert_eq!(title_state, 2);
                 #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
                 {
-                    let (played, underruns, stereo) = monitor_result.unwrap();
-                    assert!(stereo && played >= duration.unwrap() as u64 * 48000 && underruns == 0);
+                    let report = monitor_result.as_ref().unwrap();
+                    assert!(
+                        report.verified(duration.unwrap() as u64 * 48000, session.wav_frames()),
+                        "Silent monitor failed verification: {report:?}"
+                    );
                 }
             }
             if local || desk {
@@ -801,11 +804,9 @@ fn main() -> Result<(), &'static str> {
         if !interrupt && complete && !session.stopping() {
             #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
             if desk {
-                let (played, underruns, stereo) = monitoring.take().unwrap().finish()?;
-                println!(
-                    "Silent monitor rendered {played} frames, {underruns} rebuffering, stereo {stereo}"
-                );
-                monitor_result = Some((played, underruns, stereo));
+                let report = monitoring.take().unwrap().finish()?;
+                println!("Silent monitor {report:?}");
+                monitor_result = Some(report);
             }
             session.stop();
             assert!(session.mark("Late cue").is_err());

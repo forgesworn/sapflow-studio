@@ -145,6 +145,8 @@ struct Control {
     checked: AtomicU64,
     volume: AtomicU8,
     input_frames: AtomicUsize,
+    #[cfg(feature = "audit-monitor")]
+    recording_offset: AtomicU64,
 }
 
 impl Control {
@@ -194,6 +196,8 @@ pub(crate) struct Feed {
     format: Format,
     route: ChannelRoute,
     tx: Option<Producer<Frame>>,
+    #[cfg(feature = "audit-monitor")]
+    sent: u64,
 }
 
 impl Drop for Feed {
@@ -237,6 +241,10 @@ impl Feed {
             }
         }
         if !samples.is_empty() {
+            #[cfg(feature = "audit-monitor")]
+            {
+                self.sent += (samples.len() / channels) as u64;
+            }
             self.control.written.store(now, Ordering::Relaxed);
         }
     }
@@ -395,6 +403,8 @@ fn pair(format: Format, route: ChannelRoute) -> (Feed, Output) {
         checked: AtomicU64::new(0),
         volume: AtomicU8::new(START_PERCENT),
         input_frames: AtomicUsize::new(0),
+        #[cfg(feature = "audit-monitor")]
+        recording_offset: AtomicU64::new(u64::MAX),
     });
     (
         Feed {
@@ -402,6 +412,8 @@ fn pair(format: Format, route: ChannelRoute) -> (Feed, Output) {
             format,
             route,
             tx: Some(tx),
+            #[cfg(feature = "audit-monitor")]
+            sent: 0,
         },
         Output {
             control,
@@ -419,78 +431,10 @@ pub struct Monitor {
     worker: Option<thread::JoinHandle<Result<(), &'static str>>>,
 }
 
-/// The generated desk exercises the actual headphone queue and renderer
-/// without selecting any device or producing audible output.
 #[cfg(feature = "audit-monitor")]
-pub struct MonitorAudit {
-    control: Arc<Control>,
-    worker: Option<thread::JoinHandle<(u64, u64, bool)>>,
-}
-
+mod audit;
 #[cfg(feature = "audit-monitor")]
-impl MonitorAudit {
-    pub(crate) fn start(
-        format: Format,
-        route: ChannelRoute,
-        attach: impl FnOnce(Feed) -> Result<(), &'static str>,
-    ) -> Result<Self, &'static str> {
-        if format.rate != 48000 || format.channels != 2 {
-            return Err(STALE);
-        }
-        let (feed, mut output) = pair(format, route);
-        let control = feed.control.clone();
-        attach(feed)?;
-        let worker = thread::Builder::new()
-            .name("Silent monitor check".into())
-            .spawn(move || {
-                let mut next = Instant::now();
-                let mut stereo = false;
-                let mut played = 0;
-                let mut underruns = 0;
-                output.control.enable();
-                while !output.control.stopped() {
-                    let now = output.control.clock();
-                    output.control.checked.store(now, Ordering::Relaxed);
-                    let mut block = [0.0f32; 960];
-                    output.render(&mut block, now);
-                    if !output.buffering {
-                        played += 480;
-                        stereo |= block
-                            .chunks_exact(2)
-                            .any(|pair| pair[0] != 0. && pair[1] != 0. && pair[0] != pair[1]);
-                    } else if played > 0 {
-                        if underruns < 480 * 12 {
-                            println!("Monitor rebuffering at {now} ms, {} frames available, last input {} ms ago",
-                                output.rx.slots(), now.saturating_sub(output.control.written.load(Ordering::Relaxed)));
-                        }
-                        underruns += 480;
-                    }
-                    next += Duration::from_millis(10);
-                    thread::sleep(next.saturating_duration_since(Instant::now()));
-                }
-                (played, underruns, stereo)
-            })
-            .map_err(|_| OPEN)?;
-        Ok(Self {
-            control,
-            worker: Some(worker),
-        })
-    }
-
-    pub fn finish(mut self) -> Result<(u64, u64, bool), &'static str> {
-        let stopped = self.control.stopped();
-        self.control.stop();
-        let counts = self.worker.take().unwrap().join().map_err(|_| STALE)?;
-        if stopped { Err(STALE) } else { Ok(counts) }
-    }
-}
-
-#[cfg(feature = "audit-monitor")]
-impl Drop for MonitorAudit {
-    fn drop(&mut self) {
-        self.control.stop();
-    }
-}
+pub use audit::{MonitorAudit, MonitorReport};
 
 impl Monitor {
     /// Call only after explicit operator selection and confirmation.

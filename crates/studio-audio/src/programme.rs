@@ -491,6 +491,10 @@ impl Mixer {
         let fault = mix.tracks.blend(self.state.format(), out, &self.extra);
         self.state.audience_error |= fault;
         if let Some(feed) = &mut self.phones {
+            #[cfg(feature = "audit-monitor")]
+            if recording {
+                feed.mark_recording();
+            }
             feed.push(self.state.format(), mix.route, out);
         }
         if recording {
