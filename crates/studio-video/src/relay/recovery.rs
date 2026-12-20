@@ -187,14 +187,30 @@ impl Link<'_> {
         for (time, packet) in stream.take_sound() {
             held.push(time, packet);
         }
-        let released = stream.handover().is_ok();
+        let mut released = stream.handover().is_ok();
         drop(stream);
-        let mut music = self.reconnect_inner(released, &mut held, true)?;
-        let first = held.sound.front().ok_or(INTERRUPTED)?.0;
-        while let Some((ms, packet)) = held.pop() {
-            music.push_until(ms - first, packet, deadline)?;
+        let mut previous = None;
+        loop {
+            let mut music =
+                self.reconnect_inner(std::mem::take(&mut released), &mut held, Some(deadline))?;
+            if let Some((origin, tail)) = previous.take() {
+                held.reclaim(origin, music.missing_sound(tail));
+            }
+            let first = held.sound.front().ok_or(INTERRUPTED)?.0;
+            while let Some((ms, packet)) = held.pop() {
+                if let Err(e) = music.push_until(ms - first, packet, deadline) {
+                    if !retryable(e) || Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    held.reclaim(first, music.take_sound());
+                    previous = Some((first, music.take_tail()));
+                    break;
+                }
+            }
+            if previous.is_none() {
+                return music.finish_until(deadline);
+            }
         }
-        music.finish_until(deadline)
     }
 
     fn opening(&self, held: &mut Backlog, anchor: Option<u64>) -> Result<Option<Opening>> {
@@ -269,14 +285,14 @@ impl Link<'_> {
 
     #[cfg(test)]
     fn reconnect(&mut self, preserve: bool, held: &mut Backlog) -> Result<Broadcast> {
-        self.reconnect_inner(preserve, held, false)
+        self.reconnect_inner(preserve, held, None)
     }
 
     fn reconnect_inner(
         &mut self,
         mut preserve: bool,
         held: &mut Backlog,
-        mut allow_end: bool,
+        closing: Option<Instant>,
     ) -> Result<Broadcast> {
         self.healthy = None;
         let delays = retry_delays(self.queue.rescue_audio);
@@ -284,7 +300,7 @@ impl Link<'_> {
             let &delay = delays.get(self.attempts as usize).ok_or(EXHAUSTED)?;
             self.attempts += 1;
             let released = std::mem::take(&mut preserve);
-            let flush_end = std::mem::take(&mut allow_end);
+            let flush_end = closing.is_some();
             // A quick first reconnect can keep video. After a failed
             // attempt, use the opted-in AAC track to drain the outage.
             self.audio_only |= self.queue.rescue_audio && self.attempts > 1;
@@ -307,7 +323,8 @@ impl Link<'_> {
             }
             let due = Instant::now() + Duration::from_millis(wait);
             loop {
-                if (!flush_end && self.queue.ended.load(Relaxed))
+                if closing.is_some_and(|until| Instant::now() >= until)
+                    || (!flush_end && self.queue.ended.load(Relaxed))
                     || self.progress.read().finished()
                     || self.progress.read() == StreamStatus::Stopping
                 {
@@ -335,10 +352,9 @@ impl Link<'_> {
                         self.collect(held)?;
                     }
                     self.queue.shed.store(false, Relaxed);
-                    self.queue.discarding.store(
-                        self.audio_only || (self.queue.rescue_audio && held.exceeds_hold()),
-                        Relaxed,
-                    );
+                    self.queue
+                        .discarding
+                        .store(self.audio_only || self.queue.rescue_audio, Relaxed);
                     return Ok(stream);
                 }
                 Err(e) if retryable(e) => continue,
@@ -685,16 +701,13 @@ pub(super) fn publish(
         if switch || restore {
             link.attempts = 0;
         }
-        let mut flush_end = ended && link.audio_only && !progress.ending();
+
         loop {
             if !link.audio_only && fallback && held.exceeds_hold() {
                 link.audio_only = true;
             }
-            stream = link.reconnect_inner(
-                std::mem::take(&mut released),
-                &mut held,
-                std::mem::take(&mut flush_end),
-            )?;
+            let closing = budget.limit(ended, Instant::now());
+            stream = link.reconnect_inner(std::mem::take(&mut released), &mut held, closing)?;
             if fallback && !ended {
                 ended = collect_available(&rx, queue, &mut held);
             }
@@ -703,12 +716,27 @@ pub(super) fn publish(
             }
             epoch = Epoch::default();
             let mut failed = false;
+            let mut split = false;
             let quick = !link.audio_only && fallback;
             if quick {
                 let opening = if ended || held.exceeds_hold() {
                     None
                 } else {
-                    link.opening(&mut held, next_audio)?
+                    queue.discarding.store(false, Relaxed);
+                    match link.opening(&mut held, next_audio) {
+                        // End may race the first pair of camera frames.
+                        // The producer posts it only after its last sample.
+                        Err(INTERRUPTED)
+                            if queue.ended.load(Relaxed)
+                                && !progress.ending()
+                                && !progress.read().finished()
+                                && progress.read() != StreamStatus::Stopping =>
+                        {
+                            ended = true;
+                            None
+                        }
+                        result => result?,
+                    }
                 };
                 let Some(opening) = opening else {
                     // A new manual request is needed to try restoring again.
@@ -716,11 +744,10 @@ pub(super) fn publish(
                     // A/V restart. Use the next audio-only attempt instead.
                     ended |= link.prepare_handover(&mut held);
                     if ended && held.sound.is_empty() {
-                        return Err(INTERRUPTED);
+                        return stream.finish_unused_restore();
                     }
                     if ended {
                         link.audio_only = true;
-                        flush_end = !progress.ending();
                     }
                     released = stream.handover().is_ok();
                     drop(stream);
@@ -733,7 +760,7 @@ pub(super) fn publish(
             if link.audio_only || quick {
                 // Keep the original spacing. Drain at network speed without
                 // time-stretching, re-encoding or re-sending ambiguous bytes.
-                let mut complete = ended;
+
                 let opening_deadline = Instant::now() + studio_stream::DRAIN_TIMEOUT;
                 while let Some((time, packet)) = held.pop() {
                     let origin = *epoch.origin.get_or_insert(time);
@@ -744,7 +771,7 @@ pub(super) fn publish(
                     // collect new arrivals between writes. Give the whole
                     // held batch one drain budget, not one per packet.
                     let closing = budget.limit(
-                        complete || progress.ending() || queue.ended.load(Relaxed),
+                        ended || progress.ending() || queue.ended.load(Relaxed),
                         Instant::now(),
                     );
                     let pushed = match (quick, closing) {
@@ -766,19 +793,22 @@ pub(super) fn publish(
                     queue.sent.fetch_max(time, Relaxed);
                     // On a throttled audio-only connection keep admitting new
                     // sound into the same bounded queue during catch-up.
-                    if link.audio_only && !complete {
-                        complete = collect_available(&rx, queue, &mut held);
-                        if held.has_break_after(time) {
+                    if link.audio_only {
+                        if !ended {
+                            ended = collect_available(&rx, queue, &mut held);
+                        }
+                        if held.has_break_after(time) && !progress.ending() {
                             // Catch-up was slower than capture. The next
                             // retained packet starts a new clock. Keep the
                             // remaining contiguous tail for the next socket.
                             released = stream.handover().is_ok();
+                            split = true;
                             failed = true;
                             break;
                         }
                     }
                 }
-                if complete && !failed {
+                if ended && !failed {
                     return budget.finish(stream);
                 }
             } else {
@@ -792,7 +822,9 @@ pub(super) fn publish(
                     .origin
                     .ok_or("No timestamp for the first recovered packet.")?;
                 held.reclaim(origin, stream.take_sound());
-                uncertain = Some((origin, stream.take_tail()));
+                // The next connection must not prepend samples from the
+                // previous side of a known gap. They no longer form a tail.
+                uncertain = (!split).then(|| (origin, stream.take_tail()));
             }
             drop(stream);
         }

@@ -78,6 +78,9 @@ struct MockRtmp {
 
 impl MockRtmp {
     fn start(gate: Option<PublishGate>) -> Self {
+        Self::with_disconnect(gate, None)
+    }
+    fn with_disconnect(gate: Option<PublishGate>, break_before_accept: Option<usize>) -> Self {
         use sapflow_rtmp::{Connection, Event};
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -151,6 +154,10 @@ impl MockRtmp {
                     guard.push(MockConn::default());
                     idx
                 };
+                if break_before_accept == Some(index) {
+                    drop(socket);
+                    continue;
+                }
                 let conn_gate = pending_gate.take_if(|g| g.conn_index == index);
                 let slot = shared.clone();
                 workers.push(thread::spawn(move || {
@@ -1044,6 +1051,156 @@ fn end_before_opening_or_during_authorisation_keeps_every_unoffered_unit() {
                 .flat_map(|peer| peer.audio.iter().map(|(_, b)| b[0]))
                 .collect::<Vec<_>>(),
             (0..count as u8).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn final_music_survives_a_failed_first_rescue_connection() {
+    for count in [27u64, 120] {
+        let mock = MockRtmp::with_disconnect(None, Some(1));
+        let dir = TestDir::new("end-first-retry");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        for i in 0..count {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        owner.end();
+        drop(owner);
+        wait_until(Instant::now() + Duration::from_secs(7), || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.read(), StreamStatus::Sent, "{count} packets");
+        assert_eq!(conns.len(), 3);
+        assert!(conns[0].finished && conns[2].finished);
+        assert_eq!(
+            conns[2].audio.iter().map(|(_, b)| b[0]).collect::<Vec<_>>(),
+            (0..count as u8).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn one_picture_cannot_confirm_a_playable_stream() {
+    let mock = MockRtmp::start(None);
+    let progress = Progress::default();
+    let mut socket =
+        Broadcast::open(mock.server(true), Some(AacRate::Hz48000), progress.clone()).unwrap();
+    socket
+        .push(
+            0,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    socket.push(0, Packet::Sound(vec![1])).unwrap();
+    assert!(socket.unstarted_music());
+    assert_eq!(progress.read(), StreamStatus::Starting);
+    assert!(socket.finish().is_err());
+}
+
+#[test]
+fn a_deadline_preserves_the_unit_that_triggered_a_final_drain() {
+    let mock = MockRtmp::start(None);
+    let progress = Progress::default();
+    let mut socket =
+        Broadcast::open(mock.server(true), Some(AacRate::Hz48000), progress.clone()).unwrap();
+    socket
+        .push(
+            0,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    socket
+        .push(
+            33,
+            Packet::Picture {
+                avcc: None,
+                data: vec![4],
+            },
+        )
+        .unwrap();
+    for i in 0..42u64 {
+        socket
+            .push(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    progress.end_take();
+    assert!(
+        socket
+            .push_closing(42 * 1024 / 48, Packet::Sound(vec![42]), Instant::now())
+            .is_err()
+    );
+    assert_eq!(socket.take_sound().len(), 41);
+}
+
+#[test]
+fn empty_or_short_audio_tail_when_a_restore_finishes_opening() {
+    for count in [0, 4] {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (arrived_tx, arrived_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let mock = MockRtmp::start(Some(PublishGate {
+            conn_index: 2,
+            arrived: arrived_tx,
+            release: release_rx,
+        }));
+        let dir = TestDir::new("restore-eof");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        let mut next_i = 0u64;
+        while next_i < 105 {
+            owner
+                .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+                .unwrap();
+            next_i += 1;
+        }
+        wait_until(deadline, || {
+            progress.read() == StreamStatus::AudioOnly
+                && owner.queue.sent.load(Relaxed) >= 104 * 1024 / 48
+        });
+        let last_ms = activate_restore(&mut owner, &progress, &mut next_i, deadline);
+        owner
+            .offer(
+                last_ms + 40,
+                Packet::Picture {
+                    avcc: Some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for _ in 0..count {
+            owner
+                .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+                .unwrap();
+            next_i += 1;
+        }
+        owner.end();
+        drop(owner);
+        release_tx.send(()).unwrap();
+        wait_until(deadline, || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.read(), StreamStatus::Sent);
+        assert_eq!(conns.len(), if count == 0 { 3 } else { 4 });
+        assert!(conns.iter().all(|c| c.finished));
+        assert_eq!(
+            conns
+                .iter()
+                .flat_map(|c| c.audio.iter().map(|(_, b)| b[0]))
+                .collect::<Vec<_>>(),
+            (0..next_i as u8).collect::<Vec<_>>()
         );
     }
 }

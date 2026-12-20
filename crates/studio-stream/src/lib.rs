@@ -942,7 +942,11 @@ impl Broadcast {
         {
             self.picture_ended = true;
             self.pending.queues[0].clear();
-            self.drain(true, deadline.min(Instant::now() + DRAIN_TIMEOUT))?;
+            // For an AAC-triggered drain, push_until must first take
+            // ownership. A failed wire must leave it in take_sound().
+            if matches!(packet, Packet::Picture { .. }) {
+                return self.drain(true, deadline.min(Instant::now() + DRAIN_TIMEOUT));
+            }
         }
         if self.picture_ended && matches!(packet, Packet::Picture { .. }) {
             return Ok(());
@@ -983,7 +987,9 @@ impl Broadcast {
                 self.wire.tail.remember(ms, data);
             }
             result?;
-            if self.receiver.is_none() {
+            if self.receiver.is_none()
+                && (self.audio_only || !self.pending.audio || self.pending.initial_pictures >= 2)
+            {
                 self.progress.set(if self.audio_only {
                     Status::AudioOnly
                 } else {
@@ -1071,13 +1077,31 @@ impl Broadcast {
         Ok(())
     }
 
+    /// A restore can complete its handshake after the very last AAC
+    /// unit was sent on the previous connection. Close that unused
+    /// publication, requiring the peer to release it before reporting Sent.
+    pub fn finish_unused_restore(mut self) -> Result<()> {
+        if self.receiver.is_some()
+            || self.pending.latest != [None, None]
+            || !matches!(self.progress.read(), Status::Reconnecting { .. })
+        {
+            return Err(MEDIA);
+        }
+        self.handover()?;
+        self.progress.set(Status::Sent);
+        Ok(())
+    }
+
     pub fn finish(self) -> Result<()> {
-        self.finish_until(Instant::now() + DRAIN_TIMEOUT)
+        self.finish_until(Instant::now() + DRAIN_TIMEOUT * 2)
     }
 
     pub fn finish_until(mut self, until: Instant) -> Result<()> {
         // The camera can stop before the microphone. Finish the accepted
         // AAC tail and the RTMP stream before reporting the sync fault.
+        if self.unstarted_music() {
+            return Err(MEDIA);
+        }
         let out_of_sync = match self.pending.latest {
             [None, Some(_)] if self.audio_only => false,
             [Some(v), a] if !self.audio_only => {
@@ -1092,7 +1116,10 @@ impl Broadcast {
         self.wire.socket.close();
         drop(self.wire);
         let done = match self.receiver {
-            Some(handle) => Status::Saved(rehearsal::saved(handle, deadline)?),
+            Some(handle) => Status::Saved(rehearsal::saved(
+                handle,
+                until.min(Instant::now() + DRAIN_TIMEOUT),
+            )?),
             None => Status::Sent,
         };
         if out_of_sync || self.picture_ended {

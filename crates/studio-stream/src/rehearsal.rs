@@ -72,16 +72,37 @@ fn pair() -> io::Result<(TcpStream, TcpStream)> {
     Ok((client, server))
 }
 
+// A timed-out filesystem syscall may outlive its UI session. Bound
+// the number of workers even if an operator retries on a wedged disk.
+static WRITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct WriterPermit;
+impl WriterPermit {
+    fn acquire() -> Result<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        WRITERS
+            .fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1))
+            .map(|_| Self)
+            .map_err(|_| "Private stream copies are still closing. Check storage.")
+    }
+}
+impl Drop for WriterPermit {
+    fn drop(&mut self) {
+        WRITERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(super) fn start(
     path: PathBuf,
     progress: Progress,
     audio: bool,
 ) -> Result<(TcpStream, Receiver)> {
+    let permit = WriterPermit::acquire()?;
     let (client, server) =
         pair().map_err(|_| "Could not start the private receiver. Try another take.")?;
     let receiver = thread::Builder::new()
         .name("Sapflow receiver".into())
         .spawn(move || {
+            let _permit = permit;
             let result = receive(server, path, &progress, audio);
             if let Err(reason) = result {
                 progress.fail(reason);
