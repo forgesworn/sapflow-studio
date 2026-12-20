@@ -507,6 +507,17 @@ fn deliberate_handover_waits_for_release_but_has_a_deadline() {
 }
 
 #[test]
+fn a_duplicate_or_reversed_camera_time_requests_a_music_handover() {
+    let mut ordered = queues(true);
+    ordered.push(10, picture(true)).unwrap();
+    ordered.push(50, picture(false)).unwrap();
+    for time in [0, 49, 50] {
+        assert!(ordered.picture_starved(time, &picture(false)));
+    }
+    assert!(!ordered.picture_starved(51, &picture(false)));
+}
+
+#[test]
 fn a_restored_camera_burst_requests_sound_only_before_queue_exhaustion() {
     let mut ordered = queues(true);
     for i in 0..48 {
@@ -1000,6 +1011,8 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
         (false, "blocked seal"),
         (false, "spent legacy"),
         (true, "spent media"),
+        (true, "spent stop"),
+        (true, "spent pump"),
     ] {
         let epoch1 = 0x11u128;
         let (release, wait_for_verdict) = std::sync::mpsc::sync_channel(1);
@@ -1037,6 +1050,19 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
                                 ready_rx.recv_timeout(TIMEOUT).unwrap();
                                 let mut shutdown = vec![];
                                 let writer = sapflow_rtmp::chunk::ChunkWriter::default();
+                                if path == "failed write" {
+                                    writer.write(
+                                        &mut shutdown,
+                                        3,
+                                        20,
+                                        1,
+                                        0,
+                                        &sf1_status(
+                                            "NetStream.Publish.Notify",
+                                            Some("Control before shutdown."),
+                                        ),
+                                    );
+                                }
                                 // Exceed one 16 KiB read buffer and one TLS record before the receipt.
                                 for i in 1u32..=1500 {
                                     // A peer cannot acknowledge more bytes than it
@@ -1117,7 +1143,23 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
                 assert_eq!(live.wire.verify_close(Ok(()), until), Err(CONNECTION));
                 assert_eq!(live.wire.tail.terminal(), Some(false));
             }
-            "spent media" => {
+            "spent media" | "spent stop" => {
+                let writes = live.wire.socket.writes;
+                let next = Packet::Sound(vec![15]);
+                let result = if path == "spent media" {
+                    live.push_until(105, next, Instant::now())
+                } else {
+                    live.pending.push(105, next).unwrap();
+                    live.finish_live(Instant::now())
+                };
+                assert_eq!(result, Err(SLOW));
+                assert_eq!(live.wire.socket.writes, writes);
+                assert_eq!(live.wire.tail.terminal(), Some(false));
+                let held = live.take_sound();
+                assert_eq!(held.len(), 1);
+                assert_eq!(held[0].0, 105);
+            }
+            "spent pump" => {
                 let writes = live.wire.socket.writes;
                 assert_eq!(live.wire.pump_until(false, Instant::now()), Err(SLOW));
                 assert_eq!(live.wire.tail.terminal(), Some(false));
@@ -1132,8 +1174,8 @@ fn rtmps_graceful_shutdown_preserves_receipt_and_recovers_on_new_epoch() {
             }
             "failed write" => {
                 transport::test_tls::fail_writes(&mut live.wire.socket);
-                live.wire.publisher.finish().unwrap();
-                assert_eq!(live.wire.pump(false), Err(CONNECTION));
+                assert_eq!(live.push(105, Packet::Sound(vec![15])), Err(CONNECTION));
+                assert_eq!(live.take_sound().len(), 1);
                 assert_eq!(live.wire.tail.terminal(), Some(false));
             }
             _ => {

@@ -428,6 +428,10 @@ impl Transport {
         self.read_more
     }
 
+    pub(super) fn failed_write(&self) -> bool {
+        self.write_failed
+    }
+
     pub(super) fn flushed(&self) -> bool {
         self.tls
             .as_ref()
@@ -503,7 +507,16 @@ pub(super) mod test_tls {
     }
 
     pub(crate) fn fail_writes(transport: &mut Transport) {
-        transport.write_failed = true;
+        // Let an actual write fail with controls buffered. The ordinary
+        // media pump must recognise this even before TLS runs out of
+        // readable records. No payload can reach the peer.
+        transport
+            .socket
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        assert_eq!(transport.write(&[0]).unwrap(), 1);
+        transport.service_step(true).unwrap();
+        assert!(transport.failed_write());
     }
 
     #[derive(Debug)]

@@ -591,14 +591,24 @@ impl Wire {
 
     fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
         let result = self.drive(opening, deadline);
-        if !opening
-            && matches!(result, Err(CONNECTION | SLOW))
-            && self.opening.is_some()
-            && !self.tail.stopped()
-        {
+        if !opening && let Err(reason) = result {
+            self.harvest_failure(reason);
+        }
+        result
+    }
+
+    fn harvest_failure(&mut self, reason: &'static str) {
+        if retryable(reason) && self.opening.is_some() && !self.tail.stopped() {
             // Harvest proof even if the final TLS write failed or never
             // flushed. Only verify_close may resolve a delivery verdict.
             let _ = self.drain_release();
+        }
+    }
+
+    fn finish_publisher(&mut self) -> Result<()> {
+        let result = self.publisher.finish().map_err(protocol);
+        if let Err(reason) = result {
+            self.harvest_failure(reason);
         }
         result
     }
@@ -628,6 +638,12 @@ impl Wire {
                 self.socket.service()
             };
             service?;
+            // During opening, let a queued refusal explain a failed
+            // write. Once admitted, give the final receipt priority over
+            // any unrelated publisher control traffic.
+            if !opening && self.socket.failed_write() {
+                return Err(CONNECTION);
+            }
             if sealing {
                 if !self.socket.flushed() {
                     thread::sleep(Duration::from_millis(2));
@@ -761,7 +777,7 @@ impl Ordered {
                 // Switch to the sound path before a fast camera fills
                 // the remaining queue and aborts the whole stream.
                 self.queues[0].len() >= TRACK_LIMIT
-                    || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 1000)
+                    || self.latest[0].is_some_and(|last| ms <= last || ms - last >= 1000)
             }
         }
     }
@@ -1073,7 +1089,15 @@ impl Broadcast {
         while let Some((ms, packet)) = self.pending.pop(flush) {
             // A rustls buffer accepting plaintext is not a TCP write.
             let before = self.wire.socket.writes;
-            let result = self.send_packet(ms as u32, &packet, deadline);
+            let result = match self.queue_packet(ms as u32, &packet, deadline) {
+                Ok(()) => self.wire.pump_until(false, deadline),
+                Err(reason) => {
+                    // The batch deadline can expire between two packets.
+                    // No pump ran, but the peer can already have replied.
+                    self.wire.harvest_failure(reason);
+                    Err(reason)
+                }
+            };
             let accepted = self.wire.socket.writes != before;
             if result.is_err() && !accepted {
                 self.pending.retain_unwritten(ms, packet, accepted);
@@ -1096,7 +1120,7 @@ impl Broadcast {
 
     // A read or service error can precede the first write. Keep ownership
     // until then. Even a partial successful write makes delivery ambiguous.
-    fn send_packet(&mut self, ms: u32, packet: &Packet, deadline: Instant) -> Result<()> {
+    fn queue_packet(&mut self, ms: u32, packet: &Packet, deadline: Instant) -> Result<()> {
         if Instant::now() >= deadline {
             return Err(SLOW);
         }
@@ -1121,7 +1145,7 @@ impl Broadcast {
             }
             Packet::Sound(data) => p.send_aac(ms, data).map_err(protocol)?,
         }
-        self.wire.pump_until(false, deadline)
+        Ok(())
     }
 
     pub fn take_tail(&mut self) -> Tail {
@@ -1166,7 +1190,7 @@ impl Broadcast {
         // one budget. A full send buffer must not cost a media timeout.
         let deadline = Instant::now() + Duration::from_millis(450);
         let deadline = deadline.min(closing.unwrap_or(deadline));
-        self.wire.publisher.finish().map_err(protocol)?;
+        self.wire.finish_publisher()?;
         let release = self
             .wire
             .pump_until(false, deadline)
@@ -1253,7 +1277,7 @@ impl Broadcast {
         };
         let deadline = until.min(Instant::now() + DRAIN_TIMEOUT);
         self.drain(true, deadline)?;
-        self.wire.publisher.finish().map_err(protocol)?;
+        self.wire.finish_publisher()?;
         let close = self.wire.pump_until(false, deadline);
         self.wire.verify_close(close, deadline)?;
         self.wire.socket.close();
