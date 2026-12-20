@@ -1027,11 +1027,21 @@ mod tests {
                 .flatten()
                 .find(|e| e.path().extension().is_some_and(|ext| ext == "mp4"))
             {
-                break fs::read(entry.path()).unwrap();
+                // The file exists from the first fragment, even during
+                // reconnect grace. Sapflow rewrites its version 1 mvhd
+                // duration from zero only after writing the final part.
+                let bytes = fs::read(entry.path()).unwrap();
+                if let Some(header) = bytes.windows(36).find(|w| w.starts_with(b"mvhd\x01"))
+                    && header[28..36] != [0; 8]
+                {
+                    assert_eq!(header[24..28], 1000u32.to_be_bytes());
+                    assert_eq!(header[28..36], 3840u64.to_be_bytes());
+                    break bytes;
+                }
             }
             assert!(
                 Instant::now() < deadline,
-                "receiver did not close the recording"
+                "receiver did not finalise the recording header"
             );
             thread::sleep(Duration::from_millis(20));
         };
