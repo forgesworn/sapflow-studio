@@ -15,6 +15,7 @@ pub use measurement::Measurements;
 mod phase;
 pub use phase::{MonoConfidence, PhaseConfidence};
 mod preroll;
+pub mod programme;
 pub use preroll::PreRoll;
 mod routing;
 pub use routing::ChannelRoute;
@@ -376,7 +377,9 @@ fn run_input(
                 }
                 for frame in &input.extra {
                     for (peak, x) in track_peaks.iter_mut().zip(frame) {
-                        *peak = peak.max(x.abs());
+                        if x.is_finite() {
+                            *peak = peak.max(x.abs());
+                        }
                     }
                 }
             }
@@ -397,10 +400,7 @@ fn run_input(
             if let Some(active) = &mut take {
                 // Measure backlog before queuing the current block. A large
                 // incoming block on its own does not mean the drive is slow.
-                let protect = tracks.active() && {
-                    let drive = active.progress.drive();
-                    drive.low_seconds.is_some() || drive.pending_ms >= 1000
-                };
+                let protect = tracks.active() && active.progress.drive().protect_master();
                 if let Err(e) =
                     active
                         .spool
@@ -585,7 +585,7 @@ fn run_input(
     drop(headphones);
     drop(input);
     if let Some(mut active) = take {
-        active.writers.close();
+        active.writers.close(result.is_ok());
         if let Err(e) = active
             .spool
             .drain_on_stop(&mut active.queue, &active.progress, |queued| {
@@ -658,9 +658,9 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
         let prod_running = running.clone();
         let producer = std::thread::spawn(move || {
-            // Every channel carries a distinct steady level; Ch 7 & 8 are opposite polarity.
+            // Ch 7 & 8 carry a changing signal with opposite polarity.
             let frame = [0.1f32, 0.2, 0.3, 0.3, 0.4, 0.0, 0.5, -0.5];
-            let block: Vec<f32> = frame.into_iter().cycle().take(160 * 8).collect();
+            let block = [frame, frame.map(|v| -v)].concat().repeat(80);
             while prod_running.load(Ordering::Relaxed) {
                 source.push_f32(&block);
                 std::thread::sleep(Duration::from_millis(10));
@@ -727,14 +727,14 @@ mod tests {
             .collect();
         std::fs::remove_dir_all(dir).unwrap();
 
-        // Every frame in the WAV (including pre-roll) must come from Ch 7 (+0.5) & Ch 8 (-0.5).
+        // Every stereo cycle, including pre-roll, must be from Ch 7 & 8.
         assert_eq!(wav.len(), 60 + end.frames as usize * 6);
-        let mut expected_frame = Vec::new();
-        pcm24(&[0.5, -0.5], &mut expected_frame);
+        let mut expected = Vec::new();
+        pcm24(&[0.5, -0.5, -0.5, 0.5], &mut expected);
         assert!(
             wav[60..]
-                .chunks_exact(6)
-                .all(|frame| frame == expected_frame.as_slice())
+                .iter()
+                .eq(expected.iter().cycle().take(wav.len() - 60))
         );
         assert_eq!(log.len(), 3);
         assert_eq!(log[0]["input_channels"], 8);

@@ -1,6 +1,7 @@
 //! Measure the input before encoding or gain changes. No samples are retained.
 //! Camera snapshots include this value by copy on both sides of the Mac ABI.
 use crate::Format;
+use crate::phase::{ACTIVE_RMS, AcPower, window_frames};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -22,9 +23,14 @@ pub struct Soundcheck {
     pub peaks: [i64; 2],
     energy: [f64; 3],
     in_window: u64,
-    history: [u64; 4],
-    active_channels: u64,
+    history: [u32; 4],
+    sums: [f64; 2],
+    active_channels: u32,
+    dc_history: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<Soundcheck>() == 96);
+const SECOND: u32 = (1 << 10) - 1;
 
 impl Soundcheck {
     /// Analyse one interleaved block and return its two instantaneous peaks.
@@ -38,7 +44,10 @@ impl Soundcheck {
             return None;
         }
         let stereo = format.channels == 2;
-        let window = u64::from(format.rate) / 10;
+        let rate = u64::from(format.rate);
+        let start = (self.frames - self.in_window) % rate;
+        let mut index = (10 * start).div_ceil(rate) as usize;
+        let mut window = window_frames(format.rate, index);
         let mut peaks = [0.0f32; 2];
         while let Some(left) = samples.next() {
             let right = if stereo { samples.next()? } else { 0. };
@@ -48,6 +57,8 @@ impl Soundcheck {
             peaks[0] = peaks[0].max(left.abs());
             peaks[1] = peaks[1].max(right.abs());
             let (l, r) = (f64::from(left), f64::from(right));
+            self.sums[0] += l;
+            self.sums[1] += r;
             self.energy[0] += l * l;
             self.energy[1] += r * r;
             self.energy[2] += l * r;
@@ -55,6 +66,8 @@ impl Soundcheck {
             self.in_window += 1;
             if self.in_window == window {
                 self.window();
+                index = (index + 1) % 10;
+                window = window_frames(format.rate, index);
             }
         }
         let block = peaks.map(|v| (v.min(1.) * 32768.) as i64);
@@ -67,19 +80,31 @@ impl Soundcheck {
     fn window(&mut self) {
         // About -48 dBFS RMS. Judge sustained sound in 100 ms windows so
         // a single click cannot pass the check. Keep two seconds of flags.
-        let threshold = 0.004f64.powi(2) * self.in_window as f64;
-        let [l, r, cross] = self.energy;
-        let both = l >= threshold && r >= threshold;
-        // L-R or L+R at least 30 dB below the combined channel power.
+        let n = self.in_window as f64;
+        let threshold = ACTIVE_RMS.powi(2) * n;
+        let ac = AcPower::new(self.in_window, self.sums, self.energy);
+        let both = ac.left >= threshold && ac.right >= threshold;
         let flags = [
-            l >= threshold,
-            r >= threshold,
-            both && l + r - 2. * cross <= (l + r) * 0.001,
-            both && l + r + 2. * cross <= (l + r) * 0.001,
+            ac.left >= threshold,
+            ac.right >= threshold,
+            both && ac.matched(),
+            both && ac.cancelling(),
         ];
         for (history, flag) in self.history.iter_mut().zip(flags) {
-            *history = ((*history << 1) | u64::from(flag)) & ((1 << 20) - 1);
+            *history = ((*history << 1) | u32::from(flag)) & ((1 << 20) - 1);
         }
+        // A stuck input can be hot on the raw peak meter while sounding
+        // silent. Require a large offset and little movement on the same
+        // channel for a full second. Keep ten flags per channel.
+        let mut dc = 0;
+        for (channel, energy) in [ac.left, ac.right].into_iter().enumerate() {
+            let mean = self.sums[channel] / n;
+            if mean.abs() >= 0.1 && energy <= mean * mean * n * 0.01 {
+                dc |= 1 << (10 * channel);
+            }
+        }
+        const KEEP_NINE: u32 = SECOND >> 1;
+        self.dc_history = ((self.dc_history & (KEEP_NINE | (KEEP_NINE << 10))) << 1) | dc;
         // Retain evidence of music through a quiet ending. A lone
         // transient on either side does not qualify that channel.
         for (i, flags) in self.history[..2].iter().enumerate() {
@@ -89,6 +114,12 @@ impl Soundcheck {
         }
         self.in_window = 0;
         self.energy = [0.; 3];
+        self.sums = [0.; 2];
+    }
+
+    /// The same selected input appears stuck well away from silence.
+    pub fn dc_offset(&self) -> bool {
+        self.dc_history & SECOND == SECOND || self.dc_history >> 10 == SECOND
     }
 
     /// Each selected channel carried sustained sound at some point.
@@ -103,8 +134,8 @@ impl Soundcheck {
     pub fn signal(&self, format: Format) -> Signal {
         use Signal::*;
         let [left, right, matched, cancelling] = self.history;
-        let active = |bits: u64| bits.count_ones() >= 3;
-        let persistent = |bits: u64| bits & 1023 == 1023;
+        let active = |bits: u32| bits.count_ones() >= 3;
+        let persistent = |bits: u32| bits & SECOND == SECOND;
         match (active(left), active(right)) {
             (true, true) if persistent(cancelling) => Cancelling,
             (true, true) if persistent(matched) => Matched,
@@ -130,10 +161,10 @@ mod tests {
     #[test]
     fn checks_routing_in_sample_time_across_uneven_blocks() {
         let mut check = Soundcheck::default();
-        let mut feed = |l, r, n| {
+        let mut feed = |l: f32, r: f32, n| {
             for _ in 0..n {
                 check
-                    .observe(STEREO, [l, r].into_iter().cycle().take(2 * 751))
+                    .observe(STEREO, [l, r, -l, -r].into_iter().cycle().take(2 * 751))
                     .unwrap();
             }
             check.signal(STEREO)
@@ -174,11 +205,11 @@ mod tests {
         let mut check = Soundcheck::default();
         check.observe(STEREO, [0., 0.5].into_iter()).unwrap();
         check
-            .observe(STEREO, [0.1, 0.].into_iter().cycle().take(96000))
+            .observe(STEREO, [0.1, 0., -0.1, 0.].into_iter().cycle().take(96000))
             .unwrap();
         assert!(!check.heard_all(STEREO));
         check
-            .observe(STEREO, [0., 0.1].into_iter().cycle().take(96000))
+            .observe(STEREO, [0., 0.1, 0., -0.1].into_iter().cycle().take(96000))
             .unwrap();
         check
             .observe(STEREO, std::iter::repeat_n(0., 192000))
@@ -195,10 +226,62 @@ mod tests {
         };
         let mut check = Soundcheck::default();
         check
-            .observe(format, std::iter::repeat_n(0.125, 44100))
+            .observe(format, [0.125, -0.125].into_iter().cycle().take(44100))
             .unwrap();
         assert_eq!(check.signal(format), Mono);
         assert!(check.heard_all(format));
         assert_eq!(check.peaks, [4096, 0]);
+    }
+
+    #[test]
+    fn hot_dc_does_not_pass_a_rehearsal_or_erase_a_peak() {
+        let format = Format {
+            rate: 44107,
+            channels: 2,
+        };
+        for pair in [[0.9, 0.0], [0.0, -0.9], [0.9, -0.9]] {
+            let mut check = Soundcheck::default();
+            check
+                .observe(format, pair.into_iter().cycle().take(44106 * 2))
+                .unwrap();
+            assert!(!check.dc_offset());
+            check.observe(format, pair.into_iter()).unwrap();
+            assert!(check.dc_offset());
+            assert_eq!(check.in_window, 0);
+            assert_eq!(check.signal(format), Quiet);
+            assert!(!check.heard_all(format));
+            assert_eq!(check.peaks.into_iter().max(), Some(29491));
+            check
+                .observe(
+                    format,
+                    [0.2, -0.2, -0.2, 0.2].into_iter().cycle().take(44107 * 2),
+                )
+                .unwrap();
+            assert!(!check.dc_offset());
+            assert!(check.heard_all(format));
+            assert_eq!(check.signal(format), Cancelling);
+        }
+    }
+
+    #[test]
+    fn phase_is_measured_on_the_changing_signal_and_checks_actual_mono_loss() {
+        for (left, right, expected) in [
+            (0.2, -0.2, Cancelling),
+            (0.2, 0.2, Matched),
+            (0.2, -0.01, Both),
+        ] {
+            let mut check = Soundcheck::default();
+            check
+                .observe(
+                    STEREO,
+                    [0.45 + left, 0.35 + right, 0.45 - left, 0.35 - right]
+                        .into_iter()
+                        .cycle()
+                        .take(96000),
+                )
+                .unwrap();
+            assert_eq!(check.signal(STEREO), expected);
+            assert!(check.heard_all(STEREO));
+        }
     }
 }

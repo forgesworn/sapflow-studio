@@ -1,6 +1,7 @@
 //! Estimates from the 24-bit samples accepted by one WAV writer. No device
 //! access, retained audio blocks or changes to the recording signal.
 use crate::Format;
+use crate::phase::AcPower;
 use std::f64::consts::PI;
 
 /// Live values update every 100 ms of written audio. A missing reading means
@@ -12,7 +13,7 @@ pub struct Measurements {
     pub momentary_lufs: Option<f32>,
     /// K-weighted, over the latest complete three seconds.
     pub short_term_lufs: Option<f32>,
-    /// From the beginning of this take, gated in 0.1 LU bins.
+    /// From the beginning of this take, gated in 0.01 LU bins.
     pub integrated_lufs: Option<f32>,
     /// Highest estimated peak in either channel, interpolated at four times
     /// the source rate. The last few frames are flushed when recording ends.
@@ -158,50 +159,75 @@ impl Window {
     }
 
     fn stereo(&self) -> (Option<f32>, bool) {
-        let n = self.weighted.count as f64;
-        let variance = |i: usize| (self.squares[i] - self.sum[i].powi(2) / n) / n;
-        let (l, r) = (variance(0), variance(1));
-        if l < 1e-6 || r < 1e-6 {
+        let ac = AcPower::new(
+            self.weighted.count,
+            self.sum,
+            [self.squares[0], self.squares[1], self.product],
+        );
+        let threshold = 1e-6 * self.weighted.count as f64;
+        if ac.left < threshold || ac.right < threshold {
             return (None, false);
         }
-        let cross = (self.product - self.sum[0] * self.sum[1] / n) / n;
-        let correlation = (cross / (l * r).sqrt()).clamp(-1., 1.);
-        // Compare the mean channel power with the power of (L+R)/2. A
-        // strongly panned pair can have correlation -1 with little loss.
-        let mono_ratio = 0.5 + cross / (l + r);
-        (Some(correlation as f32), mono_ratio <= 0.25)
+        (Some(ac.correlation() as f32), ac.cancelling())
     }
 }
 
 // Absolute gate at -70 LUFS and relative gate 10 LU below the surviving
 // mean. Binning the boundary keeps memory and work independent of duration.
-const BINS: usize = 901;
+const BINS_PER_LU: usize = 100;
+const BINS: usize = 90 * BINS_PER_LU + 1;
 struct Gate {
     total: Power,
-    bins: [Power; BINS],
+    bins: Box<[Power]>,
 }
 
 impl Gate {
+    fn new() -> Self {
+        // Fixed storage on the WAV worker, allocated once per writer.
+        Self {
+            total: Power::default(),
+            bins: vec![Power::default(); BINS].into_boxed_slice(),
+        }
+    }
+
+    fn bucket(level: f32) -> usize {
+        (((level + 70.) * BINS_PER_LU as f32) as usize).min(BINS - 1)
+    }
+
     fn add(&mut self, window: Power) -> Option<f32> {
         if let Some(level) = window.lufs()
             && level >= -70.
         {
-            let bucket = ((level + 70.) * 10.) as usize;
+            let bucket = Self::bucket(level);
             let block = Power {
                 sum: window.sum / window.count as f64,
                 count: 1,
             };
-            self.bins[bucket.min(BINS - 1)].merge(block);
+            self.bins[bucket].merge(block);
             self.total.merge(block);
         }
-        let threshold = self.total.lufs()? - 10.;
-        let first = ((threshold + 70.) * 10.).round() as usize;
+        let first = Self::bucket(self.total.lufs()? - 10.);
         let mut kept = Power::default();
-        for &bin in &self.bins[first.min(BINS - 1)..] {
+        // Never round the gate past a sustained tone. Only the bin that
+        // straddles it is approximate. Compare that bin's actual mean
+        // power to one tenth of the absolute-gated mean.
+        let boundary = self.bins[first];
+        let threshold = self.total.sum / self.total.count as f64 * 0.1;
+        if boundary.sum >= threshold * boundary.count as f64 {
+            kept.merge(boundary);
+        }
+        for &bin in &self.bins[first + 1..] {
             kept.merge(bin);
         }
         kept.lufs()
     }
+}
+
+// Match the WAV writer's clipping and quantisation, including float-to-
+// integer conversion for non-finite device samples.
+fn pcm_sample(sample: f32) -> f64 {
+    let pcm = (sample * 8388608.).round().clamp(-8388608., 8388607.) as i32;
+    f64::from(pcm) / 8388608.
 }
 
 pub(crate) struct Meter {
@@ -232,10 +258,7 @@ impl Meter {
             windows: 0,
             current: Window::default(),
             recent: [Window::default(); 30],
-            gate: Gate {
-                total: Power::default(),
-                bins: [Power::default(); BINS],
-            },
+            gate: Gate::new(),
             risk: 0,
             readings: Measurements::default(),
         }
@@ -250,10 +273,7 @@ impl Meter {
         for frame in samples.chunks_exact(channels) {
             let mut left = 0.;
             for (i, &sample) in frame.iter().enumerate() {
-                // Match the WAV writer's clipping and quantisation, including
-                // float-to-integer conversion for non-finite device samples.
-                let pcm = (sample * 8388608.).round().clamp(-8388608., 8388607.) as i32;
-                let x = f64::from(pcm) / 8388608.;
+                let x = pcm_sample(sample);
                 let channel = &mut self.channels[i];
                 self.peak = self.peak.max(channel.peak(x, &self.kernel));
                 self.current.weighted.sum += channel.energy(x);
@@ -368,10 +388,7 @@ mod tests {
 
     #[test]
     fn gate_excludes_quiet_material_and_timing_does_not_drift() {
-        let mut gate = Gate {
-            total: Power::default(),
-            bins: [Power::default(); BINS],
-        };
+        let mut gate = Gate::new();
         let block = |db: f64| Power {
             sum: 10_f64.powf((db + 0.691) / 10.),
             count: 1,
@@ -388,6 +405,76 @@ mod tests {
         assert_eq!(meter.windows, 9);
         assert!(meter.observe(&[0.]));
         assert_eq!(meter.windows, 10);
+    }
+
+    #[test]
+    fn relative_gate_checks_the_energy_of_the_boundary_bin() {
+        let power = |db: f64| 10_f64.powf((db + 0.691) / 10.);
+        for quiet in [-30.02, -30.06, -30.042, -30.046] {
+            let mut gate = Gate::new();
+            // Include levels either side of the gate in the *same*
+            // 0.01 LU interval as the boundary at -30.044 LUFS.
+            let loud = 101. * power(-20.044) - 100. * power(quiet);
+            let block = Power {
+                sum: loud,
+                count: 1,
+            };
+            for _ in 0..100 {
+                gate.add(Power {
+                    sum: power(quiet),
+                    count: 1,
+                });
+            }
+            let expected = if quiet > -30.044 {
+                -20.044
+            } else {
+                block.lufs().unwrap()
+            };
+            near(gate.add(block), expected);
+        }
+    }
+
+    #[test]
+    fn packed_24_bit_samples_and_meter_agree_to_the_last_bit() {
+        let rate = 48000;
+        let mut signal: Vec<f32> = (0..rate)
+            .map(|i| (0.125 * (2. * PI * 997. * f64::from(i) / f64::from(rate)).sin()) as f32)
+            .collect();
+        let mut bytes = Vec::new();
+        crate::pcm24(&signal, &mut bytes);
+        let decode = |b: &[u8]| f64::from(i32::from_le_bytes([0, b[0], b[1], b[2]])) / 2147483648.;
+        let mut noise = 0.;
+        for (sample, b) in signal.iter().zip(bytes.chunks_exact(3)) {
+            let error = decode(b) - f64::from(*sample);
+            assert!(error.abs() <= 0.5 / 8388608.);
+            noise += error * error;
+        }
+        let rms_db = 10. * (noise / f64::from(rate)).log10();
+        println!("997 Hz at 1/8 scale, rounded PCM24 error {rms_db:.3} dBFS RMS");
+        assert!((-150. ..-148.).contains(&rms_db));
+        signal.extend([
+            1.,
+            -1.,
+            1.2,
+            -1.2,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ]);
+        crate::pcm24(&signal, &mut bytes);
+        let packed: Vec<f32> = bytes.chunks_exact(3).map(|b| decode(b) as f32).collect();
+        assert!(
+            signal
+                .iter()
+                .zip(&packed)
+                .all(|(&input, &output)| pcm_sample(input) == f64::from(output))
+        );
+        let meter = |samples: &[f32]| {
+            let mut m = Meter::new(Format { rate, channels: 1 });
+            m.observe(samples);
+            m.finish()
+        };
+        assert_eq!(meter(&signal), meter(&packed));
     }
 
     #[test]
@@ -423,3 +510,6 @@ mod tests {
         assert!(final_reading.integrated_lufs.is_none());
     }
 }
+
+#[cfg(test)]
+mod reference_tests;

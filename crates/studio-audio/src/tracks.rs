@@ -3,7 +3,7 @@
 //! sound captured before the user pressed Record.
 use crate::{ChannelRoute, Format, WavWriter};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -112,13 +112,7 @@ impl Stem {
         let worker = thread::Builder::new()
             .name(format!("Studio dry {channel}"))
             .spawn(move || {
-                let mut builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(&dir)?;
+                crate::take::private_directory().create(&dir)?;
                 let mut wav = WavWriter::new(&dir, Format { rate, channels: 1 })?;
                 for block in rx {
                     wav.write(&block)?;
@@ -200,13 +194,22 @@ impl Writers {
             .count()
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self, clean: bool) {
         for stem in &mut self.stems {
+            stem.failed |= !clean;
             stem.tx = None;
         }
     }
 
-    pub fn finish(mut self, mic_fault: bool) -> TrackStatus {
+    pub fn finish(self, mic_fault: bool) -> TrackStatus {
+        self.finish_with_private_audio(mic_fault, None)
+    }
+
+    pub fn finish_with_private_audio(
+        mut self,
+        mic_fault: bool,
+        private: Option<(u64, bool)>,
+    ) -> TrackStatus {
         let mut status = TrackStatus::default();
         if !self.tracks.active() {
             return status;
@@ -229,7 +232,7 @@ impl Writers {
                 "frames": frames, "complete": complete
             }));
         }
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "format": "studio-tracks-v1", "sample_rate": self.rate,
             "main_channels": self.route.channels_vec(),
             "audience": self.tracks.audience.map(|mic| serde_json::json!({
@@ -238,6 +241,12 @@ impl Writers {
             })),
             "dry_tracks": files, "dry_backup": false, "pre_roll_frames": 0
         });
+        if let Some((frames, complete)) = private {
+            report["private_pre_roll"] = serde_json::json!({
+                "folder": "Pre-roll", "expected_frames": frames, "complete": complete,
+                "stereo_mix_only": true, "backup": false
+            });
+        }
         status.report_failed = crate::take::new_file(&self.dir.join("Channels.json"))
             .and_then(|mut out| {
                 serde_json::to_writer_pretty(&mut out, &report)?;
@@ -252,7 +261,10 @@ impl Writers {
 mod tests {
     use super::*;
     use crate::{CheckOptions, Input, PreRoll, Session, Status, pcm24};
-    use std::time::{Duration, Instant};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
 
     const ROUTE: ChannelRoute = ChannelRoute::Pair { left: 1, right: 2 };
     const MIX: Tracks = Tracks {
@@ -415,7 +427,7 @@ mod tests {
         writers.push(&[[0.25; 5]; 8], false);
         writers.push(&[[0., f32::NAN, 0.25, 0.25, 0.]; 16], false);
         writers.push(&[[0.25; 5]; 8], false);
-        writers.close();
+        writers.close(true);
         let status = writers.finish(false);
         assert_eq!(status.failed, 2);
         assert_eq!(status.saved, 2);
@@ -431,6 +443,28 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_take_keeps_every_accepted_dry_frame_without_claiming_completion() {
+        let dir = Scratch::new();
+        let mut writers = Writers::start(&dir.0, ROUTE, MIX, 8000);
+        writers.push(&[[0.25; 5]; 113], false);
+        writers.close(false);
+        let result = writers.finish(false);
+        assert_eq!(result.failed, STEMS);
+        assert_eq!(result.saved, 0);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join("Channels.json")).unwrap()).unwrap();
+        for (i, channel) in MIX.dry.into_iter().enumerate() {
+            let track = &report["dry_tracks"][i];
+            assert_eq!(track["frames"], 113);
+            assert_eq!(track["complete"], false);
+            let wav = fs::read(dir.0.join(Stem::name(channel)).join("Audio-001.wav")).unwrap();
+            assert_eq!(wav.len(), 60 + 113 * 3 + 1);
+            assert!(wav[60..399].chunks_exact(3).all(|s| s == [0, 0, 32]));
+            assert_eq!(wav[399], 0);
+        }
+    }
+
+    #[test]
     fn pressure_or_an_oversized_block_stops_every_dry_file_at_the_prefix() {
         for pressure in [true, false] {
             let dir = Scratch::new();
@@ -439,7 +473,7 @@ mod tests {
             writers.push(&vec![[0.5; 5]; if pressure { 8 } else { 16_001 }], pressure);
             writers.push(&[[0.75; 5]; 8], false);
             assert_eq!(writers.failed(), STEMS);
-            writers.close();
+            writers.close(true);
             assert_eq!(writers.finish(false).failed, STEMS);
             for channel in MIX.dry {
                 let path = dir.0.join(Stem::name(channel)).join("Audio-001.wav");

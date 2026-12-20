@@ -184,6 +184,29 @@ impl PreRollBuffer {
         }
     }
 
+    pub(crate) fn save_local(
+        self,
+        dir: &std::path::Path,
+        protect: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<()> {
+        crate::take::private_directory().create(dir)?;
+        let mut wav = crate::WavWriter::new(dir, self.format)?;
+        let mut skip = self.front_offset * usize::from(self.format.channels);
+        for (index, block) in self.chunks.into_iter().enumerate() {
+            // One second per block. Let live writers run between blocks
+            // and retire the preview if their queues start to fill.
+            if index > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if protect.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            wav.write_preview(&block[skip..])?;
+            skip = 0;
+        }
+        wav.finish()
+    }
+
     /// Move all buffered pre-roll audio into a take spool and release the ring.
     pub fn take_spool(&mut self) -> (TakeSpool, u64) {
         let total = self.frames;

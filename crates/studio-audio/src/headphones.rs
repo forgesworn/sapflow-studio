@@ -1,5 +1,7 @@
-//! Opt-in monitor for the independent recorder. Only the selected live
+//! Opt-in monitor for the recorder and video programme. Only the selected live
 //! channels enter this queue. A failed output cannot stop or delay a WAV.
+mod drift;
+
 use crate::{ChannelRoute, Command, Format, Session, Source, Status};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, DeviceId, DeviceType, FromSample, InterfaceType, SampleFormat, SizedSample};
@@ -7,7 +9,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -139,6 +141,7 @@ struct Control {
     played: AtomicU64,
     checked: AtomicU64,
     volume: AtomicU8,
+    input_frames: AtomicUsize,
 }
 
 impl Control {
@@ -177,6 +180,7 @@ impl Control {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Frame {
     at: u64,
     pair: [f32; 2],
@@ -216,6 +220,11 @@ impl Feed {
             self.control.stop();
             return;
         }
+        if !samples.is_empty() {
+            self.control
+                .input_frames
+                .store(samples.len() / channels, Ordering::Relaxed);
+        }
         for input in samples.chunks_exact(channels) {
             let pair = [input[0], input[channels - 1]];
             if !pair.iter().all(|x| x.is_finite()) || tx.push(Frame { at: now, pair }).is_err() {
@@ -235,6 +244,7 @@ struct Output {
     rate: usize,
     buffering: bool,
     gain: f32,
+    playback: drift::Playback,
 }
 
 impl Output {
@@ -250,8 +260,31 @@ impl Output {
             self.control.stop();
             return;
         }
+        if out.is_empty() {
+            return;
+        }
         let available = self.rx.slots();
-        if available < out.len() / 2 || (self.buffering && available < self.rate / 32) {
+        let frames = out.len() / 2;
+        if self.buffering {
+            if self
+                .rx
+                .peek()
+                .is_ok_and(|frame| now.saturating_sub(frame.at) > STALE_MS)
+            {
+                self.control.stop();
+                return;
+            }
+            // One input burst, one output block and 8 ms of headroom.
+            // Keep the normal 31 ms startup on small callbacks. Large
+            // batches can still overrun the fixed 150 ms safety buffer.
+            let packet = self.control.input_frames.load(Ordering::Relaxed);
+            let start = (packet + frames + self.rate * 8 / 1000)
+                .clamp(self.rate / 32, self.rate * 80 / 1000);
+            if available < start {
+                return;
+            }
+        }
+        if !self.playback.ready(self.rate, frames, available) {
             self.buffering = true;
             self.gain = 0.;
             return;
@@ -260,16 +293,12 @@ impl Output {
         let target = f32::from(self.control.volume.load(Ordering::Relaxed)) * 0.01;
         let step = 25. / self.rate as f32;
         for pair in out.chunks_exact_mut(2) {
-            let Ok(frame) = self.rx.pop() else {
+            let Some(samples) = self.playback.next(&mut self.rx, now) else {
                 self.control.stop();
                 break;
             };
-            if now.saturating_sub(frame.at) > STALE_MS {
-                self.control.stop();
-                break;
-            }
             self.gain += (target - self.gain).clamp(-step, step);
-            for (sample, x) in pair.iter_mut().zip(frame.pair) {
+            for (sample, x) in pair.iter_mut().zip(samples) {
                 *sample = T::from_sample(x.clamp(-1., 1.) * self.gain);
             }
         }
@@ -360,6 +389,7 @@ fn pair(format: Format, route: ChannelRoute) -> (Feed, Output) {
         played: AtomicU64::new(0),
         checked: AtomicU64::new(0),
         volume: AtomicU8::new(START_PERCENT),
+        input_frames: AtomicUsize::new(0),
     });
     (
         Feed {
@@ -374,6 +404,7 @@ fn pair(format: Format, route: ChannelRoute) -> (Feed, Output) {
             rate,
             buffering: true,
             gain: 0.,
+            playback: drift::Playback::new(),
         },
     )
 }
@@ -392,12 +423,26 @@ impl Monitor {
         if !fresh(session, &status) || endpoint.rate != format.rate {
             return Err(STALE);
         }
+        Self::open(format, route, endpoint, |feed| {
+            session
+                .commands
+                .try_send(Command::Headphones(feed))
+                .map_err(|_| STALE)
+        })
+    }
+
+    pub(crate) fn open(
+        format: Format,
+        route: ChannelRoute,
+        endpoint: Endpoint,
+        attach: impl FnOnce(Feed) -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
+        if endpoint.rate != format.rate {
+            return Err(STALE);
+        }
         let (feed, output) = pair(format, route);
         let control = feed.control.clone();
-        session
-            .commands
-            .try_send(Command::Headphones(feed))
-            .map_err(|_| STALE)?;
+        attach(feed)?;
         let worker = thread::Builder::new()
             .name("Studio headphones".into())
             .spawn(move || output.run(endpoint))
@@ -415,7 +460,11 @@ impl Monitor {
     }
 
     pub fn poll(&mut self, session: &Session, status: &Status) -> Result<bool, &'static str> {
-        if !fresh(session, status) {
+        self.poll_input(fresh(session, status))
+    }
+
+    pub fn poll_input(&mut self, fresh: bool) -> Result<bool, &'static str> {
+        if !fresh {
             self.control.stop();
         }
         if self
@@ -510,7 +559,9 @@ mod tests {
         assert_eq!(out, [0.; 256]);
         assert_eq!(output.rx.slots(), 0);
         feed.control.enable();
-        feed.push(FORMAT, ROUTE, &[0.5, -2.].repeat(512));
+        for _ in 0..4 {
+            feed.push(FORMAT, ROUTE, &[0.5, -2.].repeat(128));
+        }
         output.render(&mut out, 1);
         assert!(out[0] > 0. && out[0] < 0.015);
         assert_eq!(out[254..], [0.015, -0.03]);
@@ -534,7 +585,14 @@ mod tests {
         let mut out = [7_i16; 512];
         feed.push(format, route, &[0.5; 256]);
         output.render(&mut out, 1);
-        assert!(out.chunks_exact(2).all(|p| p[0] == p[1] && p[0] > 0));
+        assert_eq!(out, [0; 512], "allow for the next large input burst");
+        for _ in 0..2 {
+            feed.push(format, route, &[0.5; 256]);
+        }
+        for _ in 0..2 {
+            output.render(&mut out, 1);
+            assert!(out.chunks_exact(2).all(|p| p[0] == p[1] && p[0] > 0));
+        }
         output.render(&mut out, 1);
         assert_eq!(out, [0; 512]);
         assert!(!feed.control.stopped());

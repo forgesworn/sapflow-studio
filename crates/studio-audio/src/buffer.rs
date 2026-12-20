@@ -148,8 +148,10 @@ impl State {
             .load(Relaxed)
             .saturating_sub(self.written.load(Relaxed));
         let low = self.low.load(Relaxed);
+        let overflow = self.overflow.load(Relaxed);
         Drive {
-            overflow: self.overflow.load(Relaxed),
+            overflow,
+            failed: overflow || self.result.get().is_some_and(Result::is_err),
             pending_ms: if self.result.get().is_some() {
                 0
             } else {
@@ -255,7 +257,13 @@ impl WavQueue {
             .as_mut()
             .is_some_and(|b| b.tx.is_some() && b.offer(samples.clone()).is_ok());
         match self.offer(samples) {
-            Err(_) if second => Ok(Drive::default()),
+            // Do not spend the failed drive's remaining bandwidth on dry
+            // channels. Its pressure must never retire a healthy backup.
+            Err(_) if second => Ok(Drive {
+                failed: true,
+                low_seconds: self.state.drive(u64::from(self.format.rate)).low_seconds,
+                ..Drive::default()
+            }),
             result => result,
         }
     }
@@ -330,6 +338,16 @@ fn write(
     let mut stalled = false;
     let mut published = Alerts::default();
     let mut meter = Meter::new(format);
+    let disk_error = |e: io::Error| {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ) {
+            // A write can exhaust a volume between free-space probes.
+            state.low.store(0, Relaxed);
+        }
+        DISK
+    };
     for item in rx {
         match item {
             Item::Samples(samples) => {
@@ -340,7 +358,7 @@ fn write(
                 if take.wav.total >= 2 * rate && fixture == Some("failed") {
                     return Err(DISK);
                 }
-                take.wav.write(&samples).map_err(|_| DISK)?;
+                take.wav.write(&samples).map_err(disk_error)?;
                 let frames = take.wav.total;
                 state.written.store(frames, Relaxed);
                 if meter.observe(&samples)
@@ -367,14 +385,14 @@ fn write(
             Item::Cue(title, scene, obs_ms) => {
                 // A failed WAV checkpoint can leave the file cursor in the
                 // header. Only a separate cue-log error is safe to ignore.
-                take.cue(&title, &scene, obs_ms).map_err(|_| DISK)?;
+                take.cue(&title, &scene, obs_ms).map_err(disk_error)?;
             }
         }
     }
     let overflow = state.overflow.load(Relaxed);
     let clean = state.clean.load(Relaxed) && !overflow;
     take.finish(!clean || take.wav.total == 0)
-        .map_err(|_| DISK)?;
+        .map_err(disk_error)?;
     state.cue_error.fetch_or(take.log_error, Relaxed);
     *state.alerts.lock().unwrap() = take.wav.alerts();
     *state.measurements.lock().unwrap() = meter.finish();
@@ -581,3 +599,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod disk_tests;

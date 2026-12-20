@@ -206,3 +206,30 @@ fn a_failed_cue_log_keeps_the_wav_and_a_failed_checkpoint_stops_it() {
     assert!(take.cue("Second", "Test", None).is_err());
     assert_eq!(read_size(&fs::read(&path).unwrap()), 12);
 }
+
+#[test]
+fn torn_size_fields_and_partial_writes_prevent_all_retries_on_the_damaged_file() {
+    for header in [false, true] {
+        let mut fixture = TestTake::new(2);
+        let wav = &mut fixture.0.wav;
+        let path = wav.dir.join("Audio-001.wav");
+        wav.write(&[0.25, -0.5]).unwrap();
+        wav.inject(DiskFault::FullAfter(2));
+        let error = if header {
+            wav.checkpoint()
+        } else {
+            wav.write(&[-0.5, 0.25])
+        };
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        let before = fs::read(&path).unwrap();
+        assert!(wav.write(&[0.75, 0.75]).is_err());
+        assert!(wav.checkpoint().is_err());
+        assert!(wav.finish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let copy = wav.dir.join("Copy.wav");
+        recover(&path, &copy).unwrap();
+        let bytes = fs::read(copy).unwrap();
+        assert_eq!(read_size(&bytes), 6);
+        assert_eq!(bytes[60..], [0, 0, 32, 0, 0, 192]);
+    }
+}
