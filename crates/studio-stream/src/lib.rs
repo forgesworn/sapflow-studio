@@ -464,8 +464,7 @@ impl Wire {
     // publication. Wait for FIN or its terminal receipt, including any
     // already decrypted bytes. A timeout is a transport failure and pays
     // the usual retry delay. Only a receipt can attest media delivery.
-    fn wait_for_release(&mut self, budget: Duration) -> Result<()> {
-        let deadline = Instant::now() + budget;
+    fn wait_for_release(&mut self, deadline: Instant) -> Result<()> {
         let mut buf = [0; 16384];
         while Instant::now() < deadline {
             self.progress.check()?;
@@ -500,7 +499,10 @@ impl Wire {
     // Service acknowledgement windows and deadlines even when the peer stops
     // reading. Bound both retained wire bytes and time outside the publisher.
     fn pump(&mut self, opening: bool) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_millis(3000);
+        self.pump_until(opening, Instant::now() + Duration::from_millis(3000))
+    }
+
+    fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
         let mut buf = [0; 16384];
         let mut bytes = Vec::new();
         let mut offset = 0;
@@ -833,9 +835,14 @@ impl Broadcast {
         if self.receiver.is_some() || !self.pending.queues[1].is_empty() {
             return Err(MEDIA);
         }
+        // Writing deleteStream competes with the closing receipt for
+        // one budget. A full send buffer must not cost a media timeout.
+        let deadline = Instant::now() + Duration::from_millis(450);
         self.wire.publisher.finish().map_err(protocol)?;
-        self.wire.pump(false)?;
-        let release = self.wire.wait_for_release(Duration::from_millis(450));
+        let release = self
+            .wire
+            .pump_until(false, deadline)
+            .and_then(|()| self.wire.wait_for_release(deadline));
         self.wire.socket.close();
         release
     }

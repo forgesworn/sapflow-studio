@@ -252,7 +252,7 @@ enum {
 }
 
 - (void)dealloc {
-    [self endVideo];
+    [self endVideo:NO];
     if (_pool)
         CVPixelBufferPoolRelease(_pool);
     [self close:NO];
@@ -457,9 +457,11 @@ enum {
 
 // Only external streams get a second encoder. Its target follows network
 // pressure, while the primary movie and both audio encoders stay independent.
-- (void)endVideo {
+- (void)endVideo:(BOOL)flush {
     if (_video) {
-        if (_videoOps->complete(_videoCtx, _video) && !(_adaptive && _hasAudio))
+        // Never wait for missing callbacks from a retired generation
+        // on the queue that also carries the live PCM.
+        if (flush && _videoOps->complete(_videoCtx, _video) && !(_adaptive && _hasAudio))
             atomic_store(&_failed, true);
         _videoOps->invalidate(_videoCtx, _video);
         _videoOps->release(_videoCtx, _video);
@@ -587,7 +589,7 @@ enum {
     uint64_t state = atomic_load(&_videoState);
     if (state & 1) {
         if (!CMTIME_IS_NUMERIC(_retryVideo)) {
-            [self endVideo];
+            [self endVideo:NO];
             _retryVideo = CMTimeAdd(pts, CMTimeMake(2, 1));
         }
         if (CMTimeCompare(pts, _retryVideo) < 0) {
@@ -738,7 +740,7 @@ enum {
         return;
     if (!clean)
         atomic_store(&_failed, true);
-    [self endVideo];
+    [self endVideo:clean && !atomic_load(&_failed) && !(atomic_load(&_videoState) & 1)];
     atomic_store(&_finished, true);
     dispatch_async(_queue, ^{
         if (self->_owner) {
@@ -1218,7 +1220,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
             }
         }
 
-        // Subtest C: 8 dropped VT callbacks + failed complete must reset _inFlight in endVideo.
+        // Subtest C: Never flush eight lost callbacks whilst retiring a stuck encoder.
         {
             SFTestSinkState *sink = [[SFTestSinkState alloc] init];
             SFFakeVideoState *video = [[SFFakeVideoState alloc] init];
@@ -1265,6 +1267,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
                 duration:CMTimeMake(1, 30)
                   origin:kCMTimeZero];
             if (relay.inFlightForTest != 0 || video.releaseCount != 1 ||
+                video.completeCount != 0 || video.invalidateCount != 1 ||
                 !relay.videoInterruptedForTest || !relay.hasOwnerForTest) {
                 CVPixelBufferRelease(pixel);
                 return 11;
@@ -1278,7 +1281,8 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
                   origin:kCMTimeZero];
             [relay finish:YES];
             [relay drainQueueForTest];
-            if (sink.videoCount != 1 || !video.lastForcedKeyframe || relay.inFlightForTest != 0 ||
+            if (sink.videoCount != 1 || !video.lastForcedKeyframe || video.completeCount != 1 ||
+                relay.inFlightForTest != 0 ||
                 sink.endCount != 1 || !sink.endComplete) {
                 CVPixelBufferRelease(pixel);
                 return 12;

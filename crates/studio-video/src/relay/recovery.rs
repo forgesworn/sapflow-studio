@@ -151,6 +151,13 @@ impl Link<'_> {
         }
     }
 
+    // Reserve capacity before attempting even the last write on the
+    // old socket. Keep queued sound in order behind the interleaver.
+    fn prepare_handover(&self, held: &mut Backlog) -> Result<()> {
+        self.queue.discarding.store(true, Relaxed);
+        self.collect(held)
+    }
+
     fn opening(&self, held: &mut Backlog, anchor: Option<u64>) -> Result<Option<Opening>> {
         self.queue.keyframe.store(true, Relaxed);
         let start = Instant::now();
@@ -428,7 +435,12 @@ pub(super) fn publish(
                 held.push(ms, packet);
             }
         }
-        let mut released = (switch || restore) && stream.handover().is_ok();
+        let mut released = if switch || restore {
+            link.prepare_handover(&mut held)?;
+            stream.handover().is_ok()
+        } else {
+            false
+        };
         let mut uncertain = fallback.then(|| (base, stream.take_tail()));
         drop(stream);
         link.audio_only = !restore
@@ -660,6 +672,69 @@ mod tests {
         held.push(1002, Packet::Sound(vec![3]));
         assert_eq!(held.bytes, 1);
         assert_eq!(held.sound[0], (1002, vec![3]));
+    }
+
+    #[test]
+    fn congested_handover_reserves_the_queue_for_sound_before_the_last_write() {
+        let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+        let queue = Arc::new(Queue {
+            rescue_audio: true,
+            ..Queue::default()
+        });
+        let mut owner = Owner {
+            secondary: None,
+            tx,
+            queue: queue.clone(),
+            video: VideoBudget::default(),
+            newest: 0,
+            rate: Arc::default(),
+        };
+        let picture = || Packet::Picture {
+            avcc: None,
+            data: vec![7],
+        };
+        for i in 0..PICTURE_LIMIT {
+            owner.offer(i as u64, picture()).unwrap();
+        }
+        for i in PICTURE_LIMIT..MEDIA_SLOTS {
+            owner.offer(i as u64 * 21, Packet::Sound(vec![3])).unwrap();
+        }
+        assert_eq!(queue.samples.load(Relaxed), MEDIA_SLOTS);
+        let progress = Progress::default();
+        let link = Link {
+            dest: Destination::Local(LocalServer::new(1, "test").unwrap()),
+            audio: Some(AacRate::Hz48000),
+            progress: &progress,
+            queue: &queue,
+            rx: &rx,
+            audio_only: false,
+            attempts: 0,
+            healthy: None,
+        };
+        let mut held = Backlog::default();
+        held.push((PICTURE_LIMIT - 1) as u64 * 21, Packet::Sound(vec![2]));
+        link.prepare_handover(&mut held).unwrap();
+        assert_eq!(queue.bytes.load(Relaxed), 0);
+        for i in MEDIA_SLOTS..MEDIA_SLOTS + 24 {
+            owner.offer(i as u64 * 21, picture()).unwrap();
+            owner.offer(i as u64 * 21, Packet::Sound(vec![4])).unwrap();
+        }
+        assert_eq!(queue.samples.load(Relaxed), 24);
+        link.collect(&mut held).unwrap();
+        assert_eq!(held.sound.len(), MEDIA_SLOTS - PICTURE_LIMIT + 25);
+        for (i, (ms, bytes)) in held.sound.iter().enumerate() {
+            assert_eq!(*ms, (PICTURE_LIMIT - 1 + i) as u64 * 21);
+            assert_eq!(
+                bytes[0],
+                if i == 0 {
+                    2
+                } else if i <= MEDIA_SLOTS - PICTURE_LIMIT {
+                    3
+                } else {
+                    4
+                }
+            );
+        }
     }
 
     #[test]

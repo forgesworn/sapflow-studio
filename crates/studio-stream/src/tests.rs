@@ -376,6 +376,9 @@ fn deliberate_handover_waits_for_release_but_has_a_deadline() {
         )
         .unwrap();
         stream.push(0, sound()).unwrap();
+        // A spent write deadline cannot receive a fresh release budget.
+        assert_eq!(stream.wire.pump_until(false, Instant::now()), Err(SLOW));
+        assert_eq!(stream.wire.wait_for_release(Instant::now()), Err(SLOW));
         if release {
             stream.handover().unwrap();
             rx.try_recv()
