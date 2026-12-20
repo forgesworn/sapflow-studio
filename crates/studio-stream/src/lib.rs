@@ -47,6 +47,8 @@ pub fn retryable(reason: &str) -> bool {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// One budget for a release of the interleaver, including all its packets.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A private self-test creates its own matched sockets and received copy.
 /// A separate server must be selected explicitly. Remote output requires TLS.
@@ -138,6 +140,7 @@ pub struct Delivery {
 #[derive(Default)]
 struct Activity {
     delivery: Delivery,
+    reporting: usize,
     secondary: Option<Status>,
     status: Status,
     sent: Option<Instant>,
@@ -183,6 +186,29 @@ impl RestoreBudget {
 
 #[derive(Default, Clone)]
 pub struct Progress(Arc<Mutex<Activity>>);
+
+/// Keep take completion separate from primary network status. A failed
+/// publisher can leave the encoder running for an independent backup.
+#[must_use]
+pub struct DeliveryReport {
+    progress: Progress,
+    complete: bool,
+}
+
+impl DeliveryReport {
+    pub fn complete(mut self) {
+        self.complete = true;
+    }
+}
+
+impl Drop for DeliveryReport {
+    fn drop(&mut self) {
+        let mut state = self.progress.activity();
+        state.delivery.report_failed |= !self.complete;
+        state.reporting -= 1;
+    }
+}
+
 impl Progress {
     fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -236,6 +262,18 @@ impl Progress {
     }
     pub fn report_failed(&self) {
         self.activity().delivery.report_failed = true;
+    }
+    /// Reserve completion before spawning the sole receipt writer. A failed
+    /// spawn or unwind releases the reservation with the warning set.
+    pub fn begin_report(&self) -> DeliveryReport {
+        self.activity().reporting += 1;
+        DeliveryReport {
+            progress: self.clone(),
+            complete: false,
+        }
+    }
+    pub fn report_pending(&self) -> bool {
+        self.activity().reporting != 0
     }
     pub fn expire_audio(&self, ms: u64) {
         let mut state = self.activity();
@@ -384,7 +422,7 @@ impl Wire {
         config.startup_timeout_ms = 2500;
         // A large picture can span several socket writes. Keep its remaining
         // chunks on the same deadline as the socket while video adapts.
-        config.max_output_age_ms = 3000;
+        config.max_output_age_ms = DRAIN_TIMEOUT.as_millis() as u64;
         let mut publisher = Publisher::new(config, 1, 0).map_err(protocol)?;
         publisher
             .declare_tracks(if audio_only {
@@ -499,7 +537,7 @@ impl Wire {
     // Service acknowledgement windows and deadlines even when the peer stops
     // reading. Bound both retained wire bytes and time outside the publisher.
     fn pump(&mut self, opening: bool) -> Result<()> {
-        self.pump_until(opening, Instant::now() + Duration::from_millis(3000))
+        self.pump_until(opening, Instant::now() + DRAIN_TIMEOUT)
     }
 
     fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
@@ -583,12 +621,20 @@ pub enum Packet {
 
 struct Ordered {
     initial_pictures: u8,
+    opening_backlog: usize,
     queues: [VecDeque<(u64, Packet)>; 2],
     latest: [Option<u64>; 2],
     audio: bool,
 }
 
 impl Ordered {
+    // SFMovie can release two seconds of AAC before the first pair of
+    // encoder callbacks. Keep that allowance only until the pictures
+    // catch up. Neither a stalled camera nor later bursts can renew it.
+    fn opening_audio(&self) -> bool {
+        self.initial_pictures as usize + self.queues[0].len() < 2 || self.opening_backlog > 0
+    }
+
     fn retain_unwritten(&mut self, ms: u64, packet: Packet, accepted: bool) {
         if !accepted && matches!(packet, Packet::Sound(_)) {
             self.queues[1].push_front((ms, packet));
@@ -601,6 +647,12 @@ impl Ordered {
     fn picture_starved(&self, ms: u64, packet: &Packet) -> bool {
         self.audio
             && match packet {
+                Packet::Sound(_) if self.opening_audio() => {
+                    self.queues[1].len() >= 104
+                        || self.queues[1]
+                            .front()
+                            .is_some_and(|(first, _)| ms.saturating_sub(*first) >= 2300)
+                }
                 Packet::Sound(_) => {
                     self.queues[1].len() >= 40
                         || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 900)
@@ -637,7 +689,14 @@ impl Ordered {
                 "Stream sound stalled. Check the mixer."
             });
         }
-        if self.queues[track].len() >= 48 {
+        // The extra slots are for the native encoder's bounded AAC
+        // packets only. Leave eight slots between handover and refusal.
+        let limit = if track == 1 && size <= 8192 && self.opening_audio() {
+            112
+        } else {
+            48
+        };
+        if self.queues[track].len() >= limit {
             return Err(if track == 0 {
                 "Stream sound fell behind the video."
             } else {
@@ -669,8 +728,23 @@ impl Ordered {
         };
         if index == 0 && self.initial_pictures < 2 {
             self.initial_pictures += 1;
+            if self.initial_pictures == 2 && self.queues[1].len() >= 40 {
+                self.opening_backlog = self.queues[1].len();
+            }
         }
-        self.queues[index].pop_front()
+        let item = self.queues[index].pop_front();
+        // Even at 44.1 kHz the next sound is then within the usual
+        // 900 ms skew budget (38 * 1024 / 44100 seconds).
+        // At the latest, restore the normal limit when the last
+        // opening packet leaves, even if new music replaced it.
+        if index == 1 && self.opening_backlog > 0 {
+            if self.queues[1].len() < 38 {
+                self.opening_backlog = 0;
+            } else {
+                self.opening_backlog -= 1;
+            }
+        }
+        item
     }
 }
 
@@ -744,6 +818,7 @@ impl Broadcast {
             audio_only,
             pending: Ordered {
                 initial_pictures: 0,
+                opening_backlog: 0,
                 queues: Default::default(),
                 latest: [None; 2],
                 audio: audio.is_some(),
@@ -757,18 +832,28 @@ impl Broadcast {
     }
 
     pub fn push(&mut self, ms: u64, packet: Packet) -> Result<()> {
+        self.push_until(ms, packet, Instant::now() + DRAIN_TIMEOUT)
+    }
+
+    /// A reconnect can release several held samples without going back to
+    /// the producer queue. Share their deadline, keeping every unwritten
+    /// access unit available to take_sound on timeout.
+    pub fn push_until(&mut self, ms: u64, packet: Packet, deadline: Instant) -> Result<()> {
         if self.audio_only && !matches!(packet, Packet::Sound(_)) {
             return Err(MEDIA);
         }
         self.pending.push(ms, packet)?;
-        self.drain(self.audio_only)
+        self.drain(
+            self.audio_only,
+            deadline.min(Instant::now() + DRAIN_TIMEOUT),
+        )
     }
 
-    fn drain(&mut self, flush: bool) -> Result<()> {
+    fn drain(&mut self, flush: bool, deadline: Instant) -> Result<()> {
         while let Some((ms, packet)) = self.pending.pop(flush) {
             // A rustls buffer accepting plaintext is not a TCP write.
             let before = self.wire.socket.writes;
-            let result = self.send_packet(ms as u32, &packet);
+            let result = self.send_packet(ms as u32, &packet, deadline);
             let accepted = self.wire.socket.writes != before;
             if result.is_err() && !accepted {
                 self.pending.retain_unwritten(ms, packet, accepted);
@@ -789,7 +874,10 @@ impl Broadcast {
 
     // A read or service error can precede the first write. Keep ownership
     // until then. Even a partial successful write makes delivery ambiguous.
-    fn send_packet(&mut self, ms: u32, packet: &Packet) -> Result<()> {
+    fn send_packet(&mut self, ms: u32, packet: &Packet, deadline: Instant) -> Result<()> {
+        if Instant::now() >= deadline {
+            return Err(SLOW);
+        }
         let now = self.wire.now();
         let p = &mut self.wire.publisher;
         p.tick(now).map_err(protocol)?;
@@ -808,7 +896,7 @@ impl Broadcast {
             }
             Packet::Sound(data) => p.send_aac(ms, data).map_err(protocol)?,
         }
-        self.wire.pump(false)
+        self.wire.pump_until(false, deadline)
     }
 
     pub fn take_tail(&mut self) -> Tail {
@@ -868,9 +956,10 @@ impl Broadcast {
             }
             _ => return Err(MEDIA),
         };
-        self.drain(true)?;
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        self.drain(true, deadline)?;
         self.wire.publisher.finish().map_err(protocol)?;
-        self.wire.pump(false)?;
+        self.wire.pump_until(false, deadline)?;
         self.wire.socket.close();
         drop(self.wire);
         let done = match self.receiver {

@@ -202,10 +202,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn select_card(
-        &self,
-        card: Option<&crate::SceneCard>,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn select_card(&self, card: Option<&crate::SceneCard>) -> Result<(), &'static str> {
         let mut state = self.snapshot();
         if !state.status.active() || state.status.video_error.is_some() {
             return Err("Could not change the picture. Check the take and try again.");
@@ -283,6 +280,9 @@ impl Session {
         if status.done
             && (self.stream_status().is_some_and(|s| !s.finished())
                 || self.secondary_status().is_some_and(|s| !s.finished())
+                || self
+                    .publisher_progress()
+                    .is_some_and(studio_stream::Progress::report_pending)
                 || self.take.as_ref().is_some_and(Take::saving_cues)
                 || self.mix_status().saving
                 || self.progress().is_some_and(|p| !p.finished()))

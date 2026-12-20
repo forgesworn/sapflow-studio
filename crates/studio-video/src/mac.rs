@@ -568,6 +568,9 @@ impl Session {
         if status.finished()
             && (self.stream_status().is_some_and(|s| !s.finished())
                 || self.secondary_status().is_some_and(|s| !s.finished())
+                || self
+                    .publisher_progress()
+                    .is_some_and(Progress::report_pending)
                 || self.take.as_ref().is_some_and(Take::saving_cues)
                 || self.mix_status().saving
                 || self.progress().is_some_and(|p| !p.finished())
@@ -710,6 +713,32 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_publisher_is_visible_but_the_take_waits_for_the_final_report() {
+        let mut session = Session::open(Input::Pattern { tone: true }).unwrap();
+        let progress = Progress::default();
+        let pending = progress.begin_report();
+        progress.fail("Stream refused.");
+        session.stream = Some(progress);
+        session.rate = Some(Default::default());
+        let done = Status {
+            done: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            session.stream_status(),
+            Some(StreamStatus::Failed("Stream refused."))
+        );
+        assert!(!session.snapshot(done).finished());
+        drop(pending);
+        assert!(session.snapshot(done).finished());
+        assert!(session.stream_delivery().report_failed);
+        assert_eq!(
+            session.stream_status(),
+            Some(StreamStatus::Failed("Stream refused."))
+        );
+    }
 
     #[test]
     fn stop_invalidates_queued_camera_setup_and_waits_for_cleanup() {

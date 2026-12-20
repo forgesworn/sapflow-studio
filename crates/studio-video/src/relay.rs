@@ -36,11 +36,12 @@ enum Message {
     End,
 }
 
-// Keep an extra slot exclusively for the ordered end marker. At 48 kHz
-// the music reserve alone holds more than four seconds of AAC beyond a
-// full picture budget. The byte limit still applies across both tracks.
-const MEDIA_SLOTS: usize = 320;
+// A full picture budget must still leave space for setup (2.5 s for
+// transport and 3 s for RTMP), a congested drain (3 s), and encoder
+// jitter. 448 AAC slots hold 9.55 s at 48 kHz. The byte limits still
+// apply across both tracks. One additional slot is reserved for End.
 const PICTURE_LIMIT: usize = 124;
+const MEDIA_SLOTS: usize = PICTURE_LIMIT + 448;
 const QUEUE_BYTES: usize = 4 << 20;
 const PICTURE_BYTES: usize = 3 << 20;
 #[derive(Default)]
@@ -52,6 +53,7 @@ struct Queue {
     keyframe: AtomicBool,
     rescue_audio: bool,
     encoded: std::sync::OnceLock<EncodedAudio>,
+    sealed: std::sync::OnceLock<()>,
     ended: AtomicBool,
     bytes: AtomicUsize,
 }
@@ -106,8 +108,8 @@ pub(crate) fn publisher(
         rate: rate.clone(),
     };
     let report = audio
-        .filter(|_| rescue_audio)
-        .map(|rate| (dir.to_owned(), rate));
+        .filter(|_| owner.reports_audio())
+        .map(|rate| (dir.to_owned(), rate, progress.begin_report()));
     let indicator = progress.clone();
     let work = thread::Builder::new()
         .name("Studio publisher".into())
@@ -118,14 +120,18 @@ pub(crate) fn publisher(
                 Ok(Err(reason)) => indicator.fail(reason),
                 Err(_) => indicator.fail("Stream worker stopped unexpectedly."),
             }
-            if let Some((dir, rate)) = report
-                && (queue.encoded.get().is_some()
+            if let Some((dir, rate, pending)) = report {
+                // The primary may have failed long before the backup
+                // stopped. Only the encoder owner can seal the digest.
+                // No sockets, receiver or progress lock are held here.
+                queue.sealed.wait();
+                let needed = queue.encoded.get().is_some()
                     || indicator.recoveries() > 0
                     || indicator.delivery() != Default::default()
-                    || matches!(indicator.read(), StreamStatus::Failed(_)))
-                && save_delivery(&dir, rate, &indicator, queue.encoded.get()).is_err()
-            {
-                indicator.report_failed();
+                    || matches!(indicator.read(), StreamStatus::Failed(_));
+                if !needed || save_delivery(&dir, rate, &indicator, queue.encoded.get()).is_ok() {
+                    pending.complete();
+                }
             }
         });
     if work.is_err() {
@@ -274,6 +280,10 @@ fn report_keeps_units_and_stream_clock_independent_of_the_wav() {
 }
 
 impl Owner {
+    fn reports_audio(&self) -> bool {
+        self.queue.rescue_audio || self.secondary.is_some()
+    }
+
     pub(crate) fn take_keyframe_request(&self) -> bool {
         self.queue.keyframe.swap(false, Relaxed)
     }
@@ -360,12 +370,14 @@ impl Owner {
             sender.end();
         }
         self.queue.ended.store(true, Relaxed);
+        let _ = self.queue.sealed.set(());
         let _ = self.tx.try_send(Message::End);
     }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        let _ = self.queue.sealed.set(());
         if !self.queue.ended.swap(true, Relaxed)
             && let Some((sender, _)) = &self.secondary
         {
@@ -445,7 +457,7 @@ unsafe extern "C" fn studio_encoded_audio(
     trailing: i64,
 ) {
     let owner = unsafe { &*owner };
-    if owner.queue.rescue_audio
+    if owner.reports_audio()
         && let Some(audio) =
             EncodedAudio::checked(unsafe { *digest }, units, first, frames, leading, trailing)
     {
@@ -579,6 +591,7 @@ fn abandoned_encoder_never_reports_a_clean_backup_stop() {
     use std::net::{Ipv4Addr, UdpSocket};
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     for clean in [true, false] {
+        let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
         let mut server = LocalServer::new(1, "test").unwrap();
         server.secondary = Some(
             studio_stream::Secondary::new(
@@ -590,7 +603,7 @@ fn abandoned_encoder_never_reports_a_clean_backup_stop() {
         );
         let (progress, _, owner) = publisher(
             Destination::Local(server),
-            &std::env::temp_dir(),
+            &take.dir,
             Some(AacRate::Hz48000),
         );
         let owner = owner.unwrap();
@@ -599,10 +612,14 @@ fn abandoned_encoder_never_reports_a_clean_backup_stop() {
         }
         drop(owner);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while progress.secondary_active() {
+        while progress.secondary_active() || progress.report_pending() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+        assert!(!progress.delivery().report_failed);
+        let dir = take.dir.clone();
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
         if clean {
             assert_eq!(progress.secondary(), Some(StreamStatus::Stopped));
         } else {
@@ -610,5 +627,86 @@ fn abandoned_encoder_never_reports_a_clean_backup_stop() {
                 matches!(progress.secondary(), Some(StreamStatus::Failed(s)) if s.contains("ended early"))
             );
         }
+    }
+}
+
+#[test]
+fn failed_primary_waits_for_the_backup_encoder_seal_and_final_write() {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    for (collision, rescue) in [(false, true), (false, false), (true, true)] {
+        let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
+        let receipt = take.dir.join("Stream-check.json");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
+        server.audio_fallback = rescue;
+        server.secondary = Some(
+            studio_stream::Secondary::new(
+                &socket.local_addr().unwrap().to_string(),
+                "live/event-secondary",
+                "",
+            )
+            .unwrap(),
+        );
+        let (progress, _, owner) = publisher(
+            Destination::Local(server),
+            &take.dir,
+            Some(AacRate::Hz48000),
+        );
+        let mut owner = owner.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let wait = |ready: &dyn Fn() -> bool| {
+            while !ready() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        owner.offer(0, Packet::Sound(vec![1])).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        wait(&|| listener.accept().is_ok());
+        wait(&|| progress.read().finished());
+        assert!(matches!(progress.read(), StreamStatus::Failed(_)));
+        assert!(progress.secondary_active());
+        owner.offer(21, Packet::Sound(vec![2])).unwrap();
+        owner.offer(43, Packet::Sound(vec![3])).unwrap();
+        assert!(progress.report_pending());
+        assert!(!receipt.exists());
+        if collision {
+            std::fs::write(&receipt, b"original").unwrap();
+            drop(owner); // an abandoned source still releases the worker
+        } else {
+            #[cfg(target_os = "macos")]
+            // SAFETY: valid live owner and 32-byte digest, no concurrent offers.
+            unsafe {
+                studio_encoded_audio(&owner, &[0xa6; 32], 3, 0, 1600, 1088, 384);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let seal = EncodedAudio::checked([0xa6; 32], 3, 0, 1600, 1088, 384).unwrap();
+                assert!(owner.queue.encoded.set(seal).is_ok());
+            }
+            owner.end();
+            drop(owner);
+        }
+        wait(&|| !progress.report_pending());
+        assert!(matches!(progress.read(), StreamStatus::Failed(_)));
+        assert_eq!(progress.delivery().report_failed, collision);
+        let bytes = std::fs::read(&receipt).unwrap();
+        if collision {
+            assert_eq!(bytes, b"original");
+        } else {
+            let note: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(note["encoded_audio"]["units"], 3);
+            assert_eq!(
+                note["encoded_audio"]["sha256_of_unit_sha256"],
+                "a6".repeat(32)
+            );
+            assert_eq!(note["sender_finished_normally"], false);
+        }
+        progress.stop_sending();
+        wait(&|| !progress.secondary_active());
+        let dir = take.dir.clone();
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

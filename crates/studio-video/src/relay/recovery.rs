@@ -309,6 +309,24 @@ fn media(rx: &mpsc::Receiver<Message>, wait: Duration) -> Result<Message> {
     })
 }
 
+// A first authorised connection can take longer to establish than the
+// stale-media timeout. Admit its held opener before the normal handover
+// decision. Once sending, use the full queue age.
+fn queue_age(
+    at: Instant,
+    opened: Instant,
+    rescue: bool,
+    status: StreamStatus,
+    now: Instant,
+) -> Duration {
+    let start = if rescue && status == StreamStatus::Starting {
+        at.max(opened)
+    } else {
+        at
+    };
+    now.saturating_duration_since(start)
+}
+
 pub(super) fn publish(
     dest: Destination,
     audio: Option<AacRate>,
@@ -322,6 +340,7 @@ pub(super) fn publish(
     };
     let fallback = queue.rescue_audio;
     let mut stream = Broadcast::open(dest.clone(), audio, progress.clone())?;
+    let opened = Instant::now();
     let mut link = Link {
         dest,
         audio,
@@ -380,7 +399,7 @@ pub(super) fn publish(
             queue.sent.fetch_max(ms, Relaxed);
             continue;
         };
-        let old = at.elapsed();
+        let old = queue_age(at, opened, fallback, status, Instant::now());
         let established = matches!(status, StreamStatus::Sending | StreamStatus::AudioOnly);
         let switch = established
             && fallback
@@ -415,7 +434,11 @@ pub(super) fn publish(
             }
         };
         if let Some(reason) = problem
-            && (!(established || matches!(status, StreamStatus::Reconnecting { .. }))
+            && (!(established
+                || matches!(
+                    progress.read(),
+                    StreamStatus::Sending | StreamStatus::Reconnecting { .. }
+                ))
                 || !(retryable(reason) || reason == STALE))
         {
             return Err(reason);
@@ -479,13 +502,21 @@ pub(super) fn publish(
                 // Keep the original spacing. Drain at network speed without
                 // time-stretching, re-encoding or re-sending ambiguous bytes.
                 let mut complete = false;
+                let opening_deadline = Instant::now() + studio_stream::DRAIN_TIMEOUT;
                 while let Some((time, packet)) = held.pop() {
                     let origin = *epoch.origin.get_or_insert(time);
-                    if let Err(e) = stream.push(
-                        time.checked_sub(origin)
-                            .ok_or("Audio backlog preceded the reconnect clock.")?,
-                        packet,
-                    ) {
+                    let ms = time
+                        .checked_sub(origin)
+                        .ok_or("Audio backlog preceded the reconnect clock.")?;
+                    // Unlike audio-only catch-up, quick A/V does not
+                    // collect new arrivals between writes. Give the whole
+                    // held batch one drain budget, not one per packet.
+                    let pushed = if quick {
+                        stream.push_until(ms, packet, opening_deadline)
+                    } else {
+                        stream.push(ms, packet)
+                    };
+                    if let Err(e) = pushed {
                         if !retryable(e) {
                             return Err(e);
                         }
@@ -532,6 +563,65 @@ pub(super) fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_full_open_and_one_congested_drain_still_fit_beside_the_picture_budget() {
+        let offered = Instant::now();
+        let opened = offered + Duration::from_millis(5500);
+        let now = opened + studio_stream::DRAIN_TIMEOUT;
+        assert!(queue_age(offered, opened, true, StreamStatus::Starting, opened) < MAX_AGE);
+        assert_eq!(
+            queue_age(offered, opened, true, StreamStatus::Starting, now),
+            MAX_AGE
+        );
+        assert!(queue_age(offered, opened, true, StreamStatus::Sending, opened) > MAX_AGE);
+        assert!(queue_age(offered, opened, false, StreamStatus::Starting, opened) > MAX_AGE);
+        for rate in [44_100u64, 48_000] {
+            let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+            let mut owner = Owner {
+                secondary: None,
+                tx,
+                queue: Arc::new(Queue {
+                    rescue_audio: true,
+                    ..Queue::default()
+                }),
+                video: VideoBudget::default(),
+                newest: 0,
+                rate: Arc::default(),
+            };
+            for i in 0..=PICTURE_LIMIT {
+                owner
+                    .offer(
+                        i as u64,
+                        Packet::Picture {
+                            avcc: None,
+                            data: vec![1; PICTURE_BYTES / PICTURE_LIMIT],
+                        },
+                    )
+                    .unwrap();
+            }
+            assert!(owner.queue.shed.load(Relaxed));
+            let elapsed = now.duration_since(offered).as_millis() as u64;
+            let mut units = 0;
+            while units * 1_024_000 / rate <= elapsed {
+                owner
+                    .offer(units * 1_024_000 / rate, Packet::Sound(vec![2; 1536]))
+                    .unwrap();
+                units += 1;
+            }
+            assert!(units > 196, "exceeds the old reserve on both clocks");
+            assert!(owner.queue.bytes.load(Relaxed) <= QUEUE_BYTES);
+            owner.end();
+            let mut held = Backlog::default();
+            assert!(collect_available(&rx, &owner.queue, &mut held));
+            assert_eq!(held.sound.len() as u64, units);
+            for i in 0..units {
+                assert_eq!(held.pop().unwrap().0, i * 1_024_000 / rate);
+            }
+            assert_eq!(owner.queue.samples.load(Relaxed), 0);
+            assert_eq!(owner.queue.bytes.load(Relaxed), 0);
+        }
+    }
+
     #[test]
     fn idle_encoder_and_abandoned_send_are_distinct_from_an_orderly_end() {
         let (tx, rx) = mpsc::sync_channel(1);

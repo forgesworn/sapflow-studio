@@ -4,6 +4,7 @@ use std::net::TcpListener;
 fn queues(audio: bool) -> Ordered {
     Ordered {
         initial_pictures: 0,
+        opening_backlog: 0,
         queues: Default::default(),
         latest: [None; 2],
         audio,
@@ -93,6 +94,24 @@ fn stop_and_error_cannot_be_hidden_by_a_late_send() {
     private.fail(MEDIA);
     private.set(Status::Saved(2));
     assert_eq!(private.read(), Status::Failed(MEDIA));
+}
+
+#[test]
+fn delivery_report_completes_only_after_the_writer_and_preserves_failure() {
+    for saved in [true, false] {
+        let progress = Progress::default();
+        let report = progress.begin_report();
+        progress.set(Status::Sent);
+        assert!(progress.read().finished());
+        assert!(progress.report_pending());
+        if saved {
+            report.complete();
+        } else {
+            drop(report);
+        }
+        assert!(!progress.report_pending());
+        assert_eq!(progress.delivery().report_failed, !saved);
+    }
 }
 
 #[test]
@@ -391,6 +410,80 @@ fn deliberate_handover_waits_for_release_but_has_a_deadline() {
 }
 
 #[test]
+fn opening_audio_is_bounded_and_the_allowance_cannot_reopen() {
+    for hz in [44_100, 48_000] {
+        let ms = |i: u64| i * 1_024_000 / hz;
+        for video_first in [true, false] {
+            let mut ordered = queues(true);
+            if video_first {
+                ordered.push(0, picture(true)).unwrap();
+            }
+            for i in 0..96 {
+                assert!(!ordered.picture_starved(ms(i), &sound()));
+                ordered.push(ms(i), sound()).unwrap();
+                while let Some((_, packet)) = ordered.pop(false) {
+                    assert!(matches!(packet, Packet::Picture { .. }));
+                }
+            }
+            if !video_first {
+                ordered.push(0, picture(true)).unwrap();
+                ordered.pop(false).unwrap();
+            }
+            let mut sound_count = 0;
+            for i in 1..=70 {
+                ordered.push(i * 33, picture(false)).unwrap();
+                while let Some((time, packet)) = ordered.pop(false) {
+                    if matches!(packet, Packet::Sound(_)) {
+                        assert_eq!(time, ms(sound_count));
+                        sound_count += 1;
+                    }
+                }
+                if i == 1 {
+                    assert!(!ordered.picture_starved(ms(96), &sound()));
+                }
+            }
+            assert_eq!(sound_count, 96);
+            assert!(!ordered.opening_audio());
+            for i in 96..144 {
+                ordered.push(ms(i), sound()).unwrap();
+                if i == 135 {
+                    assert!(ordered.picture_starved(ms(i + 1), &sound()));
+                }
+            }
+            assert!(ordered.push(ms(144), sound()).is_err());
+        }
+        let mut stalled = queues(true);
+        for i in 0..112 {
+            stalled.push(ms(i), sound()).unwrap();
+        }
+        assert!(stalled.picture_starved(ms(112), &sound()));
+        assert!(stalled.push(ms(112), sound()).is_err());
+    }
+}
+
+#[test]
+fn replacement_music_cannot_keep_the_opening_allowance_alive() {
+    let mut queue = queues(true);
+    for i in 0..96 {
+        queue.push(i * 1024 / 48, sound()).unwrap();
+    }
+    // The first sound after picture zero is also held until picture one.
+    for i in 0..96 {
+        queue.push(i * 1024 / 48, picture(i == 0)).unwrap();
+        while queue.pop(false).is_some() {}
+        queue.push((i + 96) * 1024 / 48, sound()).unwrap();
+    }
+    assert_eq!(queue.queues[1].len(), 96);
+    let at = 192 * 1024 / 48;
+    assert!(!queue.picture_starved(at, &sound()));
+    queue.push(96 * 1024 / 48, picture(false)).unwrap();
+    while queue.pop(false).is_some() {}
+    assert_eq!(queue.queues[1].len(), 95);
+    assert!(queue.picture_starved(at, &sound()));
+    assert!(queue.push(at, sound()).is_err());
+}
+
+#[test]
 fn stalled_picture_hands_over_before_rejecting_any_music() {
     for hz in [44_100, 48_000] {
         let mut ordered = queues(true);
@@ -573,6 +666,7 @@ fn open_test_tls_broadcast(addr: SocketAddr, progress: Progress) -> Result<Broad
         progress,
         pending: Ordered {
             initial_pictures: 0,
+            opening_backlog: 0,
             queues: Default::default(),
             latest: [None; 2],
             audio: true,
@@ -633,6 +727,28 @@ fn spawn_rtmps_successor(epoch: u128) -> (SocketAddr, thread::JoinHandle<()>) {
         }
     });
     (addr, handle)
+}
+
+#[test]
+fn an_expired_batch_does_not_gain_another_write_or_lose_unsent_aac() {
+    let (addr, peer) = spawn_rtmps_successor(23);
+    let mut stream = open_test_tls_broadcast(addr, Progress::default()).unwrap();
+    stream.push(0, sound()).unwrap();
+    let before = stream.wire.socket.writes;
+    for n in 1..40 {
+        stream.pending.push(n * 1024 / 48, sound()).unwrap();
+    }
+    let spent = Instant::now();
+    assert_eq!(stream.push_until(40 * 1024 / 48, sound(), spent), Err(SLOW));
+    assert_eq!(stream.wire.socket.writes, before);
+    let pending = stream.take_sound();
+    assert_eq!(pending.len(), 40);
+    for (i, (ms, packet)) in pending.into_iter().enumerate() {
+        assert_eq!(ms, (i as u64 + 1) * 1024 / 48);
+        assert!(matches!(packet, Packet::Sound(bytes) if bytes == [4]));
+    }
+    stream.stop_sending().unwrap();
+    peer.join().unwrap();
 }
 
 #[test]
