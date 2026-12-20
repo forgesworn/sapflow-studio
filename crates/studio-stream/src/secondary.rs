@@ -201,15 +201,10 @@ impl Secondary {
             progress,
         );
         publisher.stop(Instant::now());
+        // Caller clears its sender at stop and prioritises one shutdown.
+        // Keep any earlier media error if the notification also fails.
         if let Some((_, bytes)) = publisher.poll_transmit(Instant::now()) {
-            for _ in 0..4 {
-                if !matches!(
-                    link.socket.send(&bytes),
-                    Err(e) if e.kind() == ErrorKind::Interrupted
-                ) {
-                    break;
-                }
-            }
+            return result.and(send_shutdown(&mut link.socket, &bytes));
         }
         result
     }
@@ -348,6 +343,20 @@ fn send_once(socket: &mut impl DatagramSocket, bytes: &[u8]) -> Result<SendAttem
         Err(e) if e.kind() == ErrorKind::Interrupted => Ok(SendAttempt::Interrupted),
         Err(_) => Err(CONNECTION),
     }
+}
+
+// Keep the final datagram across a temporarily full socket too. A
+// bounded retry fits inside the worker join allowance. Success confirms
+// local submission only, never receipt on the remote audio timeline.
+fn send_shutdown(socket: &mut impl DatagramSocket, bytes: &[u8]) -> Result<()> {
+    for _ in 0..TRANSMIT_BURST {
+        match send_once(socket, bytes)? {
+            SendAttempt::Sent => return Ok(()),
+            SendAttempt::Interrupted => continue,
+            SendAttempt::WouldBlock => thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    Err(SLOW)
 }
 
 struct PendingDatagram {
@@ -921,6 +930,26 @@ mod tests {
         fn recv_datagram(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             Err(ErrorKind::WouldBlock.into())
         }
+    }
+
+    #[test]
+    fn shutdown_retries_the_same_datagram_and_reports_a_persistent_stall() {
+        let mut socket = MockSocket {
+            outcomes: [ErrorKind::Interrupted, ErrorKind::WouldBlock]
+                .map(|kind| Err(kind.into()))
+                .into(),
+            sent: Vec::new(),
+        };
+        assert_eq!(send_shutdown(&mut socket, b"stop"), Ok(()));
+        assert_eq!(socket.sent, vec![b"stop".to_vec(); 3]);
+        socket.sent.clear();
+        socket.outcomes = (0..TRANSMIT_BURST)
+            .map(|_| Err(ErrorKind::WouldBlock.into()))
+            .collect();
+        assert_eq!(send_shutdown(&mut socket, b"stop"), Err(SLOW));
+        assert_eq!(socket.sent.len(), TRANSMIT_BURST);
+        socket.outcomes.push_back(Ok(3));
+        assert_eq!(send_shutdown(&mut socket, b"stop"), Err(CONNECTION));
     }
 
     #[test]
