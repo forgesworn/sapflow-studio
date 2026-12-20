@@ -231,6 +231,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     uint64_t _videoGeneration;
     uint64_t _switchGeneration;
     int64_t _testFrame;
+    double _nextPatternTick;
+    uint64_t _patternSkipped;
+    unsigned _patternReduced;
     BOOL _closing, _exerciseEncoders, _testClockFault, _testCameraLoss, _testOpeningLoss;
     BOOL _hasAudioClock, _cameraDisconnected, _reconnecting;
     BOOL _hasVideoPtsOffset, _videoNeedsRebase;
@@ -330,9 +333,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 - (void)refreshStateFromMovie {
     _state.hardware = _movie.hardware;
     _state.movieIssue = _movie.movieIssue;
-    _state.movieSkipped = _movie.skipped;
-    _state.streamSkipped = _movie.relay.adaptive ? _movie.relay.skipped
-                                               : (_movie.relay ? _movie.skipped : 0);
+    _state.movieSkipped = _movie.skipped + _patternSkipped;
+    _state.streamSkipped = _movie.relay.adaptive ? _movie.relay.skipped + _patternSkipped
+                                               : (_movie.relay ? _state.movieSkipped : 0);
     _state.frames = _movie.frames;
     _state.masterFrame = _movie.masterFrame;
     _state.videoPending = _movie.videoPending;
@@ -1709,6 +1712,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 
 - (void)beginTimer {
     _lastAudio = _lastVideo = _lastCameraVideo = [self currentTime];
+    _nextPatternTick = _lastAudio;
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
     dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 30,
                               NSEC_PER_MSEC);
@@ -1717,13 +1721,13 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         SFCamera *camera = owner;
         if (!camera || !camera->_timer)
             return;
-        // An encoder opening on this queue can coalesce timer events.
-        // Generated audio advances by one block per elapsed tick, just
-        // as hardware delivers queued input buffers after a late callback.
-        // Bound catch-up work and leave actual device input untouched.
-        unsigned long ticks = camera->_camera ? 1 : dispatch_source_get_data(camera->_timer);
-        for (unsigned long i = 0; i < MIN(ticks, 3ul) && !camera->_closing; ++i)
-            [camera tick];
+        if (!camera->_camera && camera->_state.audio) {
+            [camera deliverPatternAudio];
+        } else {
+            unsigned long ticks = camera->_camera ? 1 : dispatch_source_get_data(camera->_timer);
+            for (unsigned long i = 0; i < MIN(ticks, 3ul) && !camera->_closing; ++i)
+                [camera tickLateBy:0.];
+        }
     });
     dispatch_resume(_timer);
 }
@@ -1870,7 +1874,27 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     }
 }
 
-- (void)tick {
+// A repeating timer can merge wakeups under sustained encoder pressure.
+// Keep the generated input on its 48 kHz clock. One turn admits at most
+// three blocks and any remaining debt stays on the clock for the next.
+// The generated frame number may reset at Record. The input clock must not.
+- (void)deliverPatternAudio {
+    for (int i = 0; i < 3 && !_closing; ++i) {
+        double late = [self currentTime] - _nextPatternTick;
+        if (late < -0.001)
+            break;
+        if (late > 3.) {
+            [self stop:SFInterrupted];
+            return;
+        }
+        _nextPatternTick += 1. / 30.;
+        @autoreleasepool {
+            [self tickLateBy:late];
+        }
+    }
+}
+
+- (void)tickLateBy:(double)late {
     if (_closing)
         return;
     if (_movie.problem) {
@@ -1878,32 +1902,49 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         return;
     }
     if (!_camera) {
+        // Preserve the opening picture and always prioritise the sound.
+        // When half a frame late, relieve the second encoder first. Try
+        // it at least every fifth usable picture. Only omit a whole raw
+        // picture when a newer one is due and we're already 50 ms behind.
+        // Never move a counter, drop compressed references or hide an
+        // omission from either the operator or the picture audit.
+        BOOL pressure = _movie.frames > 0 && !_testCameraLoss && CMTIME_IS_NUMERIC(_lastVideoPts);
+        BOOL skip = pressure && late >= 0.050;
+        BOOL reduce = pressure && _movie.relay.adaptive && late >= 1. / 60. &&
+                      _patternReduced < 4;
+        if (!skip)
+            _patternReduced = reduce ? _patternReduced + 1 : 0;
         if (_exerciseEncoders) {
             // Two distinct 200 ms windows, on the generated source only.
             _movie.simulateBusy = _testFrame >= 72 && _testFrame < 78;
-            _movie.relay.simulateBusy = _testFrame >= 102 && _testFrame < 108;
         }
+        _movie.relay.simulateBusy = reduce ||
+                                     (_exerciseEncoders && _testFrame >= 102 && _testFrame < 108);
         int64_t second = _testFrame / 30;
         BOOL cameraBlackout = _testCameraLoss && _movie &&
                               (_testOpeningLoss ? second < 3 : second >= 2 && second <= 8);
-        CMSampleBufferRef audio = _state.audio ? SFPulse(_testFrame) : NULL;
-        CVPixelBufferRef pixel = cameraBlackout ? NULL : SFPattern(_testFrame);
-        if ((!pixel && !cameraBlackout) || (!audio && _state.audio)) {
-            if (pixel)
-                CVPixelBufferRelease(pixel);
-            if (audio)
-                CFRelease(audio);
-            [self stop:SFNoMedia];
-            return;
-        }
-        if (audio) {
+        if (_state.audio) {
+            CMSampleBufferRef audio = SFPulse(_testFrame);
+            if (!audio) {
+                [self stop:SFNoMedia];
+                return;
+            }
             [self audio:audio];
             CFRelease(audio);
+            if (_closing)
+                return;
         }
-        if (pixel && !_closing)
+        if (skip) {
+            _patternSkipped++;
+        } else if (!cameraBlackout) {
+            CVPixelBufferRef pixel = SFPattern(_testFrame);
+            if (!pixel) {
+                [self stop:SFNoMedia];
+                return;
+            }
             [self video:pixel time:CMTimeMake(_testFrame, 30) duration:CMTimeMake(1, 30)];
-        if (pixel)
             CVPixelBufferRelease(pixel);
+        }
         _testFrame++;
     }
     [self checkContinuity];
@@ -1989,7 +2030,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     // programme correction. The generated source has no hardware clock.
     CMTime sourcePts = CMSampleBufferGetPresentationTimeStamp(sample);
     int64_t deliveryUs = -1;
-    if (_movie.master && CMTIME_IS_NUMERIC(sourcePts)) {
+    // Headphones need the same observation during preview and even if
+    // the WAV has retired. Never use wall time or compare clock epochs.
+    if (_camera && CMTIME_IS_NUMERIC(sourcePts)) {
         CMClockRef clock = sessionClock(_audioCapture);
         CMTime delivered = clock ? CMClockGetTime(clock) : kCMTimeInvalid;
         if (_useFakeTime)

@@ -1543,6 +1543,96 @@ static BOOL sfTestConnectStopCloseSerialization(void) {
     return YES;
 }
 
+// Inject expensive picture submissions without opening VideoToolbox or any
+// device. Keep the ordinary stereo mixer, WAV writer and pressure counters.
+@interface SFTestPressureMovie : SFMovie
+@property(nonatomic, copy) void (^picture)(int64_t, BOOL);
+@property(nonatomic) NSInteger shown;
+@property(nonatomic) BOOL wrongClock;
+@end
+
+@implementation SFTestPressureMovie
+- (int64_t)frames { return _shown; }
+- (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration {
+    int64_t n = self.masterFrame / 1600;
+    _wrongClock |= CMTimeCompare(pts, CMTimeMake(n, 30)) != 0;
+    if (!CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) {
+        // SFPattern lights exactly one cell on its 30 Hz sweep.
+        const uint8_t *bytes = CVPixelBufferGetBaseAddress(pixel);
+        const uint32_t *row = (const uint32_t *)(bytes + 640 * CVPixelBufferGetBytesPerRow(pixel));
+        _wrongClock |= row[180 + (n % 30) * 34] != 0xffffc052;
+        CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+    } else {
+        _wrongClock = YES;
+    }
+    BOOL reduced = self.relay.simulateBusy;
+    if (reduced) // The production busy branch counts and returns before encoding.
+        [self.relay video:pixel time:pts duration:duration origin:self.origin];
+    _shown++;
+    self.picture(n, reduced);
+}
+@end
+
+bool sf_pattern_clock_selftest(void *bus, void *master, bool pressure, bool paced) {
+    @autoreleasepool {
+        SFCamera *desk = sfTestSwitchFixture(nil, NULL, NULL, NULL);
+        __block BOOL ok = YES;
+        dispatch_sync(desk->_queue, ^{
+            desk->_bus = bus;
+            SFTestPressureMovie *movie = [[SFTestPressureMovie alloc]
+                initAt:nil audio:YES queue:desk->_queue openingFault:SFHardware relay:nil];
+            desk->_movie = movie;
+            movie.master = master;
+            movie.relay = [[SFRelay alloc] initWithOwner:NULL];
+            movie.relay.adaptive = YES;
+            movie.relay.hasAudio = YES;
+            desk->_nextPatternTick = desk->_fakeTime;
+            double start = now() + 0.040 - desk->_fakeTime;
+            void (^pace)(double) = ^(double at) {
+                double delay = start + at - now();
+                if (paced && delay > 0.)
+                    [NSThread sleepForTimeInterval:delay];
+            };
+            __weak SFCamera *weakDesk = desk;
+            movie.picture = ^(int64_t n, BOOL reduced) {
+                SFCamera *camera = weakDesk;
+                if (pressure && n >= 12 && n < 102) {
+                    // 48.1 ms per pair, then even the local picture alone
+                    // costs 41 ms. The input still owes one block per 1/30 s.
+                    camera->_fakeTime += n < 90 ? .0241 + (reduced ? 0. : .024)
+                                                : .041 + (reduced ? 0. : .010);
+                    pace(camera->_fakeTime);
+                }
+            };
+            for (int i = 0; i < 120 && desk->_testFrame < 120 && !desk->_closing; ++i) {
+                desk->_fakeTime = MAX(desk->_fakeTime, desk->_nextPatternTick);
+                pace(desk->_fakeTime);
+                [desk deliverPatternAudio];
+            }
+            movie.picture = nil;
+            [desk refreshStateFromMovie];
+            SFStatus state = desk->_state;
+            ok = !movie.wrongClock && !desk->_closing && desk->_testFrame == 120 &&
+                 state.masterFrame == 119 * 1600 && state.dropped == 0 &&
+                 state.frames == (pressure ? 117 : 120) &&
+                 state.movieSkipped == (pressure ? 3 : 0) &&
+                 state.streamSkipped == (pressure ? 59 : 0);
+            [desk stop:SFOK];
+            desk->_bus = NULL; // The Rust test retains the headphone feed through its last callback.
+        });
+        if (!sfTestDrain(desk) || !ok)
+            return NO;
+        // A long suspension cannot replay an arbitrarily old backlog.
+        SFCamera *stale = sfTestSwitchFixture(nil, NULL, NULL, NULL);
+        dispatch_sync(stale->_queue, ^{
+            stale->_nextPatternTick = stale->_fakeTime - 3.1;
+            [stale deliverPatternAudio];
+        });
+        return sfTestDrain(stale) && stale->_state.done && !stale->_testFrame &&
+               stale->_state.problem == SFInterrupted;
+    }
+}
+
 // Exercise capture callbacks, including the session clock correction that the
 // timer-driven test card bypasses. The hardware opening fault keeps this fixture
 // independent of VideoToolbox and leaves the real WAV writer running.

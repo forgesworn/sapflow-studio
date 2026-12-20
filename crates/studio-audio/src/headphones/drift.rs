@@ -111,17 +111,26 @@ impl Playback {
     }
 
     /// Check the exact input needed for a complete callback before taking
-    /// any samples. An underrun drops filter history and restarts at unity.
+    /// any samples. An underrun restarts the clock at unity, but must not
+    /// skip the 48 fresh frames already dequeued ahead of the centre tap.
     pub fn ready(&mut self, rate: usize, frames: usize, available: usize) -> bool {
         self.step = self.clock.advance(rate, frames, available);
         let need = (self.phase + frames.min(rate) as u64 * self.step) / SCALE;
         if frames > rate || need > available as u64 {
             self.clock = Clock::default();
-            self.oldest = None;
-            self.phase = LOOKAHEAD;
             return false;
         }
         true
+    }
+
+    pub fn stale(&self, now: u64) -> bool {
+        self.oldest.is_some_and(|i| self.history[i].stale(now))
+    }
+
+    fn discard_stale(&mut self) -> Option<[f32; 2]> {
+        self.oldest = None;
+        self.phase = LOOKAHEAD;
+        None
     }
 
     pub fn next(&mut self, rx: &mut Consumer<Frame>, now: u64) -> Option<[f32; 2]> {
@@ -135,7 +144,7 @@ impl Playback {
                 self.consumed += 1;
             }
             if frame.stale(now) {
-                return None;
+                return self.discard_stale();
             }
             frame.pair = frame.pair.map(|x| x.clamp(-1., 1.));
             let i = *self.oldest.get_or_insert_with(|| {
@@ -149,7 +158,7 @@ impl Playback {
         let start = self.oldest?;
         let history = &self.history[start..start + TAPS];
         if history[0].stale(now) {
-            return None;
+            return self.discard_stale();
         }
         if self.phase == 0 {
             return Some(history[CENTRE].pair);

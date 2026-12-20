@@ -60,13 +60,18 @@ unsafe extern "C" fn studio_mix(
         input.clock.stage_delivery(delivery_us);
         input.extras.as_mut()
     });
-    let Ok(changed) = bus.mixer.process(
+    let Ok(changed) = bus.mixer.process_timed(
         &bus.raw,
-        channels as u16,
-        48000,
+        studio_audio::Format {
+            channels: channels as u16,
+            rate: 48000,
+        },
         &mut bus.stereo,
         recording,
         extras,
+        u64::try_from(delivery_us)
+            .ok()
+            .map(std::time::Duration::from_micros),
     ) else {
         return fail;
     };
@@ -415,6 +420,58 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    fn pattern_clock(pressure: bool, paced: bool) -> Vec<u8> {
+        unsafe extern "C" {
+            fn sf_pattern_clock_selftest(
+                bus: *mut c_void,
+                master: *mut c_void,
+                pressure: bool,
+                paced: bool,
+            ) -> bool;
+        }
+        let dir = TempDir::new("monitor-clock");
+        let (mut mix, processor) = ready_programme();
+        let (master, owner) = Master::start(dir.path(), true, None, &mut mix).unwrap();
+        #[cfg(feature = "audit-encoder")]
+        let monitor = paced.then(|| mix.audit_monitor().unwrap());
+        let mut bus = Bus {
+            mixer: processor,
+            raw: Vec::new(),
+            stereo: Vec::new(),
+        };
+        // SAFETY: The synchronous test borrows the bus for the duration of
+        // this call only and consumes the master through the usual stop path.
+        let accurate = unsafe {
+            sf_pattern_clock_selftest(std::ptr::from_mut(&mut bus).cast(), owner, pressure, paced)
+        };
+        #[cfg(feature = "audit-encoder")]
+        if let Some(monitor) = monitor {
+            let report = monitor.finish().unwrap();
+            println!("Overloaded picture clock {report:?}");
+            assert!(report.verified(192000, 192000));
+        }
+        wait_wav(&master);
+        assert!(accurate, "picture timestamps or omission counts changed");
+        assert_eq!(master.status(), MasterStatus::Saved(120 * 1600));
+        std::fs::read(dir.path().join("Audio-001.wav")).unwrap()
+    }
+
+    #[test]
+    fn generated_overload_sheds_raw_pictures_and_preserves_every_pcm_sample() {
+        let expected = pattern_clock(false, false);
+        let actual = pattern_clock(true, false);
+        assert_eq!(actual.len(), 60 + 192000 * 6);
+        assert!(actual == expected, "overload changed the master WAV");
+    }
+
+    #[cfg(feature = "audit-encoder")]
+    #[test]
+    #[ignore = "four seconds of generated stereo on a silent 10 ms playback clock"]
+    fn silent_monitor_follows_generated_audio_through_sustained_picture_overload() {
+        let expected = pattern_clock(false, false);
+        assert!(pattern_clock(true, true) == expected);
     }
 
     fn check_capture_clock(jump_ns: i64, shared: bool, delta: i64) {

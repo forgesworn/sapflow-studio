@@ -105,6 +105,10 @@ pub struct MonitorReport {
     pub source_frames: u64,
     pub queued_frames: u64,
     pub rebuffer_frames: u64,
+    pub rebuffer_events: u64,
+    pub longest_rebuffer_frames: u64,
+    pub last_rebuffer_ms: Option<u64>,
+    pub max_input_age_ms: u64,
     pub missed_periods: u64,
     pub max_lateness: Duration,
     pub max_interval: Duration,
@@ -115,6 +119,14 @@ pub struct MonitorReport {
 }
 
 impl MonitorReport {
+    fn starved(&mut self, timing: Timing, consecutive: &mut u64) {
+        self.rebuffer_events += u64::from(*consecutive == 0);
+        *consecutive += BLOCK as u64;
+        self.rebuffer_frames += BLOCK as u64;
+        self.longest_rebuffer_frames = self.longest_rebuffer_frames.max(*consecutive);
+        self.last_rebuffer_ms = Some(timing.at_ms);
+    }
+
     fn callback(&mut self, late: Duration, interval: Duration) {
         // An immediate catch-up call still missed its own scheduled period.
         self.missed_periods += u64::from(late >= PERIOD);
@@ -245,6 +257,7 @@ impl MonitorAudit {
                 let mut playing = false;
                 // Keep logging off the playback clock, including on failure.
                 let mut rebuffer = [None; 12];
+                let mut consecutive = 0;
                 let mut worst = None;
                 #[cfg(target_os = "macos")]
                 if let Err(error) = playback_deadline() {
@@ -269,21 +282,30 @@ impl MonitorAudit {
                         worst = Some(timing);
                     }
                     pilots.report.callback(timing.lateness, timing.interval);
+                    if playing {
+                        pilots.report.max_input_age_ms =
+                            pilots.report.max_input_age_ms.max(timing.input_age_ms);
+                    }
                     previous = tick;
                     output.control.checked.store(now, Ordering::Relaxed);
                     let mut block = [0.0f32; 2 * BLOCK];
                     output.render(&mut block, now);
                     if !output.buffering {
                         playing = true;
+                        consecutive = 0;
                         let (source, _) = output.playback.audit_position();
                         let preview = output.control.recording_offset.load(Ordering::Acquire);
                         pilots.observe(&block, source.saturating_sub(preview));
                     } else if playing {
-                        let index = pilots.report.rebuffer_frames / BLOCK as u64;
-                        if let Some(slot) = rebuffer.get_mut(index as usize) {
-                            *slot = Some(timing);
+                        // Sample the start of distinct interruptions. Still
+                        // count every silent output period, even after 12.
+                        if consecutive == 0 {
+                            let index = pilots.report.rebuffer_events as usize;
+                            if let Some(slot) = rebuffer.get_mut(index) {
+                                *slot = Some(timing);
+                            }
                         }
-                        pilots.report.rebuffer_frames += BLOCK as u64;
+                        pilots.report.starved(timing, &mut consecutive);
                     }
                     // Retain every original deadline, even when behind.
                     next += PERIOD;
@@ -434,6 +456,34 @@ mod tests {
                 assert_eq!(report.first_bad_frame, Some(24000));
             }
         }
+    }
+
+    #[test]
+    fn rebuffer_summary_includes_periods_beyond_the_timing_samples() {
+        let mut report = MonitorReport::default();
+        let mut at_ms = 0;
+        for n in 1..=20 {
+            let mut consecutive = 0;
+            for _ in 0..n {
+                at_ms += 10;
+                report.starved(
+                    Timing {
+                        at_ms,
+                        available: 444,
+                        input_age_ms: 32,
+                        lateness: Duration::ZERO,
+                        interval: PERIOD,
+                    },
+                    &mut consecutive,
+                );
+            }
+            at_ms += 250;
+        }
+        assert_eq!(report.rebuffer_frames, 210 * BLOCK as u64);
+        assert_eq!(report.rebuffer_events, 20);
+        assert_eq!(report.longest_rebuffer_frames, 20 * BLOCK as u64);
+        assert_eq!(report.last_rebuffer_ms, Some(at_ms - 250));
+        assert!(!report.verified(0, 0));
     }
 
     #[test]

@@ -409,10 +409,37 @@ impl Mixer {
         recording: bool,
         extras: Option<&mut Extras>,
     ) -> Result<bool, &'static str> {
+        self.process_timed(raw, Format { channels, rate }, out, recording, extras, None)
+    }
+
+    /// The native session can measure the age of the first sample on its
+    /// own capture clock. This affects headphone safety only. Never trim,
+    /// delay or resample the programme, master, dry tracks or pre-roll.
+    pub fn process_timed(
+        &mut self,
+        raw: &[f32],
+        Format { channels, rate }: Format,
+        out: &mut Vec<f32>,
+        recording: bool,
+        extras: Option<&mut Extras>,
+        age: Option<Duration>,
+    ) -> Result<bool, &'static str> {
         let mix = self.begin(channels, rate, recording)?;
         if !raw.len().is_multiple_of(usize::from(channels)) || raw.is_empty() {
             return Err(CHANGED);
         }
+        let timing = age.map(|age| {
+            let frames = raw.len() / usize::from(channels);
+            // A timestamp earlier than a full buffer must not put later
+            // samples in the future. Clamp a wildly old driver timestamp
+            // well beyond the stale limit before subtracting from Instant.
+            let span = Duration::from_secs_f64(frames as f64 / f64::from(rate));
+            let age = age.max(span).min(Duration::from_secs(1));
+            crate::input::Timing {
+                largest_callback: frames,
+                started: Instant::now().checked_sub(age),
+            }
+        });
         let (l, r) = mix.route.zero_based();
         self.extra.clear();
         out.clear();
@@ -431,7 +458,7 @@ impl Mixer {
                 self.extra.push(extra);
             }
         }
-        self.finish(mix, out, recording, extras, None)
+        self.finish(mix, out, recording, extras, timing.as_ref())
     }
 
     /// CPAL selects only the requested inputs in its callback. After a change,

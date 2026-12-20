@@ -316,7 +316,7 @@ impl Output {
         let available = self.rx.slots();
         let frames = out.len() / 2;
         if self.buffering {
-            if self.rx.peek().is_ok_and(|frame| frame.stale(now)) {
+            if self.playback.stale(now) || self.rx.peek().is_ok_and(|frame| frame.stale(now)) {
                 self.control.stop();
                 return;
             }
@@ -670,6 +670,88 @@ mod tests {
                 assert_eq!(output.rx.slots(), 0);
             }
             assert!(feed.control.stopped());
+        }
+    }
+
+    #[test]
+    fn a_refill_preserves_the_unplayed_filter_tail_but_never_replays_stale_samples() {
+        for age in [0, STALE_MS + 1] {
+            let (mut feed, mut output) = pair(FORMAT, ROUTE);
+            feed.control.enable();
+            // 8 kHz, 512 frames queued. Three callbacks present 384.
+            // The filter has already read the next 48 input frames.
+            let source: Vec<f32> = (0..1024)
+                .flat_map(|i| [i as f32 / 1024., -(i as f32) / 1024.])
+                .collect();
+            for packet in source[..1024].chunks_exact(256) {
+                feed.push(FORMAT, ROUTE, packet);
+            }
+            let mut block = [0_f32; 256];
+            for _ in 0..3 {
+                output.render(&mut block, feed.control.clock());
+                assert!(!output.buffering);
+            }
+            output.render(&mut block, feed.control.clock());
+            assert!(output.buffering);
+            assert_eq!(block, [0.; 256]);
+            for packet in source[1024..].chunks_exact(256) {
+                feed.push(FORMAT, ROUTE, packet);
+            }
+            let now = feed.control.clock() + age;
+            feed.control.written.store(now, Ordering::Relaxed);
+            feed.control.played.store(now, Ordering::Relaxed);
+            output.render(&mut block, now);
+            if age > STALE_MS {
+                assert!(feed.control.stopped());
+                assert_eq!(block, [0.; 256]);
+            } else {
+                assert!(!output.buffering && !feed.control.stopped());
+                // The 3% gain has ramped back up by sample ten.
+                for (got, &input) in block[20..].iter().zip(&source[384 * 2 + 20..]) {
+                    assert_eq!(*got, input * 0.03);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_capture_age_mutes_only_the_headphones_in_preview_and_recording() {
+        for recording in [false, true] {
+            for (age, lag, mute) in [
+                (Some(12), 20, false),
+                (None, 20, false),
+                (Some(210), 70, true),
+                (Some(270), 0, true),
+                (Some(u64::MAX), 0, true),
+            ] {
+                let (control, mut mixer) = crate::programme::programme();
+                let (feed, mut output) = pair(FORMAT, ROUTE);
+                feed.control.enable();
+                control.attach_monitor(feed).unwrap();
+                let mut programme = vec![];
+                for i in 0..5 {
+                    let samples = [0.125 * (i + 1) as f32, -0.25].repeat(80);
+                    mixer
+                        .process_timed(
+                            &samples,
+                            FORMAT,
+                            &mut programme,
+                            recording,
+                            None,
+                            age.map(Duration::from_millis),
+                        )
+                        .unwrap();
+                    assert_eq!(programme, samples);
+                }
+                let mut block = [1_f32; 160];
+                output.render(&mut block, output.control.clock() + lag);
+                assert_eq!(output.control.stopped(), mute);
+                if mute {
+                    assert_eq!(block, [0.; 160]);
+                } else {
+                    assert!(block.chunks_exact(2).all(|x| x[0] > 0. && x[1] < 0.));
+                }
+            }
         }
     }
 
