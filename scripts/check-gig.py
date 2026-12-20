@@ -175,6 +175,17 @@ def memory_sample(*processes):
     return tuple(rss[proc.pid] for proc in processes)
 
 
+def rss_quarters(sizes):
+    # Each reading is 30 s apart. Separate start-up from the steady
+    # state and keep only the medians of four non-overlapping intervals.
+    # This is a trend diagnostic, never a substitute for a queue limit.
+    if len(sizes) < 12:
+        return None
+    from statistics import median
+    n = len(sizes)
+    return [int(median(sizes[i*n//4:(i+1)*n//4])) for i in range(4)]
+
+
 def verify_clock(take, frames, faults):
     header, *events, summary = [json.loads(line) for line in (take / "Clock-check.jsonl").read_bytes().splitlines()]
     assert header["scope"] == "mac-master-pcm-clock" and header["sample_rate"] == 48000
@@ -351,7 +362,8 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 if memory:
                     for label, sizes in zip(("Studio", "Sapflow", "Spare"), zip(*memory)):
                         print(f"{label} RSS KiB, {len(sizes)} readings, "
-                              f"first {sizes[0]}, max {max(sizes)}, last {sizes[-1]}", flush=True)
+                              f"first {sizes[0]}, max {max(sizes)}, last {sizes[-1]}, "
+                              f"quarter medians {rss_quarters(sizes)}", flush=True)
                 if audience:
                     audience.finish()
             time.sleep(grace + 1)

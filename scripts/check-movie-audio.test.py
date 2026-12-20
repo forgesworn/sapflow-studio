@@ -10,7 +10,8 @@ import tempfile
 import unittest
 
 here = Path(__file__).parent
-verify_stems = runpy.run_path(str(here / "check-gig.py"))["verify_stems"]
+gig = runpy.run_path(str(here / "check-gig.py"))
+verify_stems = gig["verify_stems"]
 
 
 class MovieTest(unittest.TestCase):
@@ -56,6 +57,11 @@ class MovieTest(unittest.TestCase):
         swapped = pcm[:]
         swapped[0::2], swapped[1::2] = pcm[1::2], pcm[0::2]
         self.assertEqual(result(swapped), 4)
+
+    def test_trend_retains_last_partial_minute(self):
+        self.assertIsNone(gig["rss_quarters"]([1, 2]))
+        self.assertEqual(gig["rss_quarters"]([1, 2, 999, 4, 5, 6, 7, 8, 9, 10, 11, 15, 15]),
+                         [2, 5, 8, 13])
 
     def test_one_altered_dry_sample_after_roll(self):
         with redirect_stdout(io.StringIO()):
