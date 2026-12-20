@@ -137,7 +137,8 @@ fn main() -> Result<(), &'static str> {
     let mut last_state = None;
     let mut restored = false;
     let mut sending_since = None;
-    let mut requested = false;
+    let mut requested = None;
+    let mut waiting_restore = false;
     let mut radio_since = None;
     // Extended runs only reach generated local and loopback fixtures.
     let duration = args
@@ -204,6 +205,8 @@ fn main() -> Result<(), &'static str> {
     let mut pixels = vec![0u8; PREVIEW_BYTES];
     let mut previous = 0;
     let mut marked = false;
+    #[cfg(target_os = "macos")]
+    let mut mix_selected = false;
     #[cfg(target_os = "macos")]
     let mut title_state = 0;
     let start = Instant::now();
@@ -320,19 +323,36 @@ fn main() -> Result<(), &'static str> {
                 );
                 last_state = current;
             }
-            if current == Some(StreamStatus::Sending) {
-                requested = false;
+            // If a slow new handshake fell back to sound again, the old
+            // request has been consumed. Start a fresh observation window.
+            if current == Some(StreamStatus::Sending)
+                || requested.is_some_and(|n| session.stream_recoveries() != n)
+            {
+                requested = None;
                 radio_since = None;
             }
             if current == Some(StreamStatus::AudioOnly)
-                && !requested
+                && requested.is_none()
                 && radio_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(9)
             {
-                session.restore_video();
-                requested = true;
-                restored = true;
-                heard[2] = false;
-                radio_since = None;
+                // Honour the same recorder roll budget as the live desk.
+                // A refused click must never count as a restoration.
+                let wait = session.restore_wait();
+                if wait.is_zero() {
+                    requested = Some(session.stream_recoveries());
+                    session.restore_video();
+                    restored = true;
+                    heard[2] = false;
+                    radio_since = None;
+                    waiting_restore = false;
+                    println!("{} ms · Requested picture restoration", state.milliseconds);
+                } else if !waiting_restore {
+                    eprintln!(
+                        "{} ms · Waiting {wait:?} to restore picture",
+                        state.milliseconds
+                    );
+                    waiting_restore = true;
+                }
             }
         }
         if matches!(
@@ -431,6 +451,33 @@ fn main() -> Result<(), &'static str> {
                     })
                 );
             }
+            #[cfg(target_os = "macos")]
+            if flag("--stems") {
+                let status = session.mix_status();
+                assert_eq!(status.tracks.saved, 2);
+                assert!(!status.tracks.report_failed);
+                assert_eq!(status.preroll_saved, Some(true));
+                let dir = session.folder().unwrap();
+                for channel in [1, 2] {
+                    let mut frames = 0;
+                    for part in
+                        std::fs::read_dir(dir.join(format!("Dry channel {channel:02}"))).unwrap()
+                    {
+                        let file = part.unwrap();
+                        if file.path().extension().and_then(|s| s.to_str()) == Some("wav") {
+                            let bytes = file.metadata().unwrap().len() - 60;
+                            assert_eq!(bytes % 3, 0);
+                            frames += bytes / 3;
+                        }
+                    }
+                    assert_eq!(frames, session.wav_frames());
+                }
+                println!(
+                    "Dry channels match {} master frames, {} private preview frames",
+                    session.wav_frames(),
+                    status.preroll_frames
+                );
+            }
             assert_eq!(state.clips, 0);
             if losses {
                 use studio_audio::Quiet::*;
@@ -513,7 +560,10 @@ fn main() -> Result<(), &'static str> {
                 if gig {
                     println!("Viewer stereo before, during and after audio-only {heard:?}");
                     assert!(stale || std::env::var_os("STUDIO_TEST_OUTAGE").is_none());
-                    assert!(restored && session.stream_recoveries() >= 3 && heard == [true; 3]);
+                    assert!(
+                        restored && session.stream_recoveries() >= 3 && heard == [true; 3],
+                        "restored={restored}, stereo before/during/after={heard:?}, last={last_state:?}"
+                    );
                 }
             } else {
                 assert!(result.is_none());
@@ -583,6 +633,25 @@ fn main() -> Result<(), &'static str> {
         #[cfg(not(target_os = "macos"))]
         let ready = state.ready();
         if session.folder().is_none() && ready {
+            #[cfg(target_os = "macos")]
+            if flag("--stems") {
+                use studio_audio::{PreRoll, programme::Mix};
+                if !tone {
+                    return Err("Stem checks require generated stereo pilots.");
+                }
+                let status = session.mix_status();
+                if !mix_selected && status.mix.is_some() {
+                    let mut mix = Mix::new(2)?;
+                    mix.tracks.dry = [1, 2, 0, 0];
+                    mix.preroll = PreRoll::Seconds15;
+                    session.set_mix(mix)?;
+                    mix_selected = true;
+                    continue;
+                }
+                if !mix_selected || status.pending || status.preroll_frames < 48000 {
+                    continue;
+                }
+            }
             if !pixels.iter().any(|p| *p != 0)
                 || cfg!(target_os = "macos") && (pixels[0] < 210 || pixels[2] < 210)
             {

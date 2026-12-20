@@ -39,6 +39,9 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
         # Throttle the resumed connection then cut it again while the
         # retained music is still draining. The spare must remain untouched.
     cut_bytes = 0
+    if "STUDIO_TEST_RESTORE_COOLDOWN" in os.environ:
+        assert duration >= 175 and not lead and "STUDIO_TEST_RELAY_FAULT" in os.environ
+        pauses.append(89)
     if duration >= 600:
         drops.extend([duration // 2, duration - 90])
         pauses.append(duration - 65)
@@ -345,6 +348,11 @@ def run(exe, server, duration, root, outage=False, audience=None):
             assert delivery["expired_units"] == delivery["outside_tail_units"] == 0
             if outage == "--retained":
                 assert delivery["reconciled_handoffs"] > 0 and delivery["unverified_handoffs"] == 0
+            if "STUDIO_TEST_RESTORE_COOLDOWN" in client:
+                assert audit and delivery["reconnections"] >= 9
+                with trace.open("rb") as lines:
+                    waits = [line for line in lines if b"Waiting " in line and b"to restore picture" in line]
+                assert waits, "fourth switch never exercised the cooldown"
             work.result()
             assert publisher.returncode == 0
             assert 1 in seen.values() and list(seen.values())[-1] == 2
