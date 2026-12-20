@@ -32,6 +32,7 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 const CONNECTION: &str = "Stream disconnected. Check the receiver.";
 const SLOW: &str = "Stream fell behind. Check the receiver and disk.";
 const MEDIA: &str = "Stream picture or sound was interrupted.";
+const FORMAT_CHANGED: &str = "Stream picture format changed. Check the camera.";
 const REFUSED: &str = "Stream refused. Check the server and stream key.";
 const EXPIRED: &str = "Stream timed out. Check the server and connection.";
 pub fn congested(reason: &str) -> bool {
@@ -313,6 +314,9 @@ impl Progress {
     }
     pub fn take_restore_request(&self) -> bool {
         std::mem::take(&mut self.activity().restore)
+    }
+    pub fn ending(&self) -> bool {
+        self.activity().ending
     }
     /// A normal stop can flush an established connection, never start a new one.
     pub fn end_take(&self) {
@@ -804,6 +808,7 @@ pub struct Broadcast {
     pending: Ordered,
     audio_only: bool,
     config: Option<Vec<u8>>,
+    picture_ended: bool,
 }
 
 impl Broadcast {
@@ -879,11 +884,70 @@ impl Broadcast {
                 audio: audio.is_some(),
             },
             config: None,
+            picture_ended: false,
         })
+    }
+
+    /// The receiver cannot seal an opening picture without a second
+    /// timestamp. Short takes can end before either camera frame arrives.
+    pub fn unstarted_music(&self) -> bool {
+        !self.audio_only
+            && !self.pending.queues[1].is_empty()
+            && self.pending.initial_pictures as usize + self.pending.queues[0].len() < 2
     }
 
     pub fn picture_starved(&self, ms: u64, packet: &Packet) -> bool {
         !self.audio_only && self.pending.picture_starved(ms, packet)
+    }
+
+    fn active_config(&self) -> Option<&[u8]> {
+        self.config.as_deref().or_else(|| {
+            self.pending.queues[0]
+                .iter()
+                .find_map(|(_, packet)| match packet {
+                    Packet::Picture {
+                        avcc: Some(config), ..
+                    } => Some(config.as_slice()),
+                    _ => None,
+                })
+        })
+    }
+
+    /// True when a valid keyframe carries an AVCDecoderConfigurationRecord
+    /// that differs from the configuration already accepted for this stream.
+    pub fn picture_config_changed(&self, packet: &Packet) -> bool {
+        !self.audio_only
+            && matches!(
+                packet,
+                Packet::Picture {
+                    avcc: Some(new),
+                    data,
+                } if !new.is_empty()
+                    && new.len() <= 65536
+                    && !data.is_empty()
+                    && data.len() <= (1 << 20) - 5
+                    && self.active_config().is_some_and(|old| old != new.as_slice())
+            )
+    }
+
+    /// Normal Stop can coincide with a format change, a frozen camera or
+    /// the final AAC encoder burst. Once the picture is unusable, never let
+    /// a late reference frame back in. Keep the authorised socket and flush
+    /// all sound on its original timestamps, then report the picture fault.
+    pub fn push_closing(&mut self, ms: u64, packet: Packet, deadline: Instant) -> Result<()> {
+        if !self.picture_ended
+            && !self.audio_only
+            && self.pending.audio
+            && (self.picture_starved(ms, &packet) || self.picture_config_changed(&packet))
+        {
+            self.picture_ended = true;
+            self.pending.queues[0].clear();
+            self.drain(true, deadline.min(Instant::now() + DRAIN_TIMEOUT))?;
+        }
+        if self.picture_ended && matches!(packet, Packet::Picture { .. }) {
+            return Ok(());
+        }
+        self.push_until(ms, packet, deadline)
     }
 
     pub fn push(&mut self, ms: u64, packet: Packet) -> Result<()> {
@@ -897,9 +961,12 @@ impl Broadcast {
         if self.audio_only && !matches!(packet, Packet::Sound(_)) {
             return Err(MEDIA);
         }
+        if self.picture_config_changed(&packet) {
+            return Err(FORMAT_CHANGED);
+        }
         self.pending.push(ms, packet)?;
         self.drain(
-            self.audio_only,
+            self.audio_only || self.picture_ended,
             deadline.min(Instant::now() + DRAIN_TIMEOUT),
         )
     }
@@ -942,7 +1009,7 @@ impl Broadcast {
                     picture_clock(ms, self.config.is_none(), self.pending.audio);
                 if let Some(new) = avcc {
                     if self.config.as_ref().is_some_and(|old| old != new) {
-                        return Err("Stream picture format changed. Check the camera.");
+                        return Err(FORMAT_CHANGED);
                     }
                     if self.config.is_none() {
                         p.send_avc_config_at(dts, new).map_err(protocol)?;
@@ -1004,7 +1071,11 @@ impl Broadcast {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_until(Instant::now() + DRAIN_TIMEOUT)
+    }
+
+    pub fn finish_until(mut self, until: Instant) -> Result<()> {
         // The camera can stop before the microphone. Finish the accepted
         // AAC tail and the RTMP stream before reporting the sync fault.
         let out_of_sync = match self.pending.latest {
@@ -1014,17 +1085,17 @@ impl Broadcast {
             }
             _ => return Err(MEDIA),
         };
-        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        let deadline = until.min(Instant::now() + DRAIN_TIMEOUT);
         self.drain(true, deadline)?;
         self.wire.publisher.finish().map_err(protocol)?;
         self.wire.pump_until(false, deadline)?;
         self.wire.socket.close();
         drop(self.wire);
         let done = match self.receiver {
-            Some(handle) => Status::Saved(handle.join().map_err(|_| CONNECTION)??),
+            Some(handle) => Status::Saved(rehearsal::saved(handle, deadline)?),
             None => Status::Sent,
         };
-        if out_of_sync {
+        if out_of_sync || self.picture_ended {
             return Err("Stream picture and sound ended out of sync. Check the local take.");
         }
         self.progress.set(done);

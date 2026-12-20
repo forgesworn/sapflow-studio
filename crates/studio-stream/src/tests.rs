@@ -838,6 +838,7 @@ fn open_test_tls_broadcast(addr: SocketAddr, progress: Progress) -> Result<Broad
         },
         audio_only: true,
         config: None,
+        picture_ended: false,
     })
 }
 
@@ -1226,4 +1227,112 @@ fn opening_closing_is_retryable_and_trailing_feed_none_keeps_new_epoch_recovery(
         next.stop_sending().unwrap();
         server2.join().unwrap();
     }
+}
+
+#[test]
+fn progress_ending_reflects_end_take_without_stopping_established_streams() {
+    for status in [Status::Sending, Status::AudioOnly] {
+        let progress = Progress::default();
+        assert!(!progress.ending());
+        progress.set(status);
+        progress.end_take();
+        assert!(progress.ending());
+        assert_eq!(progress.read(), status);
+        assert!(progress.reconnect(1, 9, true).is_err());
+        progress.restore_video();
+        assert!(!progress.take_restore_request());
+    }
+    for status in [
+        Status::Starting,
+        Status::Reconnecting {
+            attempt: 1,
+            limit: 9,
+            audio_only: false,
+        },
+    ] {
+        let progress = Progress::default();
+        progress.set(status);
+        progress.end_take();
+        assert!(progress.ending());
+        assert_eq!(progress.read(), Status::Stopping);
+    }
+}
+
+#[test]
+fn picture_config_changed_detects_new_avcc_before_accepting_and_fails_explicitly() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
+    let receiver = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut rt = sapflow_rtmp::Connection::new(458);
+        let mut buf = [0; 2048];
+        let mut audio = vec![];
+        let mut avccs = vec![];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            assert!(n > 0);
+            rt.feed(&buf[..n]).unwrap();
+            while let Some(ev) = rt.poll().unwrap() {
+                match ev {
+                    sapflow_rtmp::Event::Publish { .. } => rt.accept_publish(),
+                    sapflow_rtmp::Event::Audio { timestamp, data } if data.get(1) == Some(&1) => {
+                        audio.push(timestamp);
+                    }
+                    sapflow_rtmp::Event::Video { data, .. } if data.len() >= 5 && data[1] == 0 => {
+                        avccs.push(data[5..].to_vec());
+                    }
+                    sapflow_rtmp::Event::Finished => return (audio, avccs),
+                    _ => (),
+                }
+            }
+            socket.write_all(&rt.take_output()).unwrap();
+        }
+    });
+    let mut live = Broadcast::open(
+        Destination::Local(server),
+        Some(AacRate::Hz48000),
+        Progress::default(),
+    )
+    .unwrap();
+    let key = |avcc: Vec<u8>| Packet::Picture {
+        avcc: Some(avcc),
+        data: vec![3],
+    };
+    assert!(!live.picture_config_changed(&key(vec![1, 2])));
+
+    // Pre-drain: picture 0 is still queued in Ordered while self.config is None.
+    live.push(0, key(vec![1, 2])).unwrap();
+    assert!(live.config.is_none());
+    assert!(!live.picture_config_changed(&key(vec![1, 2])));
+    assert!(!live.picture_config_changed(&picture(false)));
+    assert!(!live.picture_config_changed(&sound()));
+    assert!(!live.picture_config_changed(&key(vec![])));
+    assert!(!live.picture_config_changed(&Packet::Picture {
+        avcc: Some(vec![9, 9]),
+        data: vec![],
+    }));
+    assert!(live.picture_config_changed(&key(vec![9, 9])));
+    assert_eq!(live.push(33, key(vec![9, 9])), Err(FORMAT_CHANGED));
+    assert!(!retryable(FORMAT_CHANGED));
+    assert_eq!(live.pending.latest[0], Some(0));
+    assert_eq!(live.pending.queues[0].len(), 1);
+    assert_eq!(live.push(33, key(vec![])), Err(MEDIA));
+
+    // Post-drain: self.config is set and queued audio remains intact on rejection.
+    live.push(33, picture(false)).unwrap();
+    live.push(0, sound()).unwrap();
+    live.push(21, sound()).unwrap();
+    live.push(42, sound()).unwrap();
+    assert_eq!(live.config.as_deref(), Some(&[1, 2][..]));
+    assert!(!live.picture_config_changed(&key(vec![1, 2])));
+    assert!(live.picture_config_changed(&key(vec![9, 9])));
+    assert_eq!(live.push(66, key(vec![9, 9])), Err(FORMAT_CHANGED));
+    assert_eq!(live.pending.latest[0], Some(33));
+    let held = live.take_sound();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, 42);
+
+    live.finish().unwrap();
+    assert_eq!(receiver.join().unwrap(), (vec![0, 21], vec![vec![1, 2]]));
 }

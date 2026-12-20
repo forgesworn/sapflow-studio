@@ -3645,6 +3645,7 @@ dependencies = [
  "fdk-aac-rs",
  "image",
  "openh264",
+ "sapflow-rtmp",
  "serde_json",
  "studio-audio",
  "studio-stream",

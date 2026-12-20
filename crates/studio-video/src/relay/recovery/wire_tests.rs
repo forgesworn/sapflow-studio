@@ -1,0 +1,1049 @@
+//! Private loopback regressions with exact, numbered audio payloads.
+use super::*;
+
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "studio-recovery-{label}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_until(deadline: Instant, mut ready: impl FnMut() -> bool) {
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for condition");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// Offer AAC until the publisher's main loop consumes the restore request
+// and clears `discarding`, avoiding any race with `collect_available`
+// inside the previous catch-up drain loop.
+fn activate_restore(
+    owner: &mut Owner,
+    progress: &Progress,
+    next_i: &mut u64,
+    deadline: Instant,
+) -> u64 {
+    progress.restore_video();
+    loop {
+        let i = *next_i;
+        *next_i += 1;
+        let ms = i * 1024 / 48;
+        owner.offer(ms, Packet::Sound(vec![i as u8])).unwrap();
+        let step = Instant::now() + Duration::from_millis(25);
+        while Instant::now() < step {
+            if !owner.queue.discarding.load(Relaxed) && owner.queue.sent.load(Relaxed) >= ms {
+                return ms;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(Instant::now() < deadline, "timed out activating restore");
+    }
+}
+
+#[derive(Default)]
+struct MockConn {
+    audio: Vec<(u32, Vec<u8>)>,
+    video: Vec<(u32, Vec<u8>)>,
+    avcc: Vec<Vec<u8>>,
+    finished: bool,
+}
+
+struct PublishGate {
+    conn_index: usize,
+    arrived: mpsc::SyncSender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+struct MockRtmp {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    conns: Arc<std::sync::Mutex<Vec<MockConn>>>,
+    accept: Option<thread::JoinHandle<()>>,
+}
+
+impl MockRtmp {
+    fn start(gate: Option<PublishGate>) -> Self {
+        use sapflow_rtmp::{Connection, Event};
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::sync::Mutex;
+
+        // Use the same RTMP parser as Sapflow. Stop a chosen publish at
+        // the admission boundary without varying media timestamps.
+        fn serve(mut socket: TcpStream, mut gate: Option<PublishGate>) -> MockConn {
+            let mut received = MockConn::default();
+            socket.set_nodelay(true).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut conn = Connection::new(2);
+            let mut bytes = [0; 16384];
+            while let Ok(n) = socket.read(&mut bytes) {
+                if n == 0 {
+                    break;
+                }
+                conn.feed(&bytes[..n]).unwrap();
+                while let Some(event) = conn.poll().unwrap() {
+                    match event {
+                        Event::Publish { .. } => {
+                            if let Some(g) = gate.take() {
+                                g.arrived.send(()).unwrap();
+                                g.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                            }
+                            conn.accept_publish();
+                        }
+                        Event::Audio { timestamp, data } if data.get(1) == Some(&1) => {
+                            received.audio.push((timestamp, data[2..].to_vec()))
+                        }
+                        Event::Video { timestamp, data } if data.len() >= 5 => match data[1] {
+                            0 => received.avcc.push(data[5..].to_vec()),
+                            1 => received.video.push((timestamp, data[5..].to_vec())),
+                            _ => panic!("Unexpected AVC packet"),
+                        },
+                        Event::Finished => {
+                            received.finished = true;
+                            return received;
+                        }
+                        _ => {}
+                    }
+                }
+                if socket.write_all(&conn.take_output()).is_err() {
+                    break;
+                }
+            }
+            received
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let conns: Arc<Mutex<Vec<MockConn>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_flag = stop.clone();
+        let shared = conns.clone();
+        let accept = thread::spawn(move || {
+            let mut workers = Vec::new();
+            let mut pending_gate = gate;
+            while let Ok((socket, _)) = listener.accept() {
+                if stop_flag.load(Relaxed) {
+                    break;
+                }
+                let index = {
+                    let mut guard = shared.lock().unwrap();
+                    let idx = guard.len();
+                    guard.push(MockConn::default());
+                    idx
+                };
+                let conn_gate = pending_gate.take_if(|g| g.conn_index == index);
+                let slot = shared.clone();
+                workers.push(thread::spawn(move || {
+                    let result = serve(socket, conn_gate);
+                    slot.lock().unwrap()[index] = result;
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+        Self {
+            port,
+            stop,
+            conns,
+            accept: Some(accept),
+        }
+    }
+
+    fn server(&self, audio_fallback: bool) -> Destination {
+        let mut target = LocalServer::new(self.port, "test").unwrap();
+        target.audio_fallback = audio_fallback;
+        Destination::Local(target)
+    }
+
+    fn finish(mut self) -> Vec<MockConn> {
+        self.shutdown();
+        std::mem::take(&mut *self.conns.lock().unwrap())
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Relaxed);
+        let _ = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port));
+        if let Some(handle) = self.accept.take() {
+            handle.join().unwrap();
+        }
+    }
+}
+
+impl Drop for MockRtmp {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[test]
+fn take_end_on_sending_flushes_all_audio_without_handover() {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    // 1) Sending + end_take() + 41 queued AAC (triggers picture_starved at 40) + owner.end().
+    {
+        let mock = MockRtmp::start(None);
+        let dir = TestDir::new("end-40-aac");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        owner
+            .offer(
+                0,
+                Packet::Picture {
+                    avcc: Some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner
+            .offer(
+                33,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        for i in 0u64..2 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        wait_until(deadline, || progress.read() == StreamStatus::Sending);
+        progress.end_take();
+        for i in 2u64..43 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        owner.end();
+        drop(owner);
+        wait_until(deadline, || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.recoveries(), 0);
+        assert!(
+            matches!(progress.read(), StreamStatus::Failed(msg) if msg.contains("out of sync")),
+            "{:?}",
+            progress.read()
+        );
+        assert_eq!(conns.len(), 1);
+        assert!(conns[0].finished);
+        let heard: Vec<u8> = conns[0].audio.iter().map(|(_, b)| b[0]).collect();
+        assert_eq!(heard, (0u8..43).collect::<Vec<_>>());
+    }
+
+    // 2) Sending + end_take() + shed + in-sync end finishes cleanly as Sent without handover.
+    {
+        let mock = MockRtmp::start(None);
+        let dir = TestDir::new("end-shed-sync");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        owner
+            .offer(
+                0,
+                Packet::Picture {
+                    avcc: Some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner
+            .offer(
+                33,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        for i in 0u64..2 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        wait_until(deadline, || progress.read() == StreamStatus::Sending);
+        progress.end_take();
+        owner.queue.shed.store(true, Relaxed);
+        for i in 2u64..4 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        owner
+            .offer(
+                66,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner.end();
+        drop(owner);
+        wait_until(deadline, || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.read(), StreamStatus::Sent);
+        assert_eq!(progress.recoveries(), 0);
+        assert_eq!(conns.len(), 1);
+        assert!(conns[0].finished);
+        let heard: Vec<u8> = conns[0].audio.iter().map(|(_, b)| b[0]).collect();
+        assert_eq!(heard, vec![0, 1, 2, 3]);
+    }
+
+    // 3) opening_rescue + immediate owner.end() delivers all opening AAC via AudioOnly.
+    {
+        let mock = MockRtmp::start(None);
+        let dir = TestDir::new("opening-rescue-end");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        for i in 0u64..120 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        owner.end();
+        drop(owner);
+        wait_until(deadline, || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.read(), StreamStatus::Sent);
+        assert_eq!(progress.recoveries(), 1);
+        assert_eq!(conns.len(), 2);
+        assert!(conns[0].finished);
+        assert!(conns[1].finished);
+        let heard: Vec<u8> = conns[1].audio.iter().map(|(_, b)| b[0]).collect();
+        assert_eq!(heard, (0u8..120).collect::<Vec<_>>());
+    }
+
+    // 4) Explicit cancellation via stop_sending() stops cleanly without reconnecting.
+    {
+        let mock = MockRtmp::start(None);
+        let dir = TestDir::new("cancel-sending");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        owner
+            .offer(
+                0,
+                Packet::Picture {
+                    avcc: Some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner
+            .offer(
+                33,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner.offer(0, Packet::Sound(vec![0])).unwrap();
+        wait_until(deadline, || progress.read() == StreamStatus::Sending);
+        progress.stop_sending();
+        let _ = owner.offer(21, Packet::Sound(vec![1]));
+        owner.end();
+        drop(owner);
+        wait_until(deadline, || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.read(), StreamStatus::Stopped);
+        assert_eq!(progress.recoveries(), 0);
+        assert_eq!(conns.len(), 1);
+    }
+}
+
+#[test]
+fn prepare_handover_returns_true_after_collecting_audio_up_to_end() {
+    let (tx, rx) = mpsc::sync_channel(8);
+    let queue = Arc::new(Queue {
+        rescue_audio: true,
+        ..Queue::default()
+    });
+    let mut owner = Owner {
+        secondary: None,
+        tx,
+        queue: queue.clone(),
+        video: VideoBudget::default(),
+        newest: 0,
+        rate: Arc::default(),
+    };
+    owner.offer(21, Packet::Sound(vec![1])).unwrap();
+    owner.offer(42, Packet::Sound(vec![2])).unwrap();
+    owner.end();
+    let progress = Progress::default();
+    let link = Link {
+        dest: Destination::Local(LocalServer::new(1, "test").unwrap()),
+        audio: Some(AacRate::Hz48000),
+        progress: &progress,
+        queue: &queue,
+        rx: &rx,
+        audio_only: false,
+        attempts: 0,
+        healthy: None,
+    };
+    let mut held = Backlog::default();
+    assert!(link.prepare_handover(&mut held));
+    assert!(queue.discarding.load(Relaxed));
+    assert_eq!(queue.samples.load(Relaxed), 0);
+    assert_eq!(held.sound, [(21, vec![1]), (42, vec![2])]);
+}
+
+#[test]
+fn empty_backlog_restore_switches_to_audio_only_on_stalled_frame_three() {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mock = MockRtmp::start(None);
+    let dir = TestDir::new("empty-restore-switch");
+    let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+    let mut owner = owner.unwrap();
+    let mut next_i = 0u64;
+    while next_i < 105 {
+        owner
+            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+    }
+    wait_until(deadline, || {
+        progress.read() == StreamStatus::AudioOnly
+            && owner.queue.sent.load(Relaxed) >= 104 * 1024 / 48
+    });
+
+    let last_ms = activate_restore(&mut owner, &progress, &mut next_i, deadline);
+    let _ = owner.take_keyframe_request();
+    let cand_ms = last_ms + 40;
+    let open1_ms = cand_ms + 20;
+    let open2_ms = open1_ms + 33;
+
+    // Candidate keyframe triggers restore; open A/V with empty held backlog.
+    owner
+        .offer(
+            cand_ms,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    wait_until(deadline, || {
+        matches!(
+            progress.read(),
+            StreamStatus::Reconnecting {
+                audio_only: false,
+                ..
+            }
+        ) && !owner.queue.discarding.load(Relaxed)
+            && owner.take_keyframe_request()
+    });
+
+    // Two opening pictures without audio leave status in Reconnecting.
+    owner
+        .offer(
+            open1_ms,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    owner
+        .offer(
+            open2_ms,
+            Packet::Picture {
+                avcc: None,
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    wait_until(deadline, || {
+        owner.queue.samples.load(Relaxed) == 0 && owner.queue.sent.load(Relaxed) >= cand_ms
+    });
+    assert!(matches!(
+        progress.read(),
+        StreamStatus::Reconnecting {
+            audio_only: false,
+            ..
+        }
+    ));
+
+    // Frame 3 at +1000 ms plus subsequent AAC must switch cleanly to AudioOnly.
+    owner
+        .offer(
+            open2_ms + 1000,
+            Packet::Picture {
+                avcc: None,
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    for _ in 0..10 {
+        owner
+            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+    }
+    wait_until(deadline, || progress.read() == StreamStatus::AudioOnly);
+    for _ in 0..5 {
+        owner
+            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+    }
+    owner.end();
+    drop(owner);
+    wait_until(deadline, || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    let conns = mock.finish();
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    assert_eq!(conns.len(), 4);
+    assert!(conns[2].finished);
+    let heard: Vec<u8> = conns[1]
+        .audio
+        .iter()
+        .chain(&conns[3].audio)
+        .map(|(_, b)| b[0])
+        .collect();
+    assert_eq!(heard, (0..next_i as u8).collect::<Vec<_>>());
+}
+
+#[test]
+fn avcc_change_rescues_audio_with_fallback_and_fails_without() {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for fallback in [true, false] {
+        let mock = MockRtmp::start(None);
+        let dir = TestDir::new(if fallback {
+            "avcc-fallback"
+        } else {
+            "avcc-strict"
+        });
+        let (progress, _, owner) = publisher(mock.server(fallback), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        owner
+            .offer(
+                0,
+                Packet::Picture {
+                    avcc: Some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner
+            .offer(
+                33,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        for i in 0u64..2 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        wait_until(deadline, || {
+            progress.read() == StreamStatus::Sending && owner.queue.sent.load(Relaxed) >= 21
+        });
+        for i in 2u64..7 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        wait_until(deadline, || {
+            owner.queue.samples.load(Relaxed) == 0
+                && owner.queue.sent.load(Relaxed) >= 6 * 1024 / 48
+        });
+        owner
+            .offer(
+                150,
+                Packet::Picture {
+                    avcc: Some(vec![9, 9]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        if fallback {
+            wait_until(deadline, || progress.read() == StreamStatus::AudioOnly);
+            for i in 7u64..12 {
+                owner
+                    .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                    .unwrap();
+            }
+            owner.end();
+            drop(owner);
+            wait_until(deadline, || {
+                progress.read().finished() && !progress.report_pending()
+            });
+            let conns = mock.finish();
+            assert_eq!(progress.read(), StreamStatus::Sent);
+            assert_eq!(progress.recoveries(), 1);
+            assert_eq!(conns.len(), 2);
+            assert!(conns[0].finished);
+            assert!(conns[1].finished);
+            assert_eq!(conns[0].avcc, vec![vec![1, 2]]);
+            let heard: Vec<u8> = conns[0]
+                .audio
+                .iter()
+                .chain(&conns[1].audio)
+                .map(|(_, b)| b[0])
+                .collect();
+            assert_eq!(heard, (0u8..12).collect::<Vec<_>>());
+        } else {
+            wait_until(deadline, || progress.read().finished());
+            drop(owner);
+            let conns = mock.finish();
+            assert_eq!(
+                progress.read(),
+                StreamStatus::Failed("Stream picture format changed. Check the camera.")
+            );
+            assert_eq!(progress.recoveries(), 0);
+            assert_eq!(conns.len(), 1);
+            assert_eq!(conns[0].avcc, vec![vec![1, 2]]);
+        }
+    }
+}
+
+#[test]
+fn rejected_or_stalled_restore_resets_discarding_and_clears_shed() {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for stall_with_shed in [false, true] {
+        let mock = MockRtmp::start(None);
+        let dir = TestDir::new(if stall_with_shed {
+            "restore-stalled"
+        } else {
+            "restore-rejected"
+        });
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        let mut next_i = 0u64;
+        while next_i < 105 {
+            owner
+                .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+                .unwrap();
+            next_i += 1;
+        }
+        wait_until(deadline, || {
+            progress.read() == StreamStatus::AudioOnly
+                && owner.queue.sent.load(Relaxed) >= 104 * 1024 / 48
+        });
+        let last_ms = activate_restore(&mut owner, &progress, &mut next_i, deadline);
+        let marker = last_ms + 40;
+        if stall_with_shed {
+            owner.queue.shed.store(true, Relaxed);
+            owner
+                .offer(
+                    marker,
+                    Packet::Picture {
+                        avcc: None,
+                        data: vec![3],
+                    },
+                )
+                .unwrap();
+        } else {
+            progress.end_take();
+            owner
+                .offer(
+                    marker,
+                    Packet::Picture {
+                        avcc: Some(vec![1, 2]),
+                        data: vec![3],
+                    },
+                )
+                .unwrap();
+        }
+        owner
+            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+        wait_until(deadline, || {
+            owner.queue.samples.load(Relaxed) == 0 && owner.queue.sent.load(Relaxed) >= marker
+        });
+        assert!(owner.queue.discarding.load(Relaxed));
+        assert!(!owner.queue.shed.load(Relaxed));
+        assert!(!owner.take_keyframe_request());
+        assert_eq!(progress.read(), StreamStatus::AudioOnly);
+
+        owner
+            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+        owner.end();
+        drop(owner);
+        wait_until(deadline, || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.read(), StreamStatus::Sent);
+        assert_eq!(conns.len(), 2);
+        let heard: Vec<u8> = conns[1].audio.iter().map(|(_, b)| b[0]).collect();
+        assert_eq!(heard, (0..next_i as u8).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn non_fallback_reconnect_drains_stale_queue_and_avoids_full() {
+    let mock = MockRtmp::start(None);
+    let dest = mock.server(false);
+    let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+    let queue = Arc::new(Queue {
+        rescue_audio: false,
+        ..Queue::default()
+    });
+    let progress = queue.progress.clone();
+    let mut initial =
+        Broadcast::open(dest.clone(), Some(AacRate::Hz48000), progress.clone()).unwrap();
+    initial
+        .push(
+            0,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    initial
+        .push(
+            33,
+            Packet::Picture {
+                avcc: None,
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    initial.push(0, Packet::Sound(vec![4])).unwrap();
+    assert_eq!(progress.read(), StreamStatus::Sending);
+    drop(initial);
+
+    let mut owner = Owner {
+        secondary: None,
+        tx,
+        queue: queue.clone(),
+        video: VideoBudget::default(),
+        newest: 0,
+        rate: Arc::default(),
+    };
+    for i in 0..570u64 {
+        let packet = if i % 2 == 0 {
+            Packet::Picture {
+                avcc: (i == 0).then(|| vec![1, 2]),
+                data: vec![5; 64],
+            }
+        } else {
+            Packet::Sound(vec![6; 32])
+        };
+        owner.offer(100 + i * 10, packet).unwrap();
+    }
+    assert_eq!(queue.samples.load(Relaxed), 570);
+
+    let mut link = Link {
+        dest,
+        audio: Some(AacRate::Hz48000),
+        progress: &progress,
+        queue: &queue,
+        rx: &rx,
+        audio_only: false,
+        attempts: 0,
+        healthy: None,
+    };
+    let mut held = Backlog {
+        progress: Some(progress.clone()),
+        ..Default::default()
+    };
+    let stream = link.reconnect(false, &mut held).unwrap();
+    assert_eq!(queue.samples.load(Relaxed), 0);
+    assert_eq!(queue.bytes.load(Relaxed), 0);
+    assert!(held.sound.is_empty());
+    assert_eq!(progress.delivery().expired, 0);
+    assert!(!queue.discarding.load(Relaxed));
+
+    for i in 0..20u64 {
+        owner
+            .offer(
+                10_000 + i * 33,
+                Packet::Picture {
+                    avcc: (i == 0).then(|| vec![1, 2]),
+                    data: vec![7; 64],
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(queue.samples.load(Relaxed), 20);
+    stream.stop_sending().unwrap();
+    let _ = mock.finish();
+}
+
+#[test]
+fn held_over_opening_hold_skips_opening_and_hands_over_cleanly() {
+    // Unit check: held > 750 ms skips opening immediately without requesting a keyframe.
+    {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let queue = Arc::new(Queue {
+            rescue_audio: true,
+            ..Queue::default()
+        });
+        let mut owner = Owner {
+            secondary: None,
+            tx,
+            queue: queue.clone(),
+            video: VideoBudget::default(),
+            newest: 0,
+            rate: Arc::default(),
+        };
+        let progress = Progress::default();
+        let link = Link {
+            dest: Destination::Local(LocalServer::new(1, "test").unwrap()),
+            audio: Some(AacRate::Hz48000),
+            progress: &progress,
+            queue: &queue,
+            rx: &rx,
+            audio_only: false,
+            attempts: 1,
+            healthy: None,
+        };
+        let mut held = Backlog::default();
+        held.push(0, Packet::Sound(vec![1]));
+        held.push(751, Packet::Sound(vec![2]));
+        let start = Instant::now();
+        assert!(link.opening(&mut held, Some(0)).unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(!owner.take_keyframe_request());
+
+        // Growing past 750 ms during opening also exits immediately.
+        let mut growing = Backlog::default();
+        growing.push(0, Packet::Sound(vec![1]));
+        owner.offer(751, Packet::Sound(vec![2])).unwrap();
+        let start = Instant::now();
+        assert!(link.opening(&mut growing, Some(0)).unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(growing.sound.len(), 2);
+
+        // Changed avcC between first and second opening pictures falls back to AudioOnly.
+        let mut empty = Backlog::default();
+        owner
+            .offer(
+                100,
+                Packet::Picture {
+                    avcc: Some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner
+            .offer(
+                133,
+                Packet::Picture {
+                    avcc: Some(vec![9, 9]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        assert!(link.opening(&mut empty, Some(100)).unwrap().is_none());
+    }
+
+    // End-to-end: held growing > 750 ms during restore handshake skips opening and calls handover().
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (arrived_tx, arrived_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let mock = MockRtmp::start(Some(PublishGate {
+        conn_index: 2,
+        arrived: arrived_tx,
+        release: release_rx,
+    }));
+    let dir = TestDir::new("held-skip-opening");
+    let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+    let mut owner = owner.unwrap();
+    let mut next_i = 0u64;
+    while next_i < 105 {
+        owner
+            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+    }
+    wait_until(deadline, || {
+        progress.read() == StreamStatus::AudioOnly
+            && owner.queue.sent.load(Relaxed) >= 104 * 1024 / 48
+    });
+    let last_ms = activate_restore(&mut owner, &progress, &mut next_i, deadline);
+    owner
+        .offer(
+            last_ms + 40,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Offer 40 AAC units (~832 ms > 750 ms) while connection 2's publish is pending.
+    for _ in 0..40 {
+        owner
+            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+    }
+    let start = Instant::now();
+    release_tx.send(()).unwrap();
+    wait_until(deadline, || progress.read() == StreamStatus::AudioOnly);
+    assert!(start.elapsed() < Duration::from_millis(500));
+
+    owner.end();
+    drop(owner);
+    wait_until(deadline, || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    let conns = mock.finish();
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    assert_eq!(conns.len(), 4);
+    assert!(conns[2].finished);
+    assert!(conns[2].video.is_empty());
+    let heard: Vec<u8> = conns[1]
+        .audio
+        .iter()
+        .chain(&conns[3].audio)
+        .map(|(_, b)| b[0])
+        .collect();
+    assert_eq!(heard, (0..next_i as u8).collect::<Vec<_>>());
+}
+
+#[test]
+fn closing_stalled_picture_never_strands_aac_on_the_existing_socket() {
+    for failure in ["format", "jump", "freeze"] {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mock = MockRtmp::start(None);
+        let dir = TestDir::new("end-video");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        owner
+            .offer(
+                0,
+                Packet::Picture {
+                    avcc: Some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        owner
+            .offer(
+                33,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+        for i in 0u64..2 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        wait_until(deadline, || progress.read() == StreamStatus::Sending);
+        progress.end_take();
+
+        if failure != "freeze" {
+            owner
+                .offer(
+                    if failure == "jump" { 1033 } else { 66 },
+                    Packet::Picture {
+                        avcc: Some(if failure == "format" {
+                            vec![1, 3]
+                        } else {
+                            vec![1, 2]
+                        }),
+                        data: vec![3],
+                    },
+                )
+                .unwrap();
+        }
+        for i in 2u64..80 {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        owner.end();
+        drop(owner);
+        wait_until(deadline, || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.recoveries(), 0);
+        assert!(
+            matches!(progress.read(), StreamStatus::Failed(msg) if msg.contains("out of sync")),
+            "{:?}",
+            progress.read()
+        );
+        assert_eq!(conns.len(), 1);
+        assert!(conns[0].finished);
+        let heard: Vec<u8> = conns[0].audio.iter().map(|(_, b)| b[0]).collect();
+        assert_eq!(heard, (0u8..80).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn end_before_opening_or_during_authorisation_keeps_every_unoffered_unit() {
+    for (count, gate) in [(1, false), (31, false), (104, false), (106, true)] {
+        let (arrived, waiting) = mpsc::sync_channel(1);
+        let (release, gate_rx) = mpsc::sync_channel(1);
+        let mock = MockRtmp::start(gate.then_some(PublishGate {
+            conn_index: 1,
+            arrived,
+            release: gate_rx,
+        }));
+        let dir = TestDir::new("short-take");
+        let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+        let mut owner = owner.unwrap();
+        for i in 0..count {
+            owner
+                .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+                .unwrap();
+        }
+        if gate {
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        owner.end();
+        drop(owner);
+        if gate {
+            release.send(()).unwrap();
+        }
+        wait_until(Instant::now() + Duration::from_secs(6), || {
+            progress.read().finished() && !progress.report_pending()
+        });
+        let conns = mock.finish();
+        assert_eq!(progress.read(), StreamStatus::Sent, "{count} packets");
+        assert_eq!(conns.len(), 2);
+        assert!(conns.iter().all(|peer| peer.finished));
+        assert_eq!(
+            conns
+                .iter()
+                .flat_map(|peer| peer.audio.iter().map(|(_, b)| b[0]))
+                .collect::<Vec<_>>(),
+            (0..count as u8).collect::<Vec<_>>()
+        );
+    }
+}

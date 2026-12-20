@@ -12,6 +12,38 @@ const DISK: &str = "Cannot write the stream copy. Check free space.";
 const SHORT: &str = "No complete stream segment. Record for at least five seconds.";
 pub(super) type Receiver = thread::JoinHandle<Result<u64>>;
 
+// A receiver stuck in the filesystem owns only its private copy and
+// socket. Never claim it was saved, or keep the desk waiting on sync_all.
+pub(super) fn saved(handle: Receiver, deadline: Instant) -> Result<u64> {
+    while !handle.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Timed out saving the rehearsal stream. Check the local master.");
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    handle.join().map_err(|_| CONNECTION)?
+}
+
+#[test]
+fn blocked_receiver_cannot_claim_a_saved_copy() {
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let writer = thread::spawn(move || {
+        let _ = blocked.recv_timeout(Duration::from_secs(2));
+        Ok(5)
+    });
+    assert!(
+        saved(writer, Instant::now())
+            .unwrap_err()
+            .contains("Timed out")
+    );
+    drop(release);
+    assert_eq!(
+        saved(thread::spawn(|| Ok(7)), Instant::now() + DRAIN_TIMEOUT),
+        Ok(7)
+    );
+}
+
 fn pair() -> io::Result<(TcpStream, TcpStream)> {
     // Bind before connecting. Only our own socket pair ever exchanges bytes.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
