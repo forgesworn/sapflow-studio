@@ -252,6 +252,9 @@ def run(exe, server, duration, root, outage=False, audience=None):
     verify = root / "verify-gig"
     subprocess.run(["cc", "-O2", "-Wall", "-Werror", Path(__file__).with_suffix(".c"), "-o", verify],
                    check=True, timeout=30)
+    if "STUDIO_TEST_SEPARATE_SYNC" in os.environ:
+        assert "STUDIO_TEST_MUSIC" in os.environ
+        subprocess.run([verify, "--calibrate"], check=True, timeout=15)
     grace = 12 if outage == "--retained" else 4
     settings = dict(SAPFLOW_HTTP_ADDR=f"{host}:{http}", SAPFLOW_HTTP_THREADS="2",
                     SAPFLOW_RTMP_ADDR=f"{host}:{rtmp}", SAPFLOW_SRT_ADDR=f"{host}:{port(socket.SOCK_DGRAM)}",
@@ -397,8 +400,11 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 verify_packets = runpy.run_path(str(Path(__file__).with_name("check-packets.py")))["verify"]
                 [spare] = (root / "spare/live/event-backup").glob("*.mp4")
                 print("Independent encrypted backup", report(spare), flush=True)
-                check_pilots(verify, spare)
+                # Record encoder-to-receiver completeness independently
+                # of the spectral audit, even if one pilot later fails.
                 verify_packets(trace, [spare], sum(frames))
+                verify_packets(trace, recordings, sum(frames))
+                check_pilots(verify, spare)
             received = 0
             parts = []
             for path in recordings:
@@ -415,7 +421,6 @@ def run(exe, server, duration, root, outage=False, audience=None):
             delivery = json.loads((take / "Stream-check.json").read_bytes())
             print("Primary across all faults", delivery, flush=True)
             if audit:
-                verify_packets(trace, recordings, sum(frames))
                 runpy.run_path(str(Path(__file__).with_name("check-packets.py")))["verify_receipt"](
                     trace, sum(frames), delivery)
                 if "STUDIO_TEST_PICTURE_CLOCK" in client:

@@ -107,7 +107,13 @@ CMSampleBufferRef SFPulse(int64_t frame) {
     bool loss = getenv("STUDIO_TEST_LOSS") != NULL;
     bool stress = getenv("STUDIO_STRESS_PATTERN") != NULL;
     bool markers = getenv("STUDIO_TEST_MARKERS") != NULL;
+    double syncHz = 1000.;
 #ifdef SF_AUDIT_ENCODER
+    // A file can start on any AAC packet. The 1 kHz cue leaks into
+    // the 880 Hz bin when a 50 ms analysis straddles its trailing edge.
+    // Isolate the cue in the score rehearsal only. Leave both channel
+    // pilots, noise, music, pulse timing and amplitude unchanged.
+    if (getenv("STUDIO_TEST_SEPARATE_SYNC") && getenv("STUDIO_TEST_MUSIC")) syncHz = 3000.;
     // Four changing bass notes and sixteen plucked notes. Different
     // attacks on each side leave ample headroom for the pilots and pulse.
     bool music = getenv("STUDIO_TEST_MUSIC") != NULL;
@@ -118,7 +124,7 @@ CMSampleBufferRef SFPulse(int64_t frame) {
     uint32_t seed = 1 + (uint32_t)frame;
     for (size_t i = 0; i < frames; i++) {
         double t = (double)(frame % 30 * frames + i) / 48000.;
-        double wave = frame % 30 < 3 ? 0.36 * sin(2 * M_PI * 1000. * t) : 0.;
+        double wave = frame % 30 < 3 ? 0.36 * sin(2 * M_PI * syncHz * t) : 0.;
         // Two quiet, different pilot tones catch a silent, swapped or folded channel.
         pair[2 * i] = wave + 0.04 * sin(2 * M_PI * 440. * t);
         pair[2 * i + 1] = wave + 0.04 * sin(2 * M_PI * 880. * t);

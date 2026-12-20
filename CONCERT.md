@@ -116,10 +116,19 @@ movie="$PWD/target/release/examples/movie-check"
 python3 -B scripts/check-picture-clock.test.py
 python3 -B scripts/check-festival.test.py
 export STUDIO_TEST_MUSIC=1 STUDIO_TEST_PICTURE_CLOCK=1 STUDIO_TEST_TS_CONCERT=1
+export STUDIO_TEST_SEPARATE_SYNC=1
 export STUDIO_TEST_CUT_OFFSET_MS=791 STUDIO_TEST_BLACKOUT_SECONDS=10
 bash scripts/check-desk-gig.sh "$movie" "$SAPFLOW" 1805
 caffeinate -i python3 -B scripts/check-festival.py --desk "$movie" "$SAPFLOW"
 ```
+
+The score rehearsal uses a 3 kHz cue with the same 100 ms duration and
+level as the standard 1 kHz cue. The standard cue can leak into the 880 Hz
+channel check when a new file starts between beats. Calibration slides a
+50 ms window one sample at a time across 32 seconds of generated music and
+noise. It must reproduce leakage at 1 kHz and pass at 3 kHz. The 440 and
+880 Hz pilots retain their original levels and channel separation limits.
+Check the encoder digests before diagnosing any pilot failure.
 
 Allow more than eight hours. Each two-hour set has a new temporary APFS
 volume for the second WAV, a private RTMPS path and an independent
