@@ -883,7 +883,15 @@ fn spawn_rtmps_successor(epoch: u128) -> (SocketAddr, thread::JoinHandle<()>) {
                         );
                         transport::test_tls::write_all(&mut server, &mut tcp, &start);
                     }
-                    sapflow_rtmp::Event::Finished => return,
+                    sapflow_rtmp::Event::Finished => {
+                        server.send_close_notify();
+                        while server.wants_write() {
+                            if server.write_tls(&mut tcp).is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
                     _ => (),
                 }
             }
@@ -894,6 +902,21 @@ fn spawn_rtmps_successor(epoch: u128) -> (SocketAddr, thread::JoinHandle<()>) {
         }
     });
     (addr, handle)
+}
+
+#[test]
+fn a_blocked_tls_close_keeps_the_release_reader_in_charge() {
+    for blocked in [1, 3] {
+        let (addr, peer) = spawn_rtmps_successor(23);
+        let mut stream = open_test_tls_broadcast(addr, Progress::default()).unwrap();
+        stream.push(0, sound()).unwrap();
+        let before = stream.wire.socket.writes;
+        stream.wire.socket.blocked_writes = blocked;
+        stream.handover().unwrap();
+        assert_eq!(stream.wire.socket.blocked_writes, 0);
+        assert!(stream.wire.socket.writes > before);
+        peer.join().unwrap();
+    }
 }
 
 #[test]

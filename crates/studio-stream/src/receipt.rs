@@ -229,7 +229,9 @@ impl Tail {
     // terminal count can confirm a clean stop without a successor.
     pub(super) fn terminal(&self) -> Option<bool> {
         self.receipt
-            .filter(|_| self.attempted && self.confirm_close)
+            // Legacy SF1 only reports shutdown. A received count
+            // still overrides an otherwise clean socket release.
+            .filter(|_| self.attempted && (self.confirm_close || self.stopped.is_some()))
             .map(|sent| self.stopped == Some(sent))
     }
 
@@ -458,6 +460,29 @@ mod tests {
             assert_eq!(parsed && parser.closing(&mut tail), valid);
             assert_eq!(tail.stopped.is_some(), valid);
         }
+    }
+
+    #[test]
+    fn a_short_unsolicited_legacy_shutdown_refutes_clean_delivery() {
+        let mut sent = Tail {
+            receipt: Some(Receipt {
+                epoch: 42,
+                count: 8,
+            }),
+            attempted: true,
+            ..Default::default()
+        };
+        assert_eq!(sent.terminal(), None);
+        sent.stopped = Some(Receipt {
+            epoch: 42,
+            count: 7,
+        });
+        assert_eq!(sent.terminal(), Some(false));
+        sent.stopped = sent.receipt;
+        assert_eq!(sent.terminal(), Some(true));
+        sent.stopped = None;
+        sent.confirm_close = true;
+        assert_eq!(sent.terminal(), Some(false));
     }
 
     #[test]

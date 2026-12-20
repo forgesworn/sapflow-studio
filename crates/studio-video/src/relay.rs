@@ -1,6 +1,9 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{
+        AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 use std::{
     sync::mpsc::{self, SyncSender},
@@ -51,6 +54,8 @@ const AUDIO_FULL: &str = "Stream audio queue filled. Check the computer load.";
 struct Queue {
     progress: Progress,
     samples: AtomicUsize,
+    pictures: AtomicUsize,
+    picture_bytes: AtomicUsize,
     shed: AtomicBool,
     sent: AtomicU64,
     discarding: AtomicBool,
@@ -64,7 +69,11 @@ struct Queue {
     bytes: AtomicUsize,
 }
 impl Queue {
-    fn consumed(&self, bytes: usize) {
+    fn consumed(&self, bytes: usize, packet: &Packet) {
+        if matches!(packet, Packet::Picture { .. }) {
+            self.pictures.fetch_sub(1, Relaxed);
+            self.picture_bytes.fetch_sub(bytes, Relaxed);
+        }
         self.bytes.fetch_sub(bytes, Relaxed);
         self.samples.fetch_sub(1, Relaxed);
     }
@@ -331,8 +340,10 @@ impl Owner {
         self.newest = self.newest.max(ms);
         if self.queue.rescue_audio
             && matches!(packet, Packet::Picture { .. })
-            && (self.queue.samples.load(Relaxed) >= PICTURE_LIMIT
-                || self.queue.bytes.load(Relaxed).saturating_add(bytes) > PICTURE_BYTES)
+            && (self.queue.pictures.load(Relaxed) >= PICTURE_LIMIT
+                || self.queue.picture_bytes.load(Relaxed).saturating_add(bytes) > PICTURE_BYTES
+                || self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
+                || self.queue.bytes.load(Relaxed).saturating_add(bytes) > QUEUE_BYTES)
         {
             // Dropping one reference picture invalidates further inter
             // frames. Do not let another through until the network worker
@@ -348,13 +359,24 @@ impl Owner {
             self.queue.progress.fail(FULL);
             return Err(FULL);
         }
+        // Music has its own reserve. During RTMPS setup its 47
+        // packets/s must not spend a single picture slot.
+        if matches!(packet, Packet::Picture { .. }) {
+            self.queue.pictures.fetch_add(1, Relaxed);
+            self.queue.picture_bytes.fetch_add(bytes, Relaxed);
+        }
         self.queue.samples.fetch_add(1, Relaxed);
         self.queue.bytes.fetch_add(bytes, Relaxed);
         if let Err(error) = self
             .tx
             .try_send(Message::Sample(Instant::now(), ms, bytes, packet))
         {
-            self.queue.consumed(bytes);
+            let (mpsc::TrySendError::Disconnected(Message::Sample(_, _, _, ref packet))
+            | mpsc::TrySendError::Full(Message::Sample(_, _, _, ref packet))) = error
+            else {
+                unreachable!()
+            };
+            self.queue.consumed(bytes, packet);
             if matches!(error, mpsc::TrySendError::Disconnected(_)) {
                 // The worker owns its diagnostic, including a refused publish.
                 return Err("Stream connection ended.");
@@ -370,16 +392,16 @@ impl Owner {
             sender.end();
         }
         let _ = self.queue.ended_at.set(Instant::now());
-        self.queue.ended.store(true, Relaxed);
         let _ = self.queue.sealed.set(());
         let _ = self.tx.try_send(Message::End);
+        self.queue.ended.store(true, Release);
     }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
         let _ = self.queue.sealed.set(());
-        if !self.queue.ended.load(Relaxed) {
+        if !self.queue.ended.load(Acquire) {
             self.queue.abandoned.store(true, Relaxed);
             if let Some(sender) = &self.secondary {
                 sender.source_lost();
@@ -595,6 +617,43 @@ fn native_pcm_overflow_fails_before_pending_delivery_can_report_success() {
 }
 
 #[test]
+fn a_slow_open_does_not_charge_music_to_the_picture_budget() {
+    let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+    let mut owner = Owner {
+        secondary: None,
+        tx,
+        queue: Arc::new(Queue {
+            rescue_audio: true,
+            ..Queue::default()
+        }),
+        video: VideoBudget::default(),
+        newest: 0,
+        rate: Arc::default(),
+    };
+    for i in 0..PICTURE_LIMIT as u64 {
+        owner.offer(i * 21, Packet::Sound(vec![3; 768])).unwrap();
+        owner
+            .offer(
+                i * 21,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![2; PICTURE_BYTES / PICTURE_LIMIT],
+                },
+            )
+            .unwrap();
+    }
+    assert!(!owner.queue.shed.load(Relaxed));
+    assert_eq!(owner.queue.pictures.load(Relaxed), PICTURE_LIMIT);
+    assert_eq!(owner.queue.samples.load(Relaxed), PICTURE_LIMIT * 2);
+    while let Ok(Message::Sample(_, _, size, packet)) = rx.try_recv() {
+        owner.queue.consumed(size, &packet);
+    }
+    assert_eq!(owner.queue.pictures.load(Relaxed), 0);
+    assert_eq!(owner.queue.picture_bytes.load(Relaxed), 0);
+    assert_eq!(owner.queue.bytes.load(Relaxed), 0);
+}
+
+#[test]
 fn a_stalled_publisher_sheds_the_gop_and_keeps_an_ordered_end_slot() {
     let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
     let mut owner = Owner {
@@ -628,7 +687,7 @@ fn a_stalled_publisher_sheds_the_gop_and_keeps_an_ordered_end_slot() {
         let Message::Sample(_, ms, size, packet) = rx.try_recv().unwrap() else {
             panic!("early end")
         };
-        owner.queue.consumed(size);
+        owner.queue.consumed(size, &packet);
         assert_eq!(ms, at as u64);
         assert_eq!(matches!(packet, Packet::Sound(_)), at >= PICTURE_LIMIT);
     }

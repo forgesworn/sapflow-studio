@@ -220,6 +220,8 @@ pub(super) struct Transport {
     app_buffered: bool,
     read_more: bool,
     pub(super) writes: u64,
+    #[cfg(test)]
+    pub(super) blocked_writes: u8,
 }
 
 impl Transport {
@@ -238,6 +240,8 @@ impl Transport {
             app_buffered: false,
             read_more: false,
             writes: 0,
+            #[cfg(test)]
+            blocked_writes: 0,
         })
     }
 
@@ -331,6 +335,11 @@ impl Transport {
             && !self.write_failed
             && self.tls.as_ref().is_some_and(|t| t.wants_write())
         {
+            #[cfg(test)]
+            if self.blocked_writes > 0 {
+                self.blocked_writes -= 1;
+                return Ok(());
+            }
             let tls = self.tls.as_mut().expect("checked above");
             match tls.write_tls(&mut self.socket) {
                 Ok(0) => self.write_failed = true,
@@ -367,6 +376,18 @@ impl Transport {
     // One non-blocking step. The caller owns deadlines and cancellation.
     pub(super) fn service(&mut self) -> Result<()> {
         self.service_step(false)
+    }
+
+    // While sealing the final application write, leave any terminal
+    // plaintext in rustls for the receipt reader. It must not prevent
+    // the remaining TLS records from reaching the socket.
+    pub(super) fn service_close(&mut self) -> Result<()> {
+        self.service_step(true)?;
+        if self.write_failed {
+            Err(CONNECTION)
+        } else {
+            Ok(())
+        }
     }
 
     pub(super) fn read_pending(&self) -> bool {

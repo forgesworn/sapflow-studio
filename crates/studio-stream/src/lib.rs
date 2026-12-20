@@ -580,21 +580,29 @@ impl Wire {
                 return Err(SLOW);
             }
             self.progress.check()?;
-            if let Err(err) = self.socket.service() {
+            // Keep the final buffer and its completion marker across
+            // partial TLS flushes. Only the terminal reader may consume
+            // the reply, even if an earlier acknowledgement is pending.
+            let sealing = closing
+                && offset > 0
+                && offset == bytes.len()
+                && self.publisher.queued_output_bytes() == 0;
+            let service = if sealing {
+                self.socket.service_close()
+            } else {
+                self.socket.service()
+            };
+            if let Err(err) = service {
                 if err == CONNECTION {
                     let _ = self.drain_reads(&mut buf, deadline);
                 }
                 return Err(err);
             }
-            // Once closeStream has left the socket, only the terminal
-            // reader may consume the reply. A concurrent pong or an
-            // extra TLS flush must not turn the expected FIN into loss.
-            if closing
-                && offset > 0
-                && offset == bytes.len()
-                && self.socket.flushed()
-                && self.publisher.queued_output_bytes() == 0
-            {
+            if sealing {
+                if !self.socket.flushed() {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
                 self.publisher.recycle_output(bytes);
                 return Ok(());
             }

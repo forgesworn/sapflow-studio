@@ -143,7 +143,7 @@ fn collect_available(rx: &mpsc::Receiver<Message>, queue: &Queue, held: &mut Bac
         let Message::Sample(_, ms, size, packet) = message else {
             return true;
         };
-        queue.consumed(size);
+        queue.consumed(size, &packet);
         held.push(ms, packet);
     }
     false
@@ -159,10 +159,10 @@ impl Link<'_> {
             }
         } else {
             while let Ok(message) = self.rx.try_recv() {
-                let Message::Sample(_, ms, size, _) = message else {
+                let Message::Sample(_, ms, size, packet) = message else {
                     return Err(INTERRUPTED);
                 };
-                self.queue.consumed(size);
+                self.queue.consumed(size, &packet);
                 self.queue.sent.fetch_max(ms, Relaxed);
             }
         }
@@ -184,6 +184,7 @@ impl Link<'_> {
         mut base: u64,
         budget: &mut StopBudget,
     ) -> Result<()> {
+        budget.observe(self.queue);
         let deadline = budget.limit(true, Instant::now()).ok_or(INTERRUPTED)?;
         let mut held = Backlog {
             progress: Some(self.progress.clone()),
@@ -216,7 +217,9 @@ impl Link<'_> {
                 let Some((ms, packet)) = held.pop() else {
                     break stream.finish_live(deadline);
                 };
-                if let Err(e) = stream.push_until(ms - first, packet, deadline) {
+                if let Err(e) =
+                    stream.push_until(ms.checked_sub(first).ok_or(INTERRUPTED)?, packet, deadline)
+                {
                     break Err(e);
                 }
                 self.queue.sent.fetch_max(ms, Relaxed);
@@ -232,7 +235,7 @@ impl Link<'_> {
 
     fn opening(&self, held: &mut Backlog, anchor: Option<u64>) -> Result<Option<Opening>> {
         let status = self.progress.read();
-        if self.queue.ended.load(Relaxed) || status.finished() || status == StreamStatus::Stopping {
+        if self.queue.ended.load(Acquire) || status.finished() || status == StreamStatus::Stopping {
             return Err(INTERRUPTED);
         }
         if held.exceeds_hold() {
@@ -243,7 +246,7 @@ impl Link<'_> {
         let mut key: Option<(u64, Packet)> = None;
         loop {
             let status = self.progress.read();
-            if self.queue.ended.load(Relaxed)
+            if self.queue.ended.load(Acquire)
                 || status.finished()
                 || status == StreamStatus::Stopping
             {
@@ -257,7 +260,7 @@ impl Link<'_> {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 _ => return Err(INTERRUPTED),
             };
-            self.queue.consumed(size);
+            self.queue.consumed(size, &packet);
             if matches!(packet, Packet::Sound(_)) {
                 held.push(ms, packet);
                 if held.exceeds_hold() {
@@ -320,7 +323,7 @@ impl Link<'_> {
             let released = std::mem::take(&mut preserve);
             // End on the encoder queue is ordered after the last sample.
             // A source disappearing without End never grants this retry.
-            if self.queue.rescue_audio && !*ended && self.queue.ended.load(Relaxed) {
+            if self.queue.rescue_audio && !*ended && self.queue.ended.load(Acquire) {
                 *ended = collect_available(self.rx, self.queue, held);
             }
             self.audio_only |= *ended && self.queue.rescue_audio;
@@ -351,7 +354,7 @@ impl Link<'_> {
                     .limit(*ended, Instant::now())
                     .is_some_and(|until| Instant::now() >= until)
                     || self.queue.abandoned.load(Relaxed)
-                    || (!self.queue.rescue_audio && self.queue.ended.load(Relaxed))
+                    || (!self.queue.rescue_audio && self.queue.ended.load(Acquire))
                     || self.progress.read().finished()
                     || self.progress.read() == StreamStatus::Stopping
                 {
@@ -589,8 +592,8 @@ pub(super) fn publish(
             }
             return budget.finish(stream);
         };
-        queue.consumed(size);
-        let ending = progress.ending() || queue.ended.load(Relaxed);
+        queue.consumed(size, &packet);
+        let ending = progress.ending() || queue.ended.load(Acquire);
         if link.audio_only && progress.take_restore_request() && !ending {
             restoring = Some(Instant::now());
             queue.discarding.store(false, Relaxed);
@@ -790,7 +793,7 @@ pub(super) fn publish(
                         // End may race the first pair of camera frames.
                         // The producer posts it only after its last sample.
                         Err(INTERRUPTED)
-                            if queue.ended.load(Relaxed)
+                            if queue.ended.load(Acquire)
                                 && !progress.ending()
                                 && !progress.read().finished()
                                 && progress.read() != StreamStatus::Stopping =>
@@ -806,6 +809,7 @@ pub(super) fn publish(
                     // Even a successful handshake can be too slow for an
                     // A/V restart. Use the next audio-only attempt instead.
                     ended |= link.prepare_handover(&mut held);
+                    budget.observe(queue);
                     if ended && held.sound.is_empty() {
                         return stream
                             .finish_unused_restore(confirmed, budget.limit(true, Instant::now()));
@@ -838,7 +842,7 @@ pub(super) fn publish(
                     // collect new arrivals between writes. Give the whole
                     // held batch one drain budget, not one per packet.
                     let closing = budget.limit(
-                        ended || progress.ending() || queue.ended.load(Relaxed),
+                        ended || progress.ending() || queue.ended.load(Acquire),
                         Instant::now(),
                     );
                     let pushed = match (quick, closing) {
