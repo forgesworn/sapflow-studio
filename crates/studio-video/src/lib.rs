@@ -87,7 +87,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -124,8 +124,9 @@ struct Take {
 }
 
 struct CueLog {
-    cues: mpsc::SyncSender<String>,
+    cues: Mutex<Option<mpsc::SyncSender<String>>>,
     pending: Arc<AtomicUsize>,
+    fault: Arc<AtomicBool>,
     writer: Option<thread::JoinHandle<io::Result<()>>>,
 }
 
@@ -133,26 +134,36 @@ struct CueLog {
 // workers, without refusing a fresh WAV on a healthy volume if all cue
 // workers are still busy. The disconnected log uses the same UI warning.
 static CUE_WRITERS: AtomicUsize = AtomicUsize::new(0);
-struct CuePermit;
+struct CuePermit(&'static AtomicUsize);
 
 impl CuePermit {
-    fn reserve() -> Option<Self> {
-        CUE_WRITERS
+    fn reserve(writers: &'static AtomicUsize) -> Option<Self> {
+        writers
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 8).then_some(n + 1)
             })
             .ok()
-            .map(|_| Self)
+            .map(|_| Self(writers))
     }
 }
 
 impl Drop for CuePermit {
     fn drop(&mut self) {
-        CUE_WRITERS.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl Take {
+    fn with_log(dir: PathBuf, log: CueLog) -> Self {
+        Self {
+            dir,
+            backup: None,
+            logs: vec![log],
+            cue_stop: OnceLock::new(),
+            cue_timeout: AtomicBool::new(false),
+        }
+    }
+
     fn new(parent: &Path, pattern: bool) -> io::Result<Self> {
         let kind = if pattern { "Video test" } else { "Camera" };
         let stem = format!("{} {}", kind, Local::now().format("%Y-%m-%d %H-%M-%S"));
@@ -175,13 +186,7 @@ impl Take {
                 Err(e) => return Err(e),
             }
             let log = CueLog::new(&dir)?;
-            return Ok(Self {
-                dir,
-                backup: None,
-                logs: vec![log],
-                cue_stop: OnceLock::new(),
-                cue_timeout: AtomicBool::new(false),
-            });
+            return Ok(Self::with_log(dir, log));
         }
         Err(io::ErrorKind::AlreadyExists.into())
     }
@@ -209,6 +214,14 @@ impl Take {
         Ok(take)
     }
 
+    // Closing the sole senders drains accepted marks and lets each
+    // writer release its file and permit even if the desk keeps the take.
+    fn close_cues(&self) {
+        for log in &self.logs {
+            log.cues.lock().unwrap().take();
+        }
+    }
+
     fn saving_cues(&self) -> bool {
         self.saving_cues_at(Instant::now())
     }
@@ -234,40 +247,51 @@ impl Take {
 
 impl CueLog {
     fn new(dir: &Path) -> io::Result<Self> {
+        Self::open(dir, &CUE_WRITERS)
+    }
+
+    fn open(dir: &Path, writers: &'static AtomicUsize) -> io::Result<Self> {
+        let Some(permit) = CuePermit::reserve(writers) else {
+            return Ok(Self {
+                cues: Mutex::default(),
+                pending: Arc::default(),
+                fault: Arc::new(AtomicBool::new(true)),
+                writer: None,
+            });
+        };
         // A drive pause during a cue must leave Stop and the meters responsive.
         let mut out = create_file(&dir.join("Cues.jsonl"))?;
-        Self::start(CuePermit::reserve(), move |line| {
+        Self::start(permit, move |line| {
             out.write_all(line.as_bytes())?;
             out.sync_data()
         })
     }
 
     fn start(
-        permit: Option<CuePermit>,
+        permit: CuePermit,
         save: impl FnMut(&str) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let (cues, rx) = mpsc::sync_channel::<String>(64);
         let pending = Arc::new(AtomicUsize::new(0));
+        let fault = Arc::new(AtomicBool::new(false));
+        let error = fault.clone();
         let backlog = pending.clone();
-        let writer = permit
-            .map(|permit| {
-                thread::Builder::new()
-                    .name("Studio cues".into())
-                    .spawn(move || {
-                        let _permit = permit;
-                        let mut save = save; // Close the file before returning the permit.
-                        for line in rx {
-                            save(&line)?;
-                            backlog.fetch_sub(1, Ordering::Release);
-                        }
-                        Ok(())
-                    })
-            })
-            .transpose()?;
+        let writer = thread::Builder::new()
+            .name("Studio cues".into())
+            .spawn(move || {
+                let _permit = permit;
+                let mut save = save; // Close the file before returning the permit.
+                for line in rx {
+                    save(&line).inspect_err(|_| error.store(true, Ordering::Release))?;
+                    backlog.fetch_sub(1, Ordering::Release);
+                }
+                Ok(())
+            })?;
         Ok(Self {
-            cues,
+            cues: Mutex::new(Some(cues)),
             pending,
-            writer,
+            fault,
+            writer: Some(writer),
         })
     }
 }
@@ -292,13 +316,19 @@ impl Status {
 
 impl CueLog {
     fn failed(&self) -> bool {
-        self.writer
-            .as_ref()
-            .is_none_or(thread::JoinHandle::is_finished)
+        self.fault.load(Ordering::Acquire)
+            || self.writer.as_ref().is_some_and(|writer| {
+                writer.is_finished() && self.pending.load(Ordering::Acquire) != 0
+            })
     }
 
     fn saving_cues(&self) -> bool {
-        self.pending.load(Ordering::Acquire) != 0 && !self.failed()
+        // Overflow loses one cue, but the earlier accepted ones still
+        // need their syncs. A terminated worker cannot make progress.
+        self.writer
+            .as_ref()
+            .is_some_and(|writer| !writer.is_finished())
+            && self.pending.load(Ordering::Acquire) != 0
     }
 }
 
@@ -321,9 +351,14 @@ impl Take {
         let mut line = cue.to_string();
         line.push('\n');
         let mut result = Ok(());
-        for log in &self.logs {
+        for log in &mut self.logs {
             log.pending.fetch_add(1, Ordering::Relaxed);
-            if log.cues.try_send(line.clone()).is_err() {
+            let cues = log.cues.get_mut().unwrap();
+            if cues
+                .as_ref()
+                .is_none_or(|tx| tx.try_send(line.clone()).is_err())
+            {
+                log.fault.store(true, Ordering::Release);
                 log.pending.fetch_sub(1, Ordering::Relaxed);
                 result = Err("Could not queue this cue on every drive. Check the cue logs.");
             }
@@ -333,6 +368,23 @@ impl Take {
 }
 
 impl Session {
+    fn saving_outputs(&self, take: Option<&Take>, master_pending: impl FnOnce() -> bool) -> bool {
+        // Capture can also end on its own, without an explicit Stop.
+        if let Some(take) = take {
+            take.close_cues();
+        }
+        // Poll cues last. A slower WAV, stem or stream drain must never
+        // consume the two seconds allowed for the final cue sync.
+        self.stream_status().is_some_and(|s| !s.finished())
+            || self.secondary_status().is_some_and(|s| !s.finished())
+            || self
+                .publisher_progress()
+                .is_some_and(studio_stream::Progress::report_pending)
+            || self.mix_status().saving
+            || master_pending()
+            || take.is_some_and(Take::saving_cues)
+    }
+
     pub fn record(&mut self, parent: &Path) -> Result<(), &'static str> {
         self.record_take(parent, None, None)
     }
@@ -365,6 +417,10 @@ mod programme_tests {
     use super::*;
     use studio_audio::{Audience, ChannelRoute, PreRoll, Tracks, programme::Mix};
 
+    // The tests can run alongside unrelated video takes. Exercise the
+    // same bounded permit pool without occupying their production slots.
+    static CUE_TEST_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
     struct Local(PathBuf);
 
     impl Drop for Local {
@@ -382,11 +438,14 @@ mod programme_tests {
         let (entered, waiting) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         take.logs.push(
-            CueLog::start(CuePermit::reserve(), move |line| {
-                entered.send(line.to_owned()).unwrap();
-                gate.recv_timeout(Duration::from_secs(5)).unwrap();
-                Ok(())
-            })
+            CueLog::start(
+                CuePermit::reserve(&CUE_TEST_WRITERS).unwrap(),
+                move |line| {
+                    entered.send(line.to_owned()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                },
+            )
             .unwrap(),
         );
         take.mark("Encore", 1250, 36, 2, Some((60000, 48000)))
@@ -414,10 +473,118 @@ mod programme_tests {
 
     #[test]
     fn unavailable_cue_worker_reports_the_gap_without_holding_up_the_take() {
-        let log = CueLog::start(None, |_| unreachable!()).unwrap();
-        assert!(log.failed());
-        assert!(log.cues.try_send("unwritten".into()).is_err());
-        assert!(!log.saving_cues());
+        let path = std::env::temp_dir().join(format!("studio-cue-limit-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let local = Local(path);
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        let permits = (0..8)
+            .map(|_| CuePermit::reserve(&BUSY).unwrap())
+            .collect::<Vec<_>>();
+        let log = CueLog::open(&local.0, &BUSY).unwrap();
+        assert!(!local.0.join("Cues.jsonl").exists());
+        let mut take = Take::with_log(local.0.clone(), log);
+        assert!(take.cue_error());
+        assert!(take.mark("Unwritten", 0, 1, 0, None).is_err());
+        assert!(!take.saving_cues());
+        drop(permits);
+        assert_eq!(BUSY.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cue_write_failure_remains_visible_after_the_writer_exits() {
+        let log = CueLog::start(CuePermit::reserve(&CUE_TEST_WRITERS).unwrap(), |_| {
+            Err(io::ErrorKind::StorageFull.into())
+        })
+        .unwrap();
+        let mut take = Take::with_log(PathBuf::new(), log);
+        take.mark("Encore", 1, 2, 0, None).unwrap();
+        take.close_cues();
+        let result = take.logs[0].writer.take().unwrap().join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(!take.saving_cues());
+        assert!(take.cue_error());
+    }
+
+    #[test]
+    fn full_cue_queue_keeps_the_warning_and_drains_every_accepted_mark() {
+        let (entered, saved) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let mut first = true;
+        let log = CueLog::start(
+            CuePermit::reserve(&CUE_TEST_WRITERS).unwrap(),
+            move |line| {
+                entered.send(line.to_owned()).unwrap();
+                if first {
+                    first = false;
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut take = Take::with_log(PathBuf::new(), log);
+        take.mark("Opening", 0, 1, 0, None).unwrap();
+        assert!(
+            saved
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .contains("Opening")
+        );
+        for i in 0..64 {
+            take.mark("Song", i, i, 0, None).unwrap();
+        }
+        assert!(take.mark("Overflow", 65, 65, 0, None).is_err());
+        assert!(take.cue_error());
+        take.close_cues();
+        assert!(take.saving_cues());
+        release.send(()).unwrap();
+        for i in 0..64 {
+            let row = saved.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&row).unwrap()["movie_ms"],
+                i
+            );
+        }
+        assert!(matches!(
+            saved.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(!take.saving_cues());
+        assert!(take.cue_error());
+        assert_eq!(take.logs[0].pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cue_grace_begins_only_after_media_and_clean_close_releases_the_writer() {
+        let mut session = Session::open(Input::Pattern { tone: true }).unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        let log = CueLog::start(CuePermit::reserve(&ACTIVE).unwrap(), move |_| {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let mut take = Take::with_log(PathBuf::new(), log);
+        take.mark("Encore", 1000, 30, 0, None).unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(session.saving_outputs(Some(&take), || true));
+        assert!(take.cue_stop.get().is_none());
+        assert!(take.logs[0].cues.lock().unwrap().is_none());
+        assert!(session.saving_outputs(Some(&take), || false));
+        assert!(take.cue_stop.get().is_some());
+        assert_eq!(ACTIVE.load(Ordering::Relaxed), 1);
+        release.send(()).unwrap();
+        assert!(matches!(
+            waiting.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        take.logs[0].writer.take().unwrap().join().unwrap().unwrap();
+        assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
+        assert!(!session.saving_outputs(Some(&take), || false));
+        assert!(!take.cue_error());
+        session.stop();
     }
 
     #[test]

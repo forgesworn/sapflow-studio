@@ -278,14 +278,9 @@ impl Session {
             status.stream_skipped = monitor.skipped();
         }
         if status.done
-            && (self.stream_status().is_some_and(|s| !s.finished())
-                || self.secondary_status().is_some_and(|s| !s.finished())
-                || self
-                    .publisher_progress()
-                    .is_some_and(studio_stream::Progress::report_pending)
-                || self.take.as_ref().is_some_and(Take::saving_cues)
-                || self.mix_status().saving
-                || self.progress().is_some_and(|p| !p.finished()))
+            && self.saving_outputs(self.take.as_ref(), || {
+                self.progress().is_some_and(|p| !p.finished())
+            })
         {
             status.done = false;
             status.recording = false;
@@ -403,6 +398,9 @@ impl Session {
                 p.end_take();
             }
             self.stopping = true;
+            if let Some(take) = &self.take {
+                take.close_cues();
+            }
             let _ = self.commands.send(Command::Stop);
         }
     }
@@ -456,6 +454,23 @@ fn meters(
         s.clips = 0
     }
     Ok(())
+}
+
+fn relay_block(
+    feed: &mut Option<stream::Feed>,
+    us: u64,
+    frame: Option<&Frame>,
+    samples: &[f32],
+    end_rehearsal: bool,
+) {
+    if let Some(sender) = feed.as_mut() {
+        sender.push(us, frame, samples);
+    }
+    // Low space is reported on an accepted block. Include its samples
+    // in the private stream, even after camera loss, before signalling EOF.
+    if end_rehearsal && let Some(private) = feed.take() {
+        private.finish();
+    }
 }
 
 fn run(
@@ -551,9 +566,6 @@ fn run(
                     match pushed {
                         Ok(drive) if drive.low_seconds.is_some() => {
                             movie_error = Some(crate::LOW_MOVIE);
-                            if rehearsal && let Some(private) = feed.take() {
-                                private.finish();
-                            }
                         }
                         Ok(drive) if drive.slow() => {
                             movie_error.get_or_insert(crate::SLOW_MOVIE);
@@ -580,6 +592,7 @@ fn run(
 
         let us = clock.us;
         clock.advance(format, samples.len(), started);
+        let end_rehearsal = rehearsal && movie_error == Some(crate::LOW_MOVIE);
         if video_error.is_none() {
             let picture = if let Some(feed) = &mut camera {
                 feed.poll()
@@ -619,9 +632,7 @@ fn run(
                 {
                     frame.jpeg = card.clone();
                 }
-                if let Some(feed) = &mut feed {
-                    feed.push(us, held.as_ref(), &samples);
-                }
+                relay_block(&mut feed, us, held.as_ref(), &samples, end_rehearsal);
                 if movie_error.is_none() {
                     let pushed = if simulate_movie_failure && us >= 2_000_000 {
                         Err(crate::FAILED_MOVIE)
@@ -653,11 +664,8 @@ fn run(
                 shared.lock().unwrap().status.video_error = Some(e);
             }
         }
-        if video_error.is_some()
-            && !samples.is_empty()
-            && let Some(feed) = &mut feed
-        {
-            feed.push(us, None, &samples);
+        if video_error.is_some() && !samples.is_empty() {
+            relay_block(&mut feed, us, None, &samples, end_rehearsal);
         }
         if output.is_some() {
             let mut state = shared.lock().unwrap();
@@ -722,6 +730,67 @@ mod tests {
             assert!(Instant::now() < end && !status.finished(), "{status:?}");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn low_space_rehearsal_includes_the_warning_block_before_eof() {
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let take = Take::new(&temp_dir(), true).unwrap();
+        take.close_cues();
+        let (monitor, mut feed) = stream::Feed::start(Stream::Rehearsal, &take.dir, Some(format));
+        let mut pattern = Pattern::new();
+        let silence = vec![0.0; 2 * 96_000];
+        let note: Vec<_> = (0..4800)
+            .flat_map(|i| {
+                let t = i as f32 * std::f32::consts::TAU / 48000.;
+                [(440. * t).sin() * 0.25, (880. * t).sin() * 0.125]
+            })
+            .collect();
+        relay_block(&mut feed, 0, pattern.frame(0).as_ref(), &silence, false);
+        assert!(feed.is_some());
+        // Only this final block carries the pilots, with no new JPEG.
+        relay_block(&mut feed, 2_000_000, None, &note, true);
+        assert!(feed.is_none());
+        let start = Instant::now();
+        while !monitor.progress.read().finished() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+        let result = monitor.progress.read();
+        assert!(
+            matches!(result, StreamStatus::Saved(n) if n > 0),
+            "{result:?}"
+        );
+        let bytes = fs::read(take.dir.join("Stream.mp4")).unwrap();
+        let dir = take.dir.clone();
+        drop(take);
+        fs::remove_dir_all(dir).unwrap();
+
+        // Compare the independently encoded PCM with the actual private
+        // RTMP receiver file, including overlap and the partial last unit.
+        let mut encoder = codecs::Music::new(format).unwrap();
+        let mut rest = bytes.as_slice();
+        let mut count = 0_u64;
+        let mut check = |ms, packet| {
+            let studio_stream::Packet::Sound(aac) = packet else {
+                panic!("expected AAC")
+            };
+            assert_eq!(ms, count * 1024 / 48);
+            let pos = rest
+                .windows(aac.len())
+                .position(|part| part == aac)
+                .unwrap_or_else(|| panic!("missing AAC unit {count}"));
+            rest = &rest[pos + aac.len()..];
+            count += 1;
+            Ok(())
+        };
+        encoder.push(&silence, &mut check).unwrap();
+        encoder.push(&note, &mut check).unwrap();
+        encoder.finish(check).unwrap();
+        assert_eq!(count, 1 + 100_800_u64.div_ceil(1024));
     }
 
     #[test]

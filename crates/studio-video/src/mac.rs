@@ -566,14 +566,9 @@ impl Session {
 
     fn snapshot(&self, mut status: Status) -> Status {
         if status.finished()
-            && (self.stream_status().is_some_and(|s| !s.finished())
-                || self.secondary_status().is_some_and(|s| !s.finished())
-                || self
-                    .publisher_progress()
-                    .is_some_and(Progress::report_pending)
-                || self.take.as_ref().is_some_and(Take::saving_cues)
-                || self.mix_status().saving
-                || self.master.as_ref().is_some_and(Master::pending))
+            && self.saving_outputs(self.take.as_ref(), || {
+                self.master.as_ref().is_some_and(Master::pending)
+            })
         {
             status.done = 0;
         }
@@ -694,6 +689,9 @@ impl Session {
                 p.end_take();
             }
             self.stopping = true;
+            if let Some(take) = &self.take {
+                take.close_cues();
+            }
             // SAFETY: self still owns the handle through finalisation.
             unsafe { sf_stop(self.native.as_ptr()) };
         }
