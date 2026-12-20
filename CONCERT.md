@@ -50,7 +50,28 @@ delivery and may leave the recipient with a shorter copy. Neither action
 verifies the public player. Check the retained WAV, the receiver's last
 packet and a listener recording before preparing a replay.
 
+If a cue drive stops responding, Studio allows two seconds for pending
+marks after the take. Leave the device connected. Treat a cue warning
+or missing stop entry as an incomplete cue sheet and check both copies
+against the WAV. On a low-space rehearsal the private video encoder can
+take up to half a second to release pictures already submitted. Inspect
+the saved rehearsal separately from the continuing desk recording.
+
 ### Check the missing tail
+
+A current Sapflow receiver advertises `sf1Close` on the primary RTMP
+connection. Studio checks the final sealed AAC count on that connection
+before showing **Sent**. The last socket write alone cannot confirm a
+matching count. An older receiver may give a progress count only on a
+reconnect or server shutdown. In that case **Sent** covers the sender's
+own work. Always verify the receiver file and the audience separately.
+
+A normal operator stop cannot start another publish. If the encoder
+finishes while an authorised rescue is already in progress, the sender
+has a single closing budget of up to 15 seconds. A receiver may confirm
+which packets to resend. Unknown delivery never justifies duplicating
+the last phrase. If Studio reports a failure, preserve the receiver's
+files, both drives and the check reports.
 
 Treat master frames, encoded packets, receiver receipts and decoded
 samples as four separate counts. For each channel, subtract the recorded
