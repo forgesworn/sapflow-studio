@@ -405,10 +405,7 @@ impl Session {
         self.id
     }
 
-    pub(crate) fn select_card(
-        &self,
-        card: Option<&crate::SceneCard>,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn select_card(&self, card: Option<&crate::SceneCard>) -> Result<(), &'static str> {
         let (data, len) = card.map_or((ptr::null(), 0), |c| (c.0.as_ptr(), c.0.len()));
         // SAFETY: this live session owns its handle. Native copies the exact
         // 720p BGRA frame before returning. No Rust reference escapes.
@@ -522,7 +519,7 @@ impl Session {
     }
 
     pub fn master_status(&self) -> Option<MasterStatus> {
-        self.master.as_ref().map(Master::status)
+        self.master.as_ref().map(Master::poll_status)
     }
 
     pub fn alerts(&self) -> studio_audio::Alerts {
@@ -567,7 +564,8 @@ impl Session {
                 || self.secondary_status().is_some_and(|s| !s.finished())
                 || self.take.as_ref().is_some_and(Take::saving_cues)
                 || self.mix_status().saving
-                || self.progress().is_some_and(|p| !p.finished()))
+                || self.progress().is_some_and(|p| !p.finished())
+                || self.master_status() == Some(MasterStatus::Writing))
         {
             status.done = 0;
         }

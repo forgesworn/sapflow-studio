@@ -38,7 +38,7 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
         assert outage == "--retained" and duration >= 75 and not lead
         # Throttle the resumed connection then cut it again while the
         # retained music is still draining. The spare must remain untouched.
-        drops.append(14.25)
+    cut_bytes = 0
     if duration >= 600:
         drops.extend([duration // 2, duration - 90])
         pauses.append(duration - 65)
@@ -75,6 +75,12 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
             try:
                 while not done.is_set():
                     t = time.monotonic()-start
+                    if drain_cut and count == 2 and sent >= 48_000:
+                        # Relative to actual admission, including after the
+                        # longest blackout. Never count a failed handshake.
+                        cut_bytes = sent
+                        print(f"{t:.2f}s cutting resumed upload after {sent} bytes", flush=True)
+                        break
                     if drops and t > drops[0]:
                         drops.pop(0)
                         if outage and count == 1:
@@ -92,18 +98,21 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
                         done.wait(2.45)
                     ready = [peer] if peer.pending() else select.select([peer, origin], [], [], .5)[0]
                     for source in ready:
-                        block = source.recv(65536)
+                        throttle = (outage == "--slow" or drain_cut) and count == 2 and source is peer
+                        block = source.recv(2048 if throttle else 65536)
                         if not block:
                             raise EOFError
                         # Meter the first eight seconds of upstream RTMP
                         # payload on the resumed connection at 512 kb/s.
-                        if (outage == "--slow" or drain_cut) and count == 2 and source is peer and time.monotonic() - limited < 8:
+                        if throttle and time.monotonic() - limited < 8:
                             sent += len(block)
                             done.wait(max(0, limited + sent / 64000 - time.monotonic()))
                         (origin if source is peer else peer).sendall(block)
             except (EOFError, ConnectionError):
                 pass
     assert not drops and not pauses and count >= 4, (count, drops, pauses)
+    if drain_cut:
+        assert count >= 5 and cut_bytes >= 48_000, (count, cut_bytes)
     if outage == "--late":
         assert count >= 6, "Expected a late A/V connection followed by audio-only recovery"
 
@@ -161,6 +170,26 @@ def memory_sample(*processes):
         ",".join(str(proc.pid) for proc in processes)], text=True, timeout=5)
     rss = dict(tuple(map(int, row.split())) for row in rows.splitlines() if row.strip())
     return tuple(rss[proc.pid] for proc in processes)
+
+
+def verify_clock(take, frames, faults):
+    header, *events, summary = [json.loads(line) for line in (take / "Clock-check.jsonl").read_bytes().splitlines()]
+    assert header["scope"] == "mac-master-pcm-clock" and header["sample_rate"] == 48000
+    assert summary["kind"] == "finish" and summary["clean_close"]
+    assert summary["actual_frames"] == summary["total_frames"] == frames
+    assert summary["events_logged"] == len(events) and not summary["events_dropped"]
+    if faults:
+        assert summary["quality"] == "check_timing"
+        assert summary["gap_frames"] == summary["overlap_frames"] == 4801
+        assert summary["invalid_pts_frames"] == 3200
+        assert [(e["kind"], e["wav_frame"], e.get("delta_frames")) for e in events] == [
+            ("discontinuity", 80000, 1), ("discontinuity", 81600, 4800),
+            ("discontinuity", 88000, -4801), ("invalid_pts", 91200, None),
+            ("pts_resumed", 94400, 0),
+        ], events
+    else:
+        assert summary["quality"] == "clean" and not events
+    print(f'Clock {summary["quality"]}, {frames} actual frames and {len(events)} events', flush=True)
 
 
 def run(exe, server, duration, root, outage=False, audience=None):
@@ -287,6 +316,7 @@ def run(exe, server, duration, root, outage=False, audience=None):
             frames = [(p.stat().st_size-60)//6 for p in wav]
             print("WAV frames per file", frames, flush=True)
             assert sum(frames) >= duration * 48000 and all(n == 86400000 for n in frames[:-1])
+            verify_clock(take, sum(frames), "STUDIO_TEST_CLOCK_FAULT" in client)
             subprocess.run([verify, *wav], check=True, timeout=120, env=client)
             print("Local movie", report(take/"Video.mp4"), flush=True)
             recordings = sorted(root.glob("recordings/live/event-studio/*.mp4"))
@@ -307,12 +337,14 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 received += int(count) * 1024
                 check_pilots(verify, path)
             print(f"Received {received} AAC samples per channel, {(sum(frames)-received)/48000:.3f}s shorter than WAV including codec padding", flush=True)
+            delivery = json.loads((take / "Stream-check.json").read_bytes())
+            print("Primary across all faults", delivery, flush=True)
             if audit:
-                delivery = json.loads((take / "Stream-check.json").read_bytes())
-                print("Primary across all faults", delivery, flush=True)
                 verify_packets(trace, recordings, sum(frames))
-                assert delivery["sender_finished_normally"]
-                assert delivery["expired_units"] == delivery["outside_tail_units"] == 0
+            assert delivery["sender_finished_normally"]
+            assert delivery["expired_units"] == delivery["outside_tail_units"] == 0
+            if outage == "--retained":
+                assert delivery["reconciled_handoffs"] > 0 and delivery["unverified_handoffs"] == 0
             work.result()
             assert publisher.returncode == 0
             assert 1 in seen.values() and list(seen.values())[-1] == 2

@@ -10,7 +10,7 @@ import traceback
 
 def programme():
     for offset, blackout, recut in [(91, 7, True), (481, 10, False),
-                                     (807, 8, False), (351, 7, True)]:
+                                     (807, 8, False), (791, 10, True)]:
         settings = dict(STUDIO_TEST_CUT_OFFSET_MS=str(offset),
                         STUDIO_TEST_BLACKOUT_SECONDS=str(blackout),
                         STUDIO_TEST_RELAY_FAULT="1", STUDIO_AUDIT_AAC="1")

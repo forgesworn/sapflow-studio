@@ -1539,6 +1539,51 @@ static BOOL sfTestConnectStopCloseSerialization(void) {
 }
 
 static BOOL sfTestSwitchRecordingTimingAndSkew(void) {
+    // A 100 ms capture delay is not an epoch change. Never permanently
+    // retime a synchronised camera to the instant of callback delivery.
+    {
+        SFTestVideoOutput *live = nil;
+        SFCamera *desk = sfTestSwitchFixture(@"cam-a", NULL, &live, NULL);
+        SFTestMovie *movie = [[SFTestMovie alloc] initWithQueue:desk->_queue];
+        dispatch_sync(desk->_queue, ^{ desk->_movie = (SFMovie *)(id)movie; });
+        if (!sfTestAdvanceAudioAndMovie(desk, movie, 0.0))
+            return NO;
+        for (int i = -2; i <= 3; i++) {
+            CMTime pts = CMTimeAdd(movie.origin, CMTimeMake(i, 30));
+            if (!sfTestDeliverFrameAtPts(desk, live, SFWidth, SFHeight, 0, 0, 255, NO,
+                                         pts, 1.0 / 30.0))
+                return NO;
+            if (movie.frames != MAX(0, i + 1) || desk->_hasVideoPtsOffset ||
+                (i >= 0 && CMTimeCompare(movie.lastVideoPts, pts)))
+                return NO;
+        }
+        CMTime stale = movie.lastVideoPts;
+        for (int i = 0; i < 18; i++) {
+            if (!sfTestDeliverFrameAtPts(desk, live, SFWidth, SFHeight, 0, 0, 255, NO,
+                                         stale, 1.0 / 30.0))
+                return NO;
+        }
+        SFStatus stopped = [desk read:NULL after:0];
+        if (!stopped.cameraAbsent || !stopped.holdingFrames || stopped.dropped < 18)
+            return NO;
+        // A returning delayed camera has to overtake the hold without
+        // letting the hold advance faster than the video can catch up.
+        CMTime hold = movie.lastVideoPts;
+        for (int i = -2; i <= 1; i++) {
+            CMTime pts = CMTimeAdd(hold, CMTimeMake(i, 30));
+            if (!sfTestDeliverFrameAtPts(desk, live, SFWidth, SFHeight, 0, 0, 255, NO,
+                                         pts, 1.0 / 30.0))
+                return NO;
+            dispatch_sync(desk->_queue, ^{ [desk checkContinuity]; });
+        }
+        if (desk->_state.cameraAbsent || desk->_hasVideoPtsOffset ||
+            CMTimeCompare(movie.lastVideoPts, CMTimeAdd(hold, CMTimeMake(1,30))))
+            return NO;
+        [desk close];
+        if (!sfTestDrain(desk))
+            return NO;
+    }
+
     // 1. Standby must not cut before movie.origin is established by audio; once audio establishes
     //    origin, standby cuts cleanly and records frame 1 without disturbing audio origin.
     {
@@ -1592,6 +1637,12 @@ static BOOL sfTestSwitchRecordingTimingAndSkew(void) {
         if (!CMTIME_IS_VALID(expectedOrigin))
             return NO;
 
+        // A valid but delayed standby frame from before the take cannot
+        // authorise a cut or stamp a permanent capture delay on the new shot.
+        if (!sfTestDeliverFrameAtPts(fixture, outputB, SFWidth, SFHeight, 255, 0, 0, NO,
+                                     CMTimeSubtract(expectedOrigin, CMTimeMake(1, 10)), 0.01) ||
+            movie.frames || !sessionA.running)
+            return NO;
         // Now standby frame cuts cleanly and is recorded into movie.
         if (!sfTestDeliverFrame(fixture, outputB, SFWidth, SFHeight, 255, 0, 0, NO, 0.033) ||
             !sfTestDrain(fixture))
@@ -1820,6 +1871,19 @@ static BOOL sfTestSwitchRecordingTimingAndSkew(void) {
 }
 
 static BOOL sfTestSwitchStallStarvationRefusalAndAdoption(void) {
+    // AVFoundation can post from startRunning before owner-queue adoption.
+    {
+        SFStartWatch *watch = [SFStartWatch new];
+        SFTestCaptureSession *session = [[SFTestCaptureSession alloc] initWithCameraID:@"cam-b"];
+        [watch attach:session];
+        NSError *refusal = [NSError errorWithDomain:AVFoundationErrorDomain
+                                              code:AVErrorDeviceAlreadyUsedByAnotherSession
+                                          userInfo:nil];
+        [NSNotificationCenter.defaultCenter postNotificationName:AVCaptureSessionRuntimeErrorNotification
+            object:session userInfo:@{ AVCaptureSessionErrorKey: refusal }];
+        if ([watch activate:^(BOOL refused) { (void)refused; }] || !watch.refused)
+            return NO;
+    }
     // 1. 0.5s stall (cameraAbsent == 2) during standby warmup + failed standby keeps old camera A
     //    running (no forced teardown/rollback), clears switching notice to cameraAbsent == 1
     //    without double-counting cameraLosses, and resumes smoothly when A delivers again.

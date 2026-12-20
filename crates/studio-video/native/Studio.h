@@ -110,7 +110,7 @@ int sf_lower_third_selftest(void);
 - (void)setTitle:(NSString *)title detail:(NSString *)detail fade:(BOOL)fade
            tally:(SFTitleTally *)tally;
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration;
-- (void)audio:(CMSampleBufferRef)sample;
+- (void)audio:(CMSampleBufferRef)sample sourceTime:(CMTime)sourcePts;
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done;
 @end
 

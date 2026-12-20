@@ -203,7 +203,7 @@ bool sf_movie_flight_selftest(void) {
     [_lowerThird invalidate];
 }
 
-- (void)savePCM:(CMSampleBufferRef)sample {
+- (void)savePCM:(CMSampleBufferRef)sample sourceTime:(CMTime)sourcePts {
     if (!_master)
         return;
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
@@ -219,8 +219,9 @@ bool sf_movie_flight_selftest(void) {
         }
         bytes = copy.mutableBytes;
     }
-    CMTime elapsed = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sample), _origin);
-    int64_t start = CMTimeConvertScale(elapsed, 48000, kCMTimeRoundingMethod_Default).value;
+    CMTime elapsed = CMTimeSubtract(sourcePts, _origin);
+    CMTime scaled = CMTimeConvertScale(elapsed, 48000, kCMTimeRoundingMethod_Default);
+    int64_t start = CMTIME_IS_NUMERIC(scaled) ? scaled.value : INT64_MIN;
     SFPCMResult result = studio_pcm(_master, start, bytes, length);
     if (result == SFPCMFailed) {
         [self finishMaster:NO]; // Keep a working movie as the remaining local copy.
@@ -265,7 +266,7 @@ bool sf_movie_flight_selftest(void) {
     return _inFlight;
 }
 
-- (void)audio:(CMSampleBufferRef)sample {
+- (void)audio:(CMSampleBufferRef)sample sourceTime:(CMTime)sourcePts {
     if (!_withAudio || _problem)
         return;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
@@ -285,7 +286,7 @@ bool sf_movie_flight_selftest(void) {
     CMTime audioElapsed = CMTimeSubtract(pts, _origin);
     _masterFrame = CMTimeConvertScale(audioElapsed, 48000, kCMTimeRoundingMethod_Default).value;
     _milliseconds = CMTimeConvertScale(audioElapsed, 1000, kCMTimeRoundingMethod_Default).value;
-    [self savePCM:sample];
+    [self savePCM:sample sourceTime:sourcePts];
     // The public encoder and optional SRT copy must never wait for the
     // first local video callback. Ordered delivery is handled downstream.
     if (_relay.adaptive)
@@ -422,13 +423,13 @@ bool sf_movie_flight_selftest(void) {
             [self encoderFailed:SFHardware];
         if (self->_movieIssue)
             [self drainPendingAudio];
+        if (!self->_problem && !self->_movieIssue &&
+            (self->_inFlight || !self->_frames || (self->_withAudio && !self->_audioBuffers)))
+            self->_problem = SFNoMedia;
         [self->_relay finish:clean && !self->_problem];
         [self endTitle];
         [self->_lowerThird invalidate];
         self->_lowerThird = nil;
-        if (!self->_problem && !self->_movieIssue &&
-            (self->_inFlight || !self->_frames || (self->_withAudio && !self->_audioBuffers)))
-            self->_problem = SFNoMedia;
         if (!self->_writer || self->_writer.status != AVAssetWriterStatusWriting) {
             if (!self->_problem && !self->_movieIssue)
                 [self movieFailed:SFWrite];

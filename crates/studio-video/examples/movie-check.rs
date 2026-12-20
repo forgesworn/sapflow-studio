@@ -421,9 +421,14 @@ fn main() -> Result<(), &'static str> {
             } else {
                 assert_eq!(
                     session.master_status(),
-                    tone.then_some(MasterStatus::Saved(
-                        (state.frames as u64 + state.movie_skipped) * 1600
-                    ))
+                    tone.then(|| {
+                        let frames = (state.frames as u64 + state.movie_skipped) * 1600;
+                        if std::env::var_os("STUDIO_TEST_CLOCK_FAULT").is_some() {
+                            MasterStatus::CheckTiming(frames)
+                        } else {
+                            MasterStatus::Saved(frames)
+                        }
+                    })
                 );
             }
             assert_eq!(state.clips, 0);

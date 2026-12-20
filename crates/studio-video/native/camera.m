@@ -43,6 +43,51 @@ static BOOL isHardwareRefusalError(NSError *error) {
     return NO;
 }
 
+// Register before startRunning. The same observer follows the standby
+// through adoption and promotion. Refusals received on any queue before
+// adoption are held until the camera owner can act on them.
+@interface SFStartWatch : NSObject
+- (void)attach:(id)session;
+- (BOOL)refused;
+- (BOOL)activate:(void (^)(BOOL))handler;
+@end
+@implementation SFStartWatch {
+    BOOL _failed, _refused;
+    void (^_handler)(BOOL);
+}
+- (void)attach:(id)session {
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(failed:)
+        name:AVCaptureSessionRuntimeErrorNotification object:session];
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (void)failed:(NSNotification *)note {
+    BOOL refused = isHardwareRefusalError(note.userInfo[AVCaptureSessionErrorKey]);
+    void (^handler)(BOOL);
+    @synchronized(self) {
+        _failed = YES;
+        _refused |= refused;
+        handler = _handler;
+    }
+    if (handler)
+        handler(refused);
+}
+- (BOOL)refused {
+    @synchronized(self) {
+        return _refused;
+    }
+}
+- (BOOL)activate:(void (^)(BOOL))handler {
+    @synchronized(self) {
+        if (_failed)
+            return NO;
+        _handler = [handler copy];
+        return YES;
+    }
+}
+@end
+
 static const double SFCameraStallTimeout = 0.5;
 static const double SFCameraReconnectInterval = 1.5;
 static const double SFCameraSwitchFrameTimeout = 3.5;
@@ -178,11 +223,15 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     id _standbyVideoErrorObserver;
     CVPixelBufferRef _holdPicture;
     unsigned _openingAudioBlocks;
+    // Raw session time is evidence. The duration of the music is determined
+    // by the PCM delivered, independent of camera epochs and driver jitter.
+    CMTime _audioCorrection, _lastRawVideoPts;
+    double _holdCatchupUntil, _standbyCatchupUntil;
     CMTime _audioClockPts, _audioClockEnd, _nextHoldPts, _lastVideoPts, _videoPtsOffset;
     uint64_t _videoGeneration;
     uint64_t _switchGeneration;
     int64_t _testFrame;
-    BOOL _closing, _exerciseEncoders, _testCameraLoss, _testOpeningLoss;
+    BOOL _closing, _exerciseEncoders, _testClockFault, _testCameraLoss, _testOpeningLoss;
     BOOL _hasAudioClock, _cameraDisconnected, _reconnecting;
     BOOL _hasVideoPtsOffset, _videoNeedsRebase;
     BOOL _switchPending, _wasCameraAbsentBeforeSwitch, _switchUsedFallback;
@@ -543,12 +592,15 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         self->_movie.simulateEncoderFailure = test && !strcmp(test, "encoder");
         [self clearLevels];
         self->_exerciseEncoders = !self->_camera && envEnabled("STUDIO_TEST_ENCODER");
+        self->_testClockFault = self->_exerciseEncoders && envEnabled("STUDIO_TEST_CLOCK_FAULT");
         self->_testOpeningLoss = !self->_camera && envEnabled("STUDIO_TEST_OPENING_LOSS");
         self->_testCameraLoss = !self->_camera && envEnabled("STUDIO_TEST_CAMERA_LOSS");
         self->_openingAudioBlocks = 0;
         self->_state.holdingFrames = 0;
         self->_state.cameraLosses = self->_state.cameraAbsent == 1 ? 1 : 0;
-        self->_lastVideoPts = kCMTimeInvalid;
+        self->_lastVideoPts = self->_lastRawVideoPts = kCMTimeInvalid;
+        self->_audioCorrection = kCMTimeZero;
+        self->_holdCatchupUntil = self->_standbyCatchupUntil = 0;
         self->_nextHoldPts = kCMTimeInvalid;
         if (self->_exerciseEncoders || self->_testCameraLoss ||
             (!self->_camera && envEnabled("STUDIO_TEST_LOSS"))) {
@@ -638,8 +690,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                       forCamera:(NSString *)cameraID
                      generation:(uint64_t)generation
                       forSwitch:(BOOL)isSwitch
-                        standby:(BOOL)isStandby
+                        standby:(SFStartWatch *)watch
                 hardwareRefusal:(BOOL *)outHardwareRefusal {
+    BOOL isStandby = watch != nil;
     if (outHardwareRefusal)
         *outHardwareRefusal = NO;
     if (![self isActiveGeneration:generation forSwitch:isSwitch])
@@ -662,6 +715,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                 *outHardwareRefusal = isStandby && refused;
             return problem != SFOK ? problem : SFUnavailable;
         }
+        [watch attach:testSession];
         [testOutput setSampleBufferDelegate:self queue:_queue];
         if (![testSession isRunning] || ![self isActiveGeneration:generation forSwitch:isSwitch]) {
             [testOutput setSampleBufferDelegate:nil queue:NULL];
@@ -698,36 +752,15 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         return SFFormat;
     [session addOutput:output];
     [output setSampleBufferDelegate:self queue:_queue];
-    __block BOOL startRefused = NO;
-    id startObserver = nil;
-    if (isStandby) {
-        startObserver = [NSNotificationCenter.defaultCenter
-            addObserverForName:AVCaptureSessionRuntimeErrorNotification
-                        object:session
-                         queue:nil
-                    usingBlock:^(NSNotification *note) {
-                        NSError *error = note.userInfo[AVCaptureSessionErrorKey];
-                        if (isHardwareRefusalError(error)) {
-                            @synchronized(session) {
-                                startRefused = YES;
-                            }
-                        }
-                    }];
-    }
+    [watch attach:session];
     if ([self isActiveGeneration:generation forSwitch:isSwitch])
         [session startRunning];
-    if (startObserver)
-        [NSNotificationCenter.defaultCenter removeObserver:startObserver];
-    BOOL refused = NO;
-    @synchronized(session) {
-        refused = startRefused;
-    }
     if (!session.running || ![self isActiveGeneration:generation forSwitch:isSwitch]) {
         [output setSampleBufferDelegate:nil queue:NULL];
         if (session.running)
             [session stopRunning];
         if (outHardwareRefusal && [self isActiveGeneration:generation forSwitch:isSwitch])
-            *outHardwareRefusal = isStandby && refused;
+            *outHardwareRefusal = [watch refused];
         return SFUnavailable;
     }
     *outSession = session;
@@ -857,28 +890,6 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                 }];
 }
 
-- (void)observeStandbyVideoSession:(AVCaptureSession *)session {
-    if (_standbyVideoErrorObserver) {
-        [NSNotificationCenter.defaultCenter removeObserver:_standbyVideoErrorObserver];
-        _standbyVideoErrorObserver = nil;
-    }
-    if (!session)
-        return;
-    __weak SFCamera *weakSelf = self;
-    dispatch_queue_t queue = _queue;
-    _standbyVideoErrorObserver = [NSNotificationCenter.defaultCenter
-        addObserverForName:AVCaptureSessionRuntimeErrorNotification
-                    object:session
-                     queue:nil
-                usingBlock:^(NSNotification *note) {
-                    NSError *error = note.userInfo[AVCaptureSessionErrorKey];
-                    BOOL refused = isHardwareRefusalError(error);
-                    dispatch_async(queue, ^{
-                        [weakSelf videoSessionFailed:session hardwareRefusal:refused];
-                    });
-                }];
-}
-
 - (void)observeCameraNotifications {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     __weak SFCamera *weakSelf = self;
@@ -945,7 +956,10 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 }
 
 - (AVCaptureSession *)detachStandbyVideoSession {
-    [self observeStandbyVideoSession:nil];
+    if (_standbyVideoErrorObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:_standbyVideoErrorObserver];
+        _standbyVideoErrorObserver = nil;
+    }
     [_standbyVideoOutput setSampleBufferDelegate:nil queue:NULL];
     AVCaptureSession *oldSession = _standbyVideoCapture;
     _standbyVideoCapture = nil;
@@ -1071,7 +1085,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                                                forCamera:previousID
                                               generation:switchGen
                                                forSwitch:YES
-                                                 standby:NO
+                                                 standby:nil
                                          hardwareRefusal:NULL];
         }
         if (![strongSelf isActiveSwitchGeneration:switchGen]) {
@@ -1155,7 +1169,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                                                  forCamera:targetID
                                                 generation:switchGen
                                                  forSwitch:YES
-                                                   standby:NO
+                                                   standby:nil
                                            hardwareRefusal:NULL];
         }
         if (![strongSelf isActiveSwitchGeneration:switchGen]) {
@@ -1212,7 +1226,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                                                forCamera:previousID
                                               generation:switchGen
                                                forSwitch:YES
-                                                 standby:NO
+                                                 standby:nil
                                          hardwareRefusal:NULL];
         }
         if (![strongSelf isActiveSwitchGeneration:switchGen]) {
@@ -1269,6 +1283,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         AVCaptureSession *standbySession = nil;
         AVCaptureVideoDataOutput *standbyOutput = nil;
         __block SFProblem standbyProblem = SFUnavailable;
+        SFStartWatch *watch = [SFStartWatch new];
         BOOL hardwareRefused = NO;
         BOOL targetStillPresent = NO;
         @autoreleasepool {
@@ -1277,7 +1292,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                                                   forCamera:targetID
                                                  generation:switchGen
                                                   forSwitch:YES
-                                                    standby:YES
+                                                    standby:watch
                                             hardwareRefusal:&hardwareRefused];
             if (standbyProblem != SFOK && hardwareRefused &&
                 [strongSelf isActiveSwitchGeneration:switchGen])
@@ -1299,12 +1314,21 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                 [strongSelf stopSessionAsync:standbySession];
                 return;
             }
-            if (standbyProblem == SFOK && standbySession && standbySession.running) {
+            if (standbyProblem == SFOK && standbySession) {
                 strongSelf->_standbyVideoCapture = standbySession;
                 strongSelf->_standbyVideoOutput = standbyOutput;
                 strongSelf->_switchStep = SFSwitchAwaitingStandbyFrame;
+                strongSelf->_standbyCatchupUntil = 0;
                 strongSelf->_switchSessionStarted = [strongSelf currentTime];
-                [strongSelf observeStandbyVideoSession:standbySession];
+                strongSelf->_standbyVideoErrorObserver = watch;
+                BOOL ready = [watch activate:^(BOOL refused) {
+                    dispatch_async(queue, ^{
+                        [weakSelf videoSessionFailed:standbySession hardwareRefusal:refused];
+                    });
+                }];
+                if (!ready || !standbySession.running)
+                    [strongSelf handleStandbySessionFailure:SFUnavailable
+                                       allowLegacyFallback:watch.refused];
                 return;
             }
             if (standbySession || standbyOutput) {
@@ -1528,7 +1552,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                                             forCamera:cameraID
                                            generation:generation
                                             forSwitch:NO
-                                              standby:NO
+                                              standby:nil
                                       hardwareRefusal:NULL];
         }
         if (![strongSelf isActiveGeneration:generation]) {
@@ -1600,7 +1624,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                                                    forCamera:cameraID
                                                   generation:generation
                                                    forSwitch:NO
-                                                     standby:NO
+                                                     standby:nil
                                              hardwareRefusal:NULL];
                     if (problem != SFOK) {
                         [audioOutput setSampleBufferDelegate:nil queue:NULL];
@@ -1681,6 +1705,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     if (_closing || !_state.audio || !_hasAudioClock)
         return;
     if (_movie && !CMTIME_IS_VALID(_movie.origin))
+        return;
+    if ([self currentTime] < _holdCatchupUntil ||
+        (_switchStep == SFSwitchAwaitingStandbyFrame && [self currentTime] < _standbyCatchupUntil))
         return;
     if (!_holdPicture)
         _holdPicture = SFHoldingPicture();
@@ -1878,6 +1905,8 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             if (videoClock && audioClock && videoClock != audioClock && CMTIME_IS_NUMERIC(pts))
                 pts = CMSyncConvertTime(pts, videoClock, audioClock);
         }
+        if (_movie && CMTIME_IS_NUMERIC(_audioCorrection) && CMTIME_IS_NUMERIC(pts))
+            pts = CMTimeAdd(pts, _audioCorrection);
         CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
         if (isStandby)
             [self standbyVideo:image time:pts duration:duration];
@@ -1975,7 +2004,31 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     } else if (!_movie && _lastAudio - _lastClip > 1.5) {
         _state.clips = 0;
     }
-    CMTime audioPts = CMSampleBufferGetPresentationTimeStamp(sample);
+    CMTime sourcePts = CMSampleBufferGetPresentationTimeStamp(sample);
+    if (_movie && _testClockFault) {
+        // Only the generated pilot. Perturb its driver timestamps without
+        // changing a sample, including two blocks with no usable clock.
+        if (_testFrame == 50)
+            sourcePts = CMTimeAdd(sourcePts, CMTimeMake(1, 48000));
+        else if (_testFrame >= 51 && _testFrame < 55)
+            sourcePts = CMTimeAdd(sourcePts, CMTimeMake(4801, 48000));
+        else if (_testFrame == 57 || _testFrame == 58)
+            sourcePts = kCMTimeInvalid;
+    }
+    CMTime audioPts = sourcePts;
+    if (_movie) {
+        // Keep every captured frame even when a driver jumps backwards or
+        // repeats a timestamp. Keep the original observation for the audit.
+        if (CMTIME_IS_NUMERIC(_movie.origin) && CMTIME_IS_NUMERIC(_audioClockEnd))
+            audioPts = _audioClockEnd;
+        else if (!CMTIME_IS_NUMERIC(audioPts)) {
+            CMClockRef clock = sessionClock(_audioCapture);
+            audioPts = clock ? CMClockGetTime(clock) : kCMTimeZero;
+        }
+        audioPts = CMTimeConvertScale(audioPts, 48000, kCMTimeRoundingMethod_Default);
+        if (CMTIME_IS_NUMERIC(sourcePts))
+            _audioCorrection = CMTimeSubtract(audioPts, sourcePts);
+    }
     if (CMTIME_IS_NUMERIC(audioPts)) {
         _audioClockPts = audioPts;
         _audioClockEnd = CMTimeAdd(audioPts, CMTimeMake(frames, 48000));
@@ -1987,7 +2040,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             [self stop:SFFormat];
             return;
         }
-        [_movie audio:programme];
+        [_movie audio:programme sourceTime:sourcePts];
         CFRelease(programme);
     }
     // The relay has 16 nonblocking slots. A late opening picture otherwise
@@ -2105,11 +2158,25 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             CMTimeGetSeconds(CMTimeSubtract(_lastVideoPts, _audioClockPts)) > 0.5)
             return NO;
 
-        BOOL needsRebase = outOfAudioWindow;
-        if (isNewSession && (beforeOrigin || nonMonotonic))
-            needsRebase = YES;
-        if (!isNewSession && !CMTIME_IS_VALID(_lastVideoPts) && beforeOrigin)
-            needsRebase = YES;
+        // A synchronised picture can arrive several audio blocks late.
+        // Rebasing that delay into every subsequent PTS puts a whole set
+        // out of sync. Wait for the first usable frame on this clock.
+        if (_movie && !isNewSession && CMTIME_IS_NUMERIC(_lastRawVideoPts) &&
+            CMTimeCompare(rawPts, _lastRawVideoPts) <= 0)
+            return NO;
+        BOOL needsRebase = outOfAudioWindow ||
+                           (isNewSession && (beforeOrigin || nonMonotonic) && fabs(delta) > 0.25);
+        if (!needsRebase && _movie && nonMonotonic && fabs(delta) <= 0.25) {
+            // A hold or faster old camera must stop advancing briefly for
+            // the delayed camera to catch up. A stuck camera cannot extend
+            // this grace by repeatedly presenting the same stale frame.
+            if (_switchStep == SFSwitchAwaitingStandbyFrame && isNewSession) {
+                if (!_standbyCatchupUntil)
+                    _standbyCatchupUntil = [self currentTime] + 0.30;
+            } else if (_state.cameraAbsent && !_holdCatchupUntil) {
+                _holdCatchupUntil = [self currentTime] + 0.30;
+            }
+        }
 
         if (needsRebase) {
             CMTime step = CMTimeMake(1600, 48000);
@@ -2217,6 +2284,8 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     _standbyVideoOutput = nil;
     _standbyVideoErrorObserver = nil;
     _videoPtsOffset = resolvedOffset;
+    _lastRawVideoPts = pts;
+    _holdCatchupUntil = _standbyCatchupUntil = 0;
     _hasVideoPtsOffset = (CMTimeCompare(resolvedOffset, kCMTimeZero) != 0);
     _videoNeedsRebase = NO;
     [self advanceVideoGeneration];
@@ -2288,6 +2357,10 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             [self stop:SFTiming];
         return;
     }
+    if (_switchStep == SFSwitchAwaitingStandbyFrame && [self currentTime] < _standbyCatchupUntil) {
+        _state.dropped++;
+        return;
+    }
     BOOL isNewSession = awaitingSwitch || _videoNeedsRebase;
     CMTime resolvedPts = kCMTimeInvalid;
     CMTime resolvedOffset = _videoPtsOffset;
@@ -2301,6 +2374,8 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         double t = [self currentTime];
         _lastVideo = _lastCameraVideo = t;
         _videoPtsOffset = resolvedOffset;
+        _lastRawVideoPts = pts;
+        _holdCatchupUntil = 0;
         _hasVideoPtsOffset = (CMTimeCompare(resolvedOffset, kCMTimeZero) != 0);
         _videoNeedsRebase = NO;
         BOOL rolledBack = (_switchStep == SFSwitchAwaitingRollbackFrame);
@@ -2325,6 +2400,13 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         return;
     }
     double t = [self currentTime];
+    if (!resolved && _movie && CMTIME_IS_NUMERIC(_movie.origin)) {
+        // A smooth preview must not disarm the watchdog when the recording
+        // cannot use the camera. Keep the hold until a frame is accepted.
+        _state.dropped++;
+        [self checkContinuity];
+        return;
+    }
     _lastVideo = _lastCameraVideo = t;
     if (_state.cameraAbsent) {
         _state.cameraAbsent = 0;
@@ -2340,6 +2422,8 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                     problem:SFOK];
         return;
     }
+    _lastRawVideoPts = pts;
+    _holdCatchupUntil = 0;
     _videoPtsOffset = resolvedOffset;
     _hasVideoPtsOffset = (CMTimeCompare(resolvedOffset, kCMTimeZero) != 0);
     if (_videoNeedsRebase && (!_camera || !_audioCapture || !_state.audio || _hasAudioClock))
