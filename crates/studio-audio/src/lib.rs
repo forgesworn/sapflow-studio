@@ -11,7 +11,9 @@ pub use drive::{Drive, FolderCheck, check_folder, check_movie_space};
 pub mod headphones;
 mod input;
 mod measurement;
+mod opening;
 pub use measurement::Measurements;
+use opening::{Opening, Setup};
 mod phase;
 pub use phase::{MonoConfidence, PhaseConfidence};
 mod preroll;
@@ -97,11 +99,21 @@ impl Status {
 }
 
 enum Command {
+    #[cfg(test)]
+    HoldOpen(opening::Gate),
+    #[cfg(test)]
+    Pause(opening::Gate),
     SetTracks(Tracks),
     Headphones(headphones::Feed),
     SetRoute(ChannelRoute),
     SetPreRoll(PreRoll),
-    Record(PathBuf, Option<BackupFolder>, Tracks),
+    Record(
+        PathBuf,
+        Option<BackupFolder>,
+        Tracks,
+        PreRoll,
+        Option<ChannelRoute>,
+    ),
     Cue(String, String, Option<u64>),
     Stop,
 }
@@ -242,7 +254,13 @@ impl Session {
             folder.check(&parent)?;
         }
         self.commands
-            .try_send(Command::Record(parent, backup, status.tracks))
+            .try_send(Command::Record(
+                parent,
+                backup,
+                status.tracks,
+                status.preroll,
+                status.route,
+            ))
             .map_err(|_| "The input is unavailable.")?;
         self.armed = true;
         Ok(())
@@ -277,6 +295,7 @@ impl Session {
 }
 
 struct ActiveTake {
+    opening_frames: u64,
     queue: WavQueue,
     progress: WavProgress,
     spool: TakeSpool,
@@ -338,13 +357,32 @@ fn run_input(
     let mut phase_meter = PhaseMeter::default();
     let mut headphones: Option<headphones::Feed> = None;
     let mut take: Option<ActiveTake> = None;
+    let mut opening: Option<Opening> = None;
+    #[cfg(test)]
+    let mut gate = None;
     let mut last = Instant::now();
     let mut samples = Vec::new();
     let mut peaks = [0f32; 2];
     let mut result = loop {
         let cmd = rx.recv_timeout(Duration::from_millis(12));
-        if let Err(error) = input.read(&mut samples) {
-            break Err(error);
+        if opening.as_ref().is_some_and(Opening::ready)
+            && let Err(e) = opening.take().unwrap().activate(&mut take, shared)
+        {
+            break Err(e);
+        }
+        let recording = take.is_some() || opening.is_some();
+        let read = if recording {
+            input.read_recorder(&mut samples)
+        } else {
+            input.read(&mut samples)
+        };
+        if let Err(error) = read {
+            // Never play an interrupted tail or advance a preview. Keep
+            // complete, selected frames on the already armed take only.
+            headphones = None;
+            if !recording || samples.is_empty() {
+                break Err(error);
+            }
         }
         if samples.is_empty() {
             if let Some(active) = &mut take {
@@ -395,24 +433,18 @@ fn run_input(
             }
             let phase = phase_meter.observe(format, &samples);
             if let Some(feed) = &mut headphones {
-                feed.push(format, route, &samples);
+                feed.push_buffered(format, route, &samples, input.largest_callback);
             }
             if let Some(active) = &mut take {
-                // Measure backlog before queuing the current block. A large
-                // incoming block on its own does not mean the drive is slow.
-                let protect = tracks.active() && active.progress.drive().protect_master();
-                if let Err(e) =
-                    active
-                        .spool
-                        .push_live(samples.clone(), &mut active.queue, &active.progress)
-                {
+                if let Err(e) = active.push(samples.clone(), &input.extra) {
                     let mut s = shared.lock().unwrap();
                     s.drive =
                         effective_drive(&active.progress, active.spool.queued_frames(), format);
                     break Err(e);
                 }
-                if tracks.active() {
-                    active.writers.push(&input.extra, protect);
+            } else if let Some(pending) = &mut opening {
+                if let Err(e) = pending.stage(&samples, &input.extra) {
+                    break Err(e);
                 }
             } else {
                 preroll_buf.push(&samples);
@@ -425,7 +457,7 @@ fn run_input(
             s.track_peaks = track_peaks;
             s.audience_error = audience_error;
             s.preroll = preroll_buf.preroll();
-            s.preroll_frames = if take.is_some() {
+            s.preroll_frames = if recording {
                 committed_preroll_frames
             } else {
                 preroll_buf.frames()
@@ -449,10 +481,21 @@ fn run_input(
                 );
             }
         }
+        if let Err(e) = read {
+            break Err(e);
+        }
         match cmd {
+            #[cfg(test)]
+            Ok(Command::HoldOpen(wait)) => gate = Some(wait),
+            #[cfg(test)]
+            Ok(Command::Pause(pause)) => {
+                if let Err(e) = pause.wait() {
+                    break Err(e);
+                }
+            }
             Ok(Command::Headphones(feed)) => headphones = Some(feed),
             Ok(Command::SetTracks(next)) => {
-                if take.is_none() && next != tracks {
+                if !recording && next != tracks {
                     input.set_tracks(next)?;
                     tracks = next;
                     preroll_buf.set_preroll(PreRoll::Off);
@@ -473,7 +516,7 @@ fn run_input(
                 }
             }
             Ok(Command::SetRoute(new_route)) => {
-                if take.is_none() && input.set_route(new_route) == Ok(true) {
+                if !recording && input.set_route(new_route) == Ok(true) {
                     format = input.format;
                     route = input.route();
                     tracks = Tracks::default();
@@ -500,80 +543,53 @@ fn run_input(
                 }
             }
             Ok(Command::SetPreRoll(new_preroll)) => {
-                if take.is_none() && !tracks.active() {
+                if !recording && !tracks.active() {
                     preroll_buf.set_preroll(new_preroll);
                     let mut s = shared.lock().unwrap();
                     s.preroll = preroll_buf.preroll();
                     s.preroll_frames = preroll_buf.frames();
                 }
             }
-            Ok(Command::Record(parent, folder, expected)) => {
-                if tracks != expected || (tracks.active() && preroll_buf.preroll().enabled()) {
+            Ok(Command::Record(parent, folder, expected, lead, selected)) => {
+                if tracks != expected
+                    || Some(route) != selected
+                    || preroll_buf.preroll() != lead
+                    || (tracks.active() && lead.enabled())
+                {
                     break Err(
                         "Channel settings changed. Check the input and try recording again.",
                     );
                 }
-                let (mut spool, preroll_frames) = preroll_buf.take_spool();
-                let meta = take::TakeMeta {
+                committed_preroll_frames = preroll_buf.frames();
+                let fresh = PreRollBuffer::new(format, preroll_buf.preroll());
+                opening = Some(Opening::start(Setup {
+                    parent,
+                    backup: folder,
+                    format,
                     input_channels,
-                    route: Some(route),
-                    preroll: preroll_buf.preroll(),
-                    preroll_frames,
-                };
-                let new = take::Take::create_with_meta(&parent, format, tone, meta).map_err(
-                    |_| "Cannot create the take. Choose a writable folder with free space.",
-                )?;
-                let copy = if let Some(folder) = folder {
-                    let dir = folder.create(&new.wav.dir)?;
-                    Some(
-                        take::Take::with_log_meta(&dir, format, tone, meta)
-                            .map_err(|_| backup::UNWRITABLE)?,
-                    )
-                } else {
-                    None
-                };
-                let directory = new.wav.dir.clone();
-                let (mut queue, progress) =
-                    WavQueue::start(new, format, tone, copy).map_err(|_| DISK)?;
+                    route,
+                    tone,
+                    tracks,
+                    preview: std::mem::replace(&mut preroll_buf, fresh),
+                    #[cfg(test)]
+                    gate: gate.take(),
+                })?);
                 audience_error = false;
-                committed_preroll_frames = preroll_frames;
-                let flush_err = spool.flush(&mut queue, &progress, false).err();
-                let active = ActiveTake {
-                    writers: tracks::Writers::start(&directory, route, tracks, format.rate),
-                    queue,
-                    progress,
-                    spool,
-                };
-                {
-                    let mut s = shared.lock().unwrap();
-                    s.directory = Some(directory);
-                    s.audience_error = false;
-                    s.preroll_frames = committed_preroll_frames;
-                    update_progress_status(
-                        &mut s,
-                        &active.progress,
-                        active.spool.queued_frames(),
-                        format,
-                    );
-                }
-                take = Some(active);
-                if let Some(e) = flush_err {
-                    break Err(e);
-                }
+                let mut s = shared.lock().unwrap();
+                s.audience_error = false;
+                s.preroll_frames = committed_preroll_frames;
             }
             Ok(Command::Cue(title, scene, obs_ms)) => {
-                if let Some(active) = &mut take
-                    && let Err(e) = active.spool.push_cue(
-                        title,
-                        scene,
-                        obs_ms,
-                        &mut active.queue,
-                        &active.progress,
-                    )
+                if let Some(active) = &mut take {
+                    if let Err(e) = active.cue(title, scene, obs_ms) {
+                        let mut s = shared.lock().unwrap();
+                        s.drive =
+                            effective_drive(&active.progress, active.spool.queued_frames(), format);
+                        break Err(e);
+                    }
+                } else if let Some(pending) = &mut opening
+                    && let Err(e) = pending.cue(title, scene, obs_ms)
                 {
-                    let mut s = shared.lock().unwrap();
-                    s.drive =
-                        effective_drive(&active.progress, active.spool.queued_frames(), format);
                     break Err(e);
                 }
             }
@@ -584,6 +600,14 @@ fn run_input(
     };
     drop(headphones);
     drop(input);
+    if let Err(e) = result {
+        shared.lock().unwrap().error = Some(e);
+    }
+    if let Some(pending) = opening
+        && let Err(e) = pending.activate(&mut take, shared)
+    {
+        result = Err(e);
+    }
     if let Some(mut active) = take {
         active.writers.close(result.is_ok());
         if let Err(e) = active

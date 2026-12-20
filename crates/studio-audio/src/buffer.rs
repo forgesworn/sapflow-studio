@@ -252,6 +252,17 @@ impl WavQueue {
         ))
     }
 
+    /// A burst collected before either writer existed is not evidence of
+    /// a slow writer, even when split by cues. Keep the full space, failure
+    /// and overflow checks. Only discount those initial frames for backlog.
+    pub(crate) fn protect_master_after(&self, opening_frames: u64) -> bool {
+        let rate = u64::from(self.format.rate);
+        let mut drive = self.state.drive(rate);
+        let live_ms = self.total.saturating_sub(opening_frames) * 1000 / rate;
+        drive.pending_ms = drive.pending_ms.min(live_ms);
+        drive.protect_master()
+    }
+
     pub fn push(&mut self, samples: Vec<f32>) -> Result<Drive, &'static str> {
         // Both sinks see the same immutable block. Only pressure on the
         // primary may retire video. Keep accepting audio while either lives.
@@ -541,6 +552,13 @@ mod tests {
             let drive = queue.push(vec![i as f32 / 32.; 8000]).unwrap();
             assert_eq!(drive.pending_ms, i * 1000);
             assert_eq!(drive.slow(), i >= 5);
+            assert!(queue.protect_master_after(0));
+            assert_eq!(queue.protect_master_after(16000), i >= 3);
+            if i == 1 {
+                state.low.store(10, Relaxed);
+                assert!(queue.protect_master_after(16000));
+                state.low.store(UNKNOWN, Relaxed);
+            }
             if i == 8 {
                 queue.cue("Bridge".into(), "Wide".into(), None);
             }

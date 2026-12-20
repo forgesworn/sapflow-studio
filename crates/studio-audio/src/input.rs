@@ -37,6 +37,7 @@ struct CapturedFrame {
     samples: [f32; 2],
     extra: Extra,
     generation: u32,
+    callback_frames: u32,
 }
 
 struct Feed {
@@ -61,6 +62,8 @@ impl Feed {
             self.failed.store(true, Ordering::Release);
             return;
         }
+        // The bounded two-second ring has at most 384,000 frames.
+        let callback_frames = (input.len() / self.channels) as u32;
         let active = self.route.load();
         let extra = self.route.extras();
         let multitrack = extra.iter().any(|&ch| ch != 0);
@@ -97,6 +100,7 @@ impl Feed {
                         samples: [left, right],
                         extra: raw,
                         generation: active.generation,
+                        callback_frames,
                     })
                     .is_err()
             {
@@ -151,6 +155,7 @@ pub struct Input {
     route: ChannelRoute,
     tracks: Tracks,
     pub(crate) extra: Vec<Extra>,
+    pub(crate) largest_callback: usize,
     driver: Driver,
 }
 
@@ -178,6 +183,7 @@ impl Input {
                 route,
                 tracks: Tracks::default(),
                 extra: Vec::new(),
+                largest_callback: 0,
                 driver: Driver::Tone {
                     start: Instant::now(),
                     generated: 0,
@@ -230,6 +236,7 @@ impl Input {
             route,
             tracks: Tracks::default(),
             extra: Vec::new(),
+            largest_callback: 0,
             driver: Driver::Device {
                 stream,
                 rx,
@@ -308,6 +315,7 @@ impl Input {
     pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<(), &'static str> {
         samples.clear();
         self.extra.clear();
+        self.largest_callback = 0;
         let extra = self.tracks.active().then_some(&mut self.extra);
         let out_channels = self.format.channels;
         match &mut self.driver {
@@ -319,7 +327,15 @@ impl Input {
                 ..
             } => {
                 let _keep_alive = stream;
-                read_ring(rx, failed, *generation, out_channels, samples, extra)
+                read_ring(
+                    rx,
+                    failed,
+                    *generation,
+                    out_channels,
+                    samples,
+                    extra,
+                    &mut self.largest_callback,
+                )
             }
             Driver::Tone { start, generated } => {
                 let end = (start.elapsed().as_micros() * 48 / 1000) as u64;
@@ -348,8 +364,54 @@ impl Input {
                 failed,
                 generation,
                 ..
-            } => read_ring(rx, failed, *generation, out_channels, samples, extra),
+            } => read_ring(
+                rx,
+                failed,
+                *generation,
+                out_channels,
+                samples,
+                extra,
+                &mut self.largest_callback,
+            ),
         }
+    }
+
+    /// The independent recorder can save complete frames which arrived before
+    /// a disconnect. A failed read may therefore carry a final valid prefix.
+    /// The caller must mute monitoring and mark both copies interrupted. A
+    /// preview or live publisher still uses the strict read above.
+    pub(crate) fn read_recorder(&mut self, samples: &mut Vec<f32>) -> Result<(), &'static str> {
+        let result = self.read(samples);
+        let (rx, failed, generation) = match &mut self.driver {
+            Driver::Device {
+                rx,
+                failed,
+                generation,
+                ..
+            } => (rx, failed, *generation),
+            #[cfg(test)]
+            Driver::Synthetic {
+                rx,
+                failed,
+                generation,
+                ..
+            } => (rx, failed, *generation),
+            Driver::Tone { .. } => return result,
+        };
+        // Include a failure racing the first read. No unbounded retry, and
+        // never allow a stale generation to reach a newly selected channel.
+        if failed.load(Ordering::Acquire) || rx.is_abandoned() {
+            drain_ring(
+                rx,
+                generation,
+                self.format.channels,
+                samples,
+                self.tracks.active().then_some(&mut self.extra),
+                &mut self.largest_callback,
+            );
+            return Err(INTERRUPTED);
+        }
+        result
     }
 
     #[cfg(test)]
@@ -386,6 +448,7 @@ impl Input {
                 route,
                 tracks: Tracks::default(),
                 extra: Vec::new(),
+                largest_callback: 0,
                 driver: Driver::Synthetic {
                     rx,
                     failed,
@@ -398,22 +461,38 @@ impl Input {
     }
 }
 
+const INTERRUPTED: &str = "Audio interrupted. Check the input and disk speed.";
+
 fn read_ring(
     rx: &mut Consumer<CapturedFrame>,
     failed: &AtomicBool,
     generation: u32,
     out_channels: u16,
     samples: &mut Vec<f32>,
-    mut extra: Option<&mut Vec<Extra>>,
+    extra: Option<&mut Vec<Extra>>,
+    largest: &mut usize,
 ) -> Result<(), &'static str> {
     if failed.load(Ordering::Acquire) || rx.is_abandoned() {
-        return Err("Audio interrupted. Check the input and disk speed.");
+        return Err(INTERRUPTED);
     }
+    drain_ring(rx, generation, out_channels, samples, extra, largest);
+    Ok(())
+}
+
+fn drain_ring(
+    rx: &mut Consumer<CapturedFrame>,
+    generation: u32,
+    out_channels: u16,
+    samples: &mut Vec<f32>,
+    mut extra: Option<&mut Vec<Extra>>,
+    largest: &mut usize,
+) {
     for _ in 0..rx.slots() {
         let frame = rx.pop().expect("single consumer");
         if frame.generation != generation {
             continue;
         }
+        *largest = (*largest).max(frame.callback_frames as usize);
         if let Some(out) = &mut extra {
             out.push(frame.extra);
         }
@@ -422,7 +501,6 @@ fn read_ring(
             samples.push(frame.samples[1]);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -462,6 +540,48 @@ mod tests {
         assert!(failed.load(Ordering::Acquire));
         assert_eq!(rx.slots(), 1);
         assert_eq!(rx.pop().unwrap().samples, [-0.5, 0.25]);
+    }
+
+    #[test]
+    fn a_failed_or_abandoned_ring_yields_only_its_final_selected_prefix_once() {
+        for abandon in [false, true] {
+            let (mut input, mut source) = Input::synthetic(8000, 3, None).unwrap();
+            source.push_f32(&[0.99; 3 * 200]);
+            input.set_route(ChannelRoute::mono(2).unwrap()).unwrap();
+            source.push_f32(&[-0.25; 30]);
+            input
+                .set_tracks(Tracks {
+                    dry: [3, 0, 0, 0],
+                    audience: None,
+                })
+                .unwrap();
+            source.push_f32(&[0.125, -0.5, 0.75].repeat(800));
+            let mut owner = Some(source);
+            if abandon {
+                drop(owner.take());
+            } else {
+                owner.as_mut().unwrap().push_f32(&[0.5, -0.25]);
+            }
+            // Preview and live publication remain strict even with a prefix.
+            let mut samples = vec![1.];
+            assert_eq!(input.read(&mut samples), Err(INTERRUPTED));
+            assert!(samples.is_empty() && input.extra.is_empty());
+            assert_eq!(input.read_recorder(&mut samples), Err(INTERRUPTED));
+            assert_eq!(samples, vec![-0.5; 800]);
+            assert_eq!(input.extra, vec![[0.75, 0., 0., 0., 0.]; 800]);
+            assert_eq!(input.read_recorder(&mut samples), Err(INTERRUPTED));
+            assert!(samples.is_empty() && input.extra.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_full_ring_does_not_discard_the_accepted_frames_or_append_a_partial_block() {
+        let (mut input, mut source) = Input::synthetic(8000, 2, None).unwrap();
+        source.push_f32(&[-0.125, 0.5].repeat(15999));
+        source.push_f32(&[0.9; 4]);
+        let mut samples = vec![];
+        assert_eq!(input.read_recorder(&mut samples), Err(INTERRUPTED));
+        assert_eq!(samples, [-0.125, 0.5].repeat(15999));
     }
 
     #[test]

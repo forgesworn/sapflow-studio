@@ -207,6 +207,33 @@ impl Drop for Feed {
 }
 
 impl Feed {
+    /// A single recorder read can combine many small CPAL callbacks.
+    /// Split a recoverable backlog while retaining the queue and stale
+    /// limits. Never break up a native programme callback this way.
+    pub(crate) fn push_buffered(
+        &mut self,
+        format: Format,
+        route: ChannelRoute,
+        samples: &[f32],
+        largest_callback: usize,
+    ) {
+        if largest_callback >= format.rate as usize * 150 / 1000 {
+            self.control.stop();
+            return;
+        }
+        let channels = usize::from(format.channels);
+        let frames = samples.len() / channels;
+        if (format.rate as usize * 150 / 1000..=format.rate as usize * BUFFER_MS / 1000)
+            .contains(&frames)
+        {
+            for part in samples.chunks(frames.div_ceil(2) * channels) {
+                self.push(format, route, part);
+            }
+        } else {
+            self.push(format, route, samples);
+        }
+    }
+
     pub(crate) fn push(&mut self, format: Format, route: ChannelRoute, samples: &[f32]) {
         if self.format != format || self.route != route {
             self.control.stop();
@@ -606,6 +633,40 @@ mod tests {
     }
 
     #[test]
+    fn a_recorder_backlog_of_small_callbacks_can_refill_but_never_overflow_or_replay_stale_audio() {
+        let (mut feed, mut output) = pair(FORMAT, ROUTE);
+        feed.control.enable();
+        let (mut input, mut source) = crate::Input::synthetic(FORMAT.rate, 2, None).unwrap();
+        for _ in 0..20 {
+            source.push_f32(&[0.25, -0.25].repeat(80)); // 10 ms per callback
+        }
+        let mut batch = vec![];
+        input.read_recorder(&mut batch).unwrap();
+        assert_eq!(input.largest_callback, 80);
+        feed.push_buffered(FORMAT, ROUTE, &batch, input.largest_callback);
+        assert_eq!(output.rx.slots(), 1600);
+        let mut block = [0_f32; 320];
+        output.render(&mut block, feed.control.clock());
+        assert!(!output.buffering && !feed.control.stopped());
+        assert!(block.chunks_exact(2).all(|x| x[0] > 0. && x[1] < 0.));
+        feed.push_buffered(FORMAT, ROUTE, &batch, 80);
+        assert!(feed.control.stopped());
+        for stale in [false, true] {
+            let (mut feed, mut output) = pair(FORMAT, ROUTE);
+            feed.control.enable();
+            if stale {
+                feed.push_buffered(FORMAT, ROUTE, &batch, 80);
+                output.render(&mut block, feed.control.clock() + STALE_MS + 1);
+                assert_eq!(block, [0.; 320]);
+            } else {
+                feed.push_buffered(FORMAT, ROUTE, &[0.25, -0.25].repeat(1761), 80);
+                assert_eq!(output.rx.slots(), 0);
+            }
+            assert!(feed.control.stopped());
+        }
+    }
+
+    #[test]
     fn no_pre_activation_samples_volume_is_limited_and_dropping_monitor_mutes() {
         let (mut feed, mut output) = pair(FORMAT, ROUTE);
         let monitor = Monitor {
@@ -686,23 +747,70 @@ mod tests {
         }
     }
 
+    fn wait(session: &Session, ready: fn(&Status) -> bool) -> Status {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let status = session.status();
+            if ready(&status) {
+                return status;
+            }
+            assert!(Instant::now() < deadline && !status.done);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn monitoring_runs_during_wav_setup_but_never_plays_an_abandoned_input_tail() {
+        use crate::{CheckOptions, Input, opening::Gate};
+        let (input, mut source) = Input::synthetic(FORMAT.rate, 2, None).unwrap();
+        let mut session = Session::check_synthetic(input, CheckOptions::default());
+        source.push_f32(&[0.1; 256]);
+        wait(&session, |s| s.format.is_some());
+        let (feed, mut output) = pair(FORMAT, ROUTE);
+        session
+            .commands
+            .try_send(Command::Headphones(feed))
+            .unwrap();
+        let (open, opening, release) = Gate::new();
+        session.commands.try_send(Command::HoldOpen(open)).unwrap();
+        session.record(std::env::temp_dir()).unwrap();
+        opening.recv_timeout(Duration::from_secs(4)).unwrap();
+        output.control.enable();
+        for _ in 0..10 {
+            source.push_f32(&[0.25, -0.25].repeat(80));
+        }
+        let (pause, paused, resume) = Gate::new();
+        session.commands.try_send(Command::Pause(pause)).unwrap();
+        paused.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(output.rx.slots(), 800);
+        let mut block = [0_f32; 160];
+        output.render(&mut block, output.control.clock());
+        assert!(block.chunks_exact(2).all(|x| x[0] > 0. && x[1] < 0.));
+        let queued = output.rx.slots();
+        source.push_f32(&[-0.5, 0.5].repeat(160));
+        drop(source);
+        resume.send(()).unwrap();
+        wait(&session, |s| s.error.is_some());
+        assert!(output.control.stopped());
+        assert_eq!(output.rx.slots(), queued);
+        output.render(&mut block, output.control.clock());
+        assert_eq!(block, [0.; 160]);
+        release.send(()).unwrap();
+        let end = wait(&session, |s| s.done);
+        let dir = end.directory.unwrap();
+        let wav = std::fs::read(dir.join("Audio-001.wav")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(end.frames, 960);
+        assert!(end.error.is_some_and(|e| e.contains("interrupted")));
+        assert_eq!(&wav[60 + 800 * 6..], [0, 0, 192, 0, 0, 64].repeat(160));
+    }
+
     #[test]
     fn failed_monitor_cannot_break_a_recording_or_change_its_samples() {
         use crate::{CheckOptions, Input, PreRoll};
         use std::fs;
         let (input, mut source) = Input::synthetic(FORMAT.rate, 2, None).unwrap();
         let mut session = Session::check_synthetic(input, CheckOptions::default());
-        let wait = |session: &Session, ready: fn(&Status) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(4);
-            loop {
-                let status = session.status();
-                if ready(&status) {
-                    return status;
-                }
-                assert!(Instant::now() < deadline && !status.done);
-                thread::sleep(Duration::from_millis(2));
-            }
-        };
         source.push_f32(&[0.1; 256]);
         wait(&session, |s| s.format.is_some());
         // Attach directly to a synthetic session without opening a device.

@@ -105,13 +105,26 @@ impl Stem {
     }
 
     fn start(parent: &Path, rate: u32, slot: usize, channel: u16) -> Self {
+        Self::start_when(parent, rate, slot, channel, || {})
+    }
+
+    fn start_when(
+        parent: &Path,
+        rate: u32,
+        slot: usize,
+        channel: u16,
+        before_open: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let dir = parent.join(Self::name(channel));
-        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(256);
+        // Two seconds even at 32 frames per callback. The separate PCM
+        // limit in offer still caps large blocks at exactly two seconds.
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>((rate as usize * 2).div_ceil(32));
         let written = Arc::new(AtomicU64::new(0));
         let progress = written.clone();
         let worker = thread::Builder::new()
             .name(format!("Studio dry {channel}"))
             .spawn(move || {
+                before_open();
                 crate::take::private_directory().create(&dir)?;
                 let mut wav = WavWriter::new(&dir, Format { rate, channels: 1 })?;
                 for block in rx {
@@ -461,6 +474,40 @@ mod tests {
             assert_eq!(wav.len(), 60 + 113 * 3 + 1);
             assert!(wav[60..399].chunks_exact(3).all(|s| s == [0, 0, 32]));
             assert_eq!(wav[399], 0);
+        }
+    }
+
+    #[test]
+    fn a_delayed_stem_can_keep_two_seconds_of_short_callbacks_then_seals_its_prefix() {
+        for (block, overflow) in [(32, false), (64, true), (128, false)] {
+            let dir = Scratch::new();
+            let (release, hold) = mpsc::channel();
+            let mut stem = Stem::start_when(&dir.0, 48000, 0, 1, move || {
+                hold.recv_timeout(Duration::from_secs(5)).unwrap()
+            });
+            let input = vec![[0.25; 5]; block];
+            for _ in 0..96_000 / block {
+                stem.offer(&input, 48_000);
+            }
+            assert_eq!(stem.accepted, 96000);
+            assert_eq!(stem.written.load(Relaxed), 0);
+            assert!(!stem.failed);
+            if overflow {
+                stem.offer(&[[0.5; 5]], 48_000);
+                assert!(stem.failed);
+                stem.offer(&input, 48_000);
+                assert_eq!(stem.accepted, 96000);
+            }
+            drop(stem.tx.take());
+            release.send(()).unwrap();
+            stem.worker.take().unwrap().join().unwrap().unwrap();
+            let wav = fs::read(dir.0.join(Stem::name(1)).join("Audio-001.wav")).unwrap();
+            assert_eq!(wav.len(), 60 + 96_000 * 3);
+            assert_eq!(
+                u32::from_le_bytes(wav[56..60].try_into().unwrap()),
+                96_000 * 3
+            );
+            assert!(wav[60..].chunks_exact(3).all(|frame| frame == [0, 0, 32]));
         }
     }
 
