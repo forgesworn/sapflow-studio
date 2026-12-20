@@ -291,7 +291,10 @@ pub(super) fn publish(
         };
         let old = at.elapsed();
         let established = matches!(status, StreamStatus::Sending | StreamStatus::AudioOnly);
-        let switch = established && fallback && !link.audio_only && old >= SHED_VIDEO;
+        let switch = established
+            && fallback
+            && !link.audio_only
+            && (old >= SHED_VIDEO || stream.picture_starved(relative, &packet));
         let mut handover = None;
         let problem = if switch || restore {
             if restore || matches!(packet, Packet::Sound(_)) {
@@ -482,6 +485,7 @@ mod tests {
                 ..Queue::default()
             });
             let mut owner = Owner {
+                secondary: None,
                 tx,
                 queue: queue.clone(),
                 video: VideoBudget::default(),
@@ -544,6 +548,7 @@ mod tests {
             ..Queue::default()
         });
         let mut owner = Owner {
+            secondary: None,
             tx,
             queue: queue.clone(),
             video: VideoBudget::default(),

@@ -31,8 +31,10 @@ typedef struct {
     SFSoundcheck soundcheck;
     int64_t movieIssue;
     uint64_t movieSkipped, streamSkipped;
+    int64_t cameraAbsent;
+    uint64_t cameraLosses, holdingFrames;
 } SFStatus;
-_Static_assert(sizeof(SFStatus) == 224, "Rust camera snapshot size");
+_Static_assert(sizeof(SFStatus) == 248, "Rust camera snapshot size");
 
 enum { SFMusicRate = 320000, SFVideoRate = 4000000 };
 typedef NS_ENUM(uint8_t, SFPCMResult) { SFPCMFailed, SFPCMOK, SFPCMSlow, SFPCMLow };
@@ -52,6 +54,23 @@ VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
 - (void)finish:(BOOL)clean;
 @end
 
+// Optional programme lower-third compositor. Pre-renders text off-frame and
+// blends onto bounded reusable BGRA surfaces, passing through untouched under
+// memory pressure or when cleared. Never retains raw camera pixel buffers.
+@interface SFLowerThird : NSObject
+@property(nonatomic) BOOL simulateMemoryPressure;
+@property(nonatomic) NSUInteger maxSurfaces;
+@property(readonly) BOOL active;
+@property(readonly) size_t overlayX, overlayY, overlayWidth, overlayHeight;
+- (instancetype)initWithQueue:(dispatch_queue_t)queue;
+- (void)setTitle:(NSString *)title detail:(NSString *)detail;
+- (void)clear;
+- (void)invalidate;
+- (CVPixelBufferRef)composite:(CVPixelBufferRef)pixel CF_RETURNS_RETAINED;
+@end
+
+int sf_lower_third_selftest(void);
+
 @interface SFMovie : NSObject
 @property(nonatomic, strong) SFRelay *relay;
 @property(nonatomic) void *master;
@@ -62,8 +81,10 @@ VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
 @property(nonatomic) BOOL simulateBusy;
 @property(readonly) uint64_t skipped;
 @property(readonly) int64_t frames, milliseconds, audioBuffers;
+@property(readonly) CMTime origin;
 @property(readonly) BOOL hardware;
 - (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue;
+- (void)setTitle:(NSString *)title detail:(NSString *)detail;
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration;
 - (void)audio:(CMSampleBufferRef)sample;
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done;
@@ -71,4 +92,5 @@ VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
 
 // The synthetic source is local and never opens a capture device.
 CVPixelBufferRef SFPattern(int64_t frame) CF_RETURNS_RETAINED;
+CVPixelBufferRef SFHoldingPicture(void) CF_RETURNS_RETAINED;
 CMSampleBufferRef SFPulse(int64_t frame) CF_RETURNS_RETAINED;

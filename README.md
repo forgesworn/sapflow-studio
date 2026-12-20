@@ -2,6 +2,24 @@
 
 A laptop rehearsal desk, recorder and local OBS companion. Use the Preview and Programme controls you already know, mark each act with **M** and keep the cues alongside the take. Record a camera with a separate 24-bit audio master on Mac, Linux and Windows. On all three, rehearse privately or send to your own streaming server. These controls work with OBS closed.
 
+## Choose a session
+
+Open **Start a session**. **Gig** opens the camera and mixer checks.
+**Podcast** opens the independent [audio desk](AUDIO-DESK.md) with
+optional pre-roll, dry channels, audience blend and headphone monitoring.
+**Broadcast** leads to the destination review after preview. **Repair WAV…**
+[compares stopped recordings](REPAIR.md). The camera desk and independent
+audio desk each own their input. Multichannel routing and pre-roll are
+available on the independent desk only.
+
+**Save venue…** records the mode, camera name and mixer name in a new file.
+**Open venue…** requires exactly one match for each name. Recheck the cables
+and start preview yourself. Keep the file private. It omits keys and folders.
+To connect a V4V show, choose **Download Sapflow Studio setup** in the
+organiser view, then **Import V4V event…** in Stream setup. Check both
+addresses and enter the stream key separately. For a second receiver, see
+[Send a second feed](SECONDARY.md). Check both feeds before going live.
+
 ## Soundcheck before a gig
 
 1. Choose **Video & stream…**, your camera and your mixer under **Sound**, then **Start preview → Gig check…**. This opens the checks without recording or connecting to a server. **No audio** makes a silent take. **Test pattern** uses generated tones and leaves your mixer untested.
@@ -119,7 +137,19 @@ On a quick first reconnect Studio asks for a fresh keyframe. You may see a still
 
 Listeners can still hear a pause during the outage. A player that plays the recovered music can stay several seconds behind the stage. Other players may skip ahead. Studio cannot tell which bytes were already received at the cut and does not resend an uncertain write. An extended outage, a slow return or leaving fallback disabled can lose live sound. The receiver can split a show into several files when the tracks change. Check the local WAV and movie separately and keep them for the replay.
 
+A missing camera can also trigger the opted-in audio rescue if the video
+queue stops progressing. After three quick restore requests, the desk
+allows one more every two minutes until its reserve recovers. This limits
+recording splits. It never prevents a retreat to audio. Watch the input,
+main WAV, backup, stream and return separately. Studio logs incidents and
+recoveries in the cue file, limiting repeated alerts to protect manual cues.
+
 ### What can the audience hear?
+
+For a V4V public show, use the HTTPS address ending in
+`/live-programme/<event>/stereo.m3u8`. Studio samples the audience stereo
+rendition. A private slate should show quiet even with a healthy venue feed.
+For a direct check use the ingest receiver instead.
 
 Use the public Sapflow low-latency HLS URL ending in `index.m3u8` or `stream.m3u8`. Studio checks the playlist when sending begins. It samples the latest part on this laptop, decodes stereo AAC silently and reports sound on each side, even while the publisher reconnects. It checks for advancing parts before reporting sound. A channel below approximately −60 dBFS in the sample is marked quiet. After five seconds without fresh decoded audio the indicator warns you. An unavailable check does not interrupt sending or recording.
 
@@ -136,6 +166,30 @@ Remote compatibility requires a server offering the simple RTMP handshake over T
 5. Choose **Stop recording… → Stop and save**. Wait for **SAVED**, then **Show in Finder**. Play the beginning and end and check the cue times. If an input stops, the disk falls behind or Studio reports dropped frames, check the file before using it.
 
 Each new take folder contains `Video.mp4`, `Cues.jsonl` and the numbered WAV parts when sound is selected. The preview is a reduced picture. The MP4 contains 1280 × 720 H.264 at the source cadence, with optional 48 kHz stereo AAC. The encoder targets 4 Mbit/s for video and requires hardware support. Each cue has a `title`, the take time in `movie_ms` and the local picture count in `frames_written`. If the local movie stops early, the time continues while that count stays fixed. A cue can reach disk before the corresponding movie fragment. Check it against the recording.
+
+### During a Mac take
+
+With sound selected, a lost picture triggers a neutral holding card while
+audio keeps the clock. Studio retries the selected camera. Under **Switch
+camera**, refresh the list for a newly attached camera or an available
+Continuity Camera. Select the device and switch deliberately. The preview
+can pause while Studio opens it. A failed switch attempts the previous
+camera. The microphone stays selected. This is a single active picture,
+with a holding interval between inputs. If the disconnected device also
+feeds the sound, an independent recording is essential.
+
+Under **Take cues**, **Programme title…** adds an artist and optional
+second line to both outgoing and locally recorded pictures. The preview
+stays clean. Use **Hide title** before the next act. Check the return,
+as the compositor can skip an overlay when buffers are scarce.
+
+For hands-free cues choose **USB MIDI remote…**, select the controller
+by name and ID, optionally allow video restore, then arm for this take.
+Group 1 channel 1 notes 60 to 63 or controllers 20 to 23 correspond to
+mark, numbered set, numbered song and restore video. Controller values
+of 64 and above press the button. Release before repeating. Only the
+Apple USB class driver is accepted. Confirming a stop, disarming or
+changing controllers closes the input. The remote cannot go live.
 
 ### After an interruption
 

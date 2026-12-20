@@ -5,7 +5,9 @@ mod art;
 mod audio;
 mod backup;
 mod camera;
+mod headphones;
 mod monitor;
+mod repair;
 use art::*;
 use eframe::egui::*;
 use monitor::Monitor;
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 use studio_core::{Kind, Log, Show, clock};
 
 enum Dialog {
+    Repair,
     Audio,
     StopAudio,
     New,
@@ -27,6 +30,7 @@ enum Dialog {
 }
 
 struct Studio {
+    repair: repair::Repair,
     local: Show,
     audio: audio::Audio,
     camera: Option<camera::Camera>,
@@ -71,6 +75,7 @@ impl Studio {
             .insert(TextStyle::Button, FontId::proportional(14.));
         ctx.set_style(style);
         let mut studio = Self {
+            repair: Default::default(),
             local: Show::demo(),
             audio: audio::Audio::default(),
             camera: None,
@@ -301,8 +306,38 @@ impl Studio {
             ui.label(RichText::new("Sapflow Studio").size(20.).strong());
             ui.add_space(8.);
             let attached = self.monitor.is_some();
-            let label = if attached { "OBS LINK" } else { "REHEARSAL" };
-            tag(ui, label, if attached { TEAL } else { BLUE });
+            if attached {
+                tag(ui, "OBS LINK", TEAL);
+            } else {
+                ui.add_enabled_ui(
+                    self.audio.session.is_none()
+                        && !self.audio.recovering()
+                        && self.capture.is_none(),
+                    |ui| {
+                        ui.menu_button("Start a session", |ui| {
+                            ui.set_min_width(290.);
+                            if ui.button("Gig  ·  Check the mix and both drives").clicked() {
+                                self.camera = Some(camera::Camera::for_mode(camera::Mode::Gig));
+                                ui.close();
+                            }
+                            if ui.button("Podcast  ·  Record audio and chapters").clicked() {
+                                self.dialog = Some(Dialog::Audio);
+                                ui.close();
+                            }
+                            if ui.button("Broadcast  ·  Set up a live stream").clicked() {
+                                self.camera =
+                                    Some(camera::Camera::for_mode(camera::Mode::Broadcast));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Repair WAV…").clicked() {
+                                self.dialog = Some(Dialog::Repair);
+                                ui.close();
+                            }
+                        });
+                    },
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if attached {
                     let pending = self.monitor.as_ref().is_some_and(|m| m.model.is_none());
@@ -655,6 +690,12 @@ impl Studio {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
+        if matches!(dialog, Dialog::Repair) {
+            if !self.repair.show(ctx) {
+                self.dialog = Some(Dialog::Repair);
+            }
+            return;
+        }
         if matches!(dialog, Dialog::Audio) {
             return self.audio_dialog(ctx);
         }
@@ -663,7 +704,7 @@ impl Studio {
         let res=Modal::new(Id::new("modal")).show(ctx,|ui| {
             ui.set_width(390.);
             let (heading,explain,action) = match &dialog {
-                Dialog::Audio => unreachable!(),
+                Dialog::Audio | Dialog::Repair => unreachable!(),
                 Dialog::StopAudio => ("Finish the audio take?", "Studio will save the WAV and its cues, then close the audio input. OBS will continue independently.","Stop and save"),
                 Dialog::Connect => ("Connect to OBS","On this laptop open OBS → Tools → WebSocket Server Settings. Enable the server and enter its password. Studio reads scene names, sources, stills and output status. Each programme switch needs confirmation.","Connect"),
                 Dialog::New => ("New rehearsal","Name your show. Start with a local opening card and add more scenes from the desk.","Create show"),
@@ -706,7 +747,7 @@ impl Studio {
         });
         if go {
             match dialog {
-                Dialog::Audio => unreachable!(),
+                Dialog::Audio | Dialog::Repair => unreachable!(),
                 Dialog::StopAudio => {
                     if let Some(s) = &mut self.audio.session
                         && let Err(e) = s.stop()
@@ -806,7 +847,9 @@ impl eframe::App for Studio {
             }
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested())
+        if self.repair.busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else if ctx.input(|i| i.viewport().close_requested())
             && !self.closing
             && (self.dirty || self.log_dirty || self.audio.armed() || self.audio.recovering())
         {

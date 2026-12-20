@@ -157,6 +157,8 @@ fn main() -> Result<(), &'static str> {
         })
         .transpose()?;
     let losses = std::env::var_os("STUDIO_TEST_LOSS").is_some();
+    #[cfg(target_os = "macos")]
+    let camera_loss = std::env::var("STUDIO_TEST_CAMERA_LOSS").as_deref() == Ok("1");
     if losses && (!tone || duration.is_none_or(|n| n < 12)) {
         return Err("Use --seconds=12 with the generated stereo loss fixture.");
     }
@@ -200,10 +202,22 @@ fn main() -> Result<(), &'static str> {
     let mut pixels = vec![0u8; PREVIEW_BYTES];
     let mut previous = 0;
     let mut marked = false;
+    #[cfg(target_os = "macos")]
+    let mut title_state = 0;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(28 + duration.unwrap_or(0) as u64) {
         std::thread::sleep(Duration::from_millis(15));
         let state = session.preview(&mut pixels, previous);
+        #[cfg(target_os = "macos")]
+        if state.active() && std::env::var_os("STUDIO_TEST_TITLE").is_some() {
+            if title_state == 0 && state.milliseconds >= 3600 {
+                session.set_lower_third("The Example Trio", "Song two")?;
+                title_state = 1;
+            } else if title_state == 1 && state.milliseconds >= 7000 {
+                session.set_lower_third("", "")?;
+                title_state = 2;
+            }
+        }
         let alerts = session.alerts();
         backlog = backlog.max(session.drive().pending_ms);
         if let Some(b) = session.backup() {
@@ -384,12 +398,27 @@ fn main() -> Result<(), &'static str> {
                 assert_eq!(session.master_status(), None);
             }
             #[cfg(target_os = "macos")]
-            assert_eq!(
-                session.master_status(),
-                tone.then_some(MasterStatus::Saved(
-                    (state.frames as u64 + state.movie_skipped) * 1600
-                ))
-            );
+            if camera_loss {
+                assert_eq!(state.camera_losses, 1, "{state:?}");
+                assert!(!state.camera_absent() && state.holding_frames > 0);
+                assert!(state.audio_buffers >= 360, "{state:?}");
+                assert_eq!(
+                    session.master_status(),
+                    Some(MasterStatus::Saved(state.audio_buffers as u64 * 1600))
+                );
+                println!(
+                    "Camera recovered · {} holding pictures · {} WAV frames",
+                    state.holding_frames,
+                    session.wav_frames()
+                );
+            } else {
+                assert_eq!(
+                    session.master_status(),
+                    tone.then_some(MasterStatus::Saved(
+                        (state.frames as u64 + state.movie_skipped) * 1600
+                    ))
+                );
+            }
             assert_eq!(state.clips, 0);
             if losses {
                 use studio_audio::Quiet::*;
@@ -436,7 +465,9 @@ fn main() -> Result<(), &'static str> {
                         &session.folder().unwrap().join("Stream.mp4"),
                         tone,
                     )?;
-                    assert!(checked.rgba[0] > 190 && checked.rgba[2] > 190);
+                    if std::env::var("STUDIO_TEST_OPENING_LOSS").as_deref() != Ok("1") {
+                        assert!(checked.rgba[0] > 190 && checked.rgba[2] > 190);
+                    }
                     assert_eq!(checked.peak.is_some(), tone);
                     assert!(checked.peak.is_none_or(|peak| peak > 4000));
                     println!(
@@ -494,12 +525,13 @@ fn main() -> Result<(), &'static str> {
                 || !marked
                 || state.dropped != 0
                 || state.has_audio() != tone
-                || state.audio_buffers
-                    != if tone {
-                        state.frames + state.movie_skipped as i64
-                    } else {
-                        0
-                    }
+                || !camera_loss
+                    && state.audio_buffers
+                        != if tone {
+                            state.frames + state.movie_skipped as i64
+                        } else {
+                            0
+                        }
                 || state.frames < 160
             {
                 eprintln!("{state:?}");
@@ -563,11 +595,18 @@ fn main() -> Result<(), &'static str> {
             } else if local {
                 let port = std::env::var("STUDIO_CHECK_PORT").unwrap().parse().unwrap();
                 let key = std::env::var("STUDIO_CHECK_KEY").unwrap();
-                session.record_take(
-                    &dest,
-                    Some(Stream::Server(LocalServer::new(port, &key)?)),
-                    backup.as_ref(),
-                )?;
+                let mut server = LocalServer::new(port, &key)?;
+                if let Ok(srt) = std::env::var("STUDIO_TEST_SECONDARY_PORT") {
+                    let srt = srt.parse::<u16>().map_err(|_| "Invalid test SRT port")?;
+                    let secret = std::env::var("STUDIO_TEST_SECONDARY_PASSPHRASE")
+                        .map_err(|_| "Missing test SRT passphrase")?;
+                    server.secondary = Some(studio_video::Secondary::new(
+                        &format!("127.0.0.1:{srt}"),
+                        "live/event-backup",
+                        &secret,
+                    )?);
+                }
+                session.record_take(&dest, Some(Stream::Server(server)), backup.as_ref())?;
             } else {
                 session.record(&dest)?;
             }
@@ -608,16 +647,19 @@ fn main() -> Result<(), &'static str> {
                 5500
             };
         #[cfg(target_os = "macos")]
-        let complete = state.frames
-            >= if let Some(seconds) = duration {
-                seconds * 30 - if gig { state.movie_skipped as i64 } else { 0 }
-            } else if flag("--pressure") {
-                450
-            } else if flag("--long") {
-                360
-            } else {
-                165
-            };
+        let complete = (if camera_loss {
+            state.audio_buffers
+        } else {
+            state.frames
+        }) >= if let Some(seconds) = duration {
+            seconds * 30 - if gig { state.movie_skipped as i64 } else { 0 }
+        } else if flag("--pressure") {
+            450
+        } else if flag("--long") {
+            360
+        } else {
+            165
+        };
         let complete = if drive.is_some() {
             state.milliseconds >= drive_seconds.unwrap() * 1000
         } else {

@@ -334,3 +334,78 @@ fn radio_declares_only_sound_and_preserves_the_44100_clock() {
     stream.finish().unwrap();
     assert_eq!(receiver.join().unwrap(), [0, 23, 46, 70]);
 }
+
+#[test]
+fn stalled_picture_hands_over_before_rejecting_any_music() {
+    for hz in [44_100, 48_000] {
+        let mut ordered = queues(true);
+        ordered.push(0, picture(true)).unwrap();
+        ordered.push(33, picture(false)).unwrap();
+        for i in 0..=40 {
+            let ms = i * 1_024_000 / hz;
+            if ordered.picture_starved(ms, &sound()) {
+                assert_eq!(i, 40);
+                assert_eq!(ordered.queues[1].len(), 40);
+                break;
+            }
+            assert!(i < 40);
+            ordered.push(ms, sound()).unwrap();
+        }
+        assert!(!ordered.picture_starved(1032, &picture(true)));
+        assert!(ordered.picture_starved(1033, &picture(true)));
+    }
+    assert!(!queues(false).picture_starved(1000, &picture(true)));
+}
+
+#[test]
+fn repeated_restores_leave_room_for_real_outages() {
+    let now = Instant::now();
+    let mut budget = RestoreBudget::default();
+    for _ in 0..3 {
+        assert!(budget.spend(now));
+    }
+    assert!(!budget.spend(now));
+    assert_eq!(
+        budget.wait(now + Duration::from_secs(119)),
+        Duration::from_secs(1)
+    );
+    let later = now + Duration::from_secs(120);
+    assert!(budget.spend(later));
+    assert!(!budget.spend(later));
+    assert_eq!(
+        budget.wait(later + Duration::from_secs(360)),
+        Duration::ZERO
+    );
+    assert_eq!(budget.spent, 0);
+}
+
+#[test]
+fn a_fourth_immediate_restore_leaves_the_music_on_air() {
+    let progress = Progress::default();
+    for _ in 0..3 {
+        progress.set(Status::AudioOnly);
+        progress.restore_video();
+        assert!(progress.take_restore_request());
+        progress.reconnect(1, 13, false).unwrap();
+    }
+    progress.set(Status::AudioOnly);
+    progress.restore_video();
+    assert!(!progress.take_restore_request());
+    assert!(progress.reconnect(1, 13, false).is_err());
+    assert_eq!(progress.read(), Status::AudioOnly);
+    assert!(progress.reconnect(1, 13, true).is_ok());
+}
+
+#[test]
+fn stop_sending_also_stops_the_secondary_after_a_primary_failure() {
+    let progress = Progress::default();
+    progress.set_secondary(Status::Starting);
+    progress.fail(CONNECTION);
+    assert!(progress.secondary_active());
+    progress.stop_sending();
+    progress.set_secondary(Status::AudioOnly);
+    assert_eq!(progress.secondary(), Some(Status::Stopping));
+    progress.set_secondary(Status::Stopped);
+    assert!(!progress.secondary_active());
+    assert_eq!(progress.read(), Status::Failed(CONNECTION));
+}

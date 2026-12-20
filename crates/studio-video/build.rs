@@ -13,7 +13,9 @@ fn main() {
         .flag("-fobjc-arc")
         .flag("-fblocks")
         .file("native/camera.m")
+        .file("native/remote.m")
         .file("native/movie.m")
+        .file("native/lower-third.m")
         .file("native/relay.m")
         .file("native/readback.m")
         .file("native/pattern.m")
@@ -21,7 +23,10 @@ fn main() {
         .compile("studio_camera");
     for framework in [
         "AVFoundation",
+        "CoreGraphics",
         "CoreMedia",
+        "CoreMIDI",
+        "CoreText",
         "CoreVideo",
         "AudioToolbox",
         "VideoToolbox",

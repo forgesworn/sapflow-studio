@@ -371,6 +371,7 @@ impl Camera {
                 "Auto reconnect"
             };
             line(ui, "Recovery", DIM, mode);
+            form.extra.review(ui);
             if !form.viewer.is_empty() {
                 ui.add(Label::new(format!("Listen · {}", form.viewer)).truncate())
                     .on_hover_text(&form.viewer);

@@ -393,6 +393,10 @@ impl Camera {
                     }
                 });
                 ui.colored_label(DIM, advice.detail);
+                if take {
+                    self.confidence(ui, wav, stream);
+                    return;
+                }
                 ui.horizontal(|ui| {
                     if rehearsed {
                         ui.strong("Last rehearsal");

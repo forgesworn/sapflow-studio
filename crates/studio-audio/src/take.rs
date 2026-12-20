@@ -208,6 +208,14 @@ impl WavWriter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TakeMeta {
+    pub input_channels: u16,
+    pub route: Option<crate::ChannelRoute>,
+    pub preroll: crate::PreRoll,
+    pub preroll_frames: u64,
+}
+
 pub(crate) struct Take {
     pub wav: WavWriter,
     log: Option<File>,
@@ -215,15 +223,30 @@ pub(crate) struct Take {
 }
 
 impl Take {
+    #[cfg(test)]
     pub fn create(parent: &Path, format: Format, tone: bool) -> io::Result<Self> {
+        Self::create_with_meta(parent, format, tone, TakeMeta::default())
+    }
+
+    pub(crate) fn create_with_meta(
+        parent: &Path,
+        format: Format,
+        tone: bool,
+        meta: TakeMeta,
+    ) -> io::Result<Self> {
         if !format.valid() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let dir = take_directory(parent, tone)?;
-        Self::with_log(&dir, format, tone)
+        Self::with_log_meta(&dir, format, tone, meta)
     }
 
-    pub(crate) fn with_log(dir: &Path, format: Format, tone: bool) -> io::Result<Self> {
+    pub(crate) fn with_log_meta(
+        dir: &Path,
+        format: Format,
+        tone: bool,
+        meta: TakeMeta,
+    ) -> io::Result<Self> {
         let log = new_file(&dir.join("Cues.jsonl"))?;
 
         let mut take = Self {
@@ -231,10 +254,26 @@ impl Take {
             log: Some(log),
             log_error: false,
         };
-        take.event(
-            json!({"event":"start", "rate":format.rate, "channels":format.channels,
-            "bits":24, "test_tone":tone, "part_frames":take.wav.part_frames}),
-        )?;
+        let mut start = json!({
+            "event": "start",
+            "rate": format.rate,
+            "channels": format.channels,
+            "bits": 24,
+            "test_tone": tone,
+            "part_frames": take.wav.part_frames,
+        });
+        if let Some(route) = meta.route
+            && meta.input_channels > 0
+        {
+            start["input_channels"] = meta.input_channels.into();
+            start["route"] = route.channels_vec().into();
+        }
+        if meta.preroll.enabled() {
+            start["preroll_seconds"] = meta.preroll.seconds().into();
+            start["preroll_frames"] = meta.preroll_frames.into();
+            start["preroll_ms"] = (meta.preroll_frames * 1000 / u64::from(format.rate)).into();
+        }
+        take.event(start)?;
         Ok(take)
     }
 
@@ -337,3 +376,79 @@ pub fn recover(source: &Path, destination: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+    use crate::{ChannelRoute, PreRoll};
+
+    #[test]
+    fn start_event_records_routing_and_preroll_metadata_without_changing_event_shape() {
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let meta = TakeMeta {
+            input_channels: 16,
+            route: Some(ChannelRoute::pair(9, 10).unwrap()),
+            preroll: PreRoll::Seconds30,
+            preroll_frames: 720_000,
+        };
+        let mut take = Take::create_with_meta(&std::env::temp_dir(), format, true, meta).unwrap();
+        let dir = take.wav.dir.clone();
+        take.wav.write(&[0.25, -0.25, 0.5, -0.5]).unwrap();
+        take.cue("Intro", "Stage", Some(150)).unwrap();
+        take.finish(false).unwrap();
+
+        let entries: Vec<Value> = fs::read_to_string(dir.join("Cues.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["event"], "start");
+        assert_eq!(entries[0]["input_channels"], 16);
+        assert_eq!(entries[0]["route"], json!([9, 10]));
+        assert_eq!(entries[0]["preroll_seconds"], 30);
+        assert_eq!(entries[0]["preroll_frames"], 720_000);
+        assert_eq!(entries[0]["preroll_ms"], 15_000);
+        assert_eq!(entries[1]["event"], "cue");
+        assert_eq!(entries[2]["event"], "stop");
+    }
+
+    #[test]
+    fn start_event_omits_preroll_fields_when_preroll_is_off() {
+        let format = Format {
+            rate: 48000,
+            channels: 1,
+        };
+        let meta = TakeMeta {
+            input_channels: 8,
+            route: Some(ChannelRoute::mono(4).unwrap()),
+            preroll: PreRoll::Off,
+            preroll_frames: 0,
+        };
+        let mut take = Take::create_with_meta(&std::env::temp_dir(), format, true, meta).unwrap();
+        let dir = take.wav.dir.clone();
+        take.wav.write(&[0.25]).unwrap();
+        take.finish(false).unwrap();
+
+        let first: Value = serde_json::from_str(
+            fs::read_to_string(dir.join("Cues.jsonl"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(first["input_channels"], 8);
+        assert_eq!(first["route"], json!([4]));
+        assert!(first.get("preroll_seconds").is_none());
+        assert!(first.get("preroll_frames").is_none());
+        assert!(first.get("preroll_ms").is_none());
+    }
+}

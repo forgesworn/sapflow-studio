@@ -28,6 +28,7 @@ pub struct RemoteServer {
     pub(super) endpoint: Endpoint,
     pub(super) key: String,
     pub audio_fallback: bool,
+    pub secondary: Option<crate::Secondary>,
 }
 
 impl RemoteServer {
@@ -111,6 +112,7 @@ impl Endpoint {
             endpoint: self,
             key: key.to_owned(),
             audio_fallback: false,
+            secondary: None,
         })
     }
 

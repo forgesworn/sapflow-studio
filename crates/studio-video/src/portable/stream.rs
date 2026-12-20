@@ -146,7 +146,7 @@ impl Feed {
 
     pub fn push(&mut self, us: u64, frame: Option<&Frame>, pcm: &[f32]) {
         let status = self.progress.read();
-        if status.finished() {
+        if status.finished() && !self.progress.secondary_active() {
             return;
         }
         let ms = us / 1000;
@@ -237,7 +237,7 @@ fn encode(
     let mut last_refresh = None;
     while let Ok(block) = rx.recv() {
         let state = progress.read();
-        if state.finished() {
+        if state.finished() && !progress.secondary_active() {
             return Ok(());
         }
         if state == StreamStatus::Stopping {
@@ -263,7 +263,7 @@ fn encode(
         {
             // Hold the opening picture through AAC priming. Anchor a camera
             // that supplied its first JPEG slightly late to the WAV start.
-            let ms = if last_refresh.is_none() {
+            let ms = if last_refresh.is_none() && !picture.has_started() {
                 0
             } else {
                 block.ms + lead

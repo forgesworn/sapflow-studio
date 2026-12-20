@@ -6,6 +6,8 @@ use studio_video::{Endpoint, Viewer};
 type Check = Result<(), &'static str>;
 
 pub(super) struct ServerForm {
+    pub(super) extra: connections::Extra,
+    pub(super) import_message: Option<&'static str>,
     pub(super) local: bool,
     pub(super) port: String,
     pub(super) key: String,
@@ -20,6 +22,8 @@ pub(super) struct ServerForm {
 impl Default for ServerForm {
     fn default() -> Self {
         Self {
+            extra: Default::default(),
+            import_message: None,
             local: false,
             port: "1935".into(),
             key: String::new(),
@@ -39,10 +43,12 @@ impl ServerForm {
             let port = self.port.parse().map_err(|_| "Enter a valid port.")?;
             let mut server = LocalServer::new(port, &self.key)?;
             server.audio_fallback = self.audio_fallback;
+            server.secondary = self.extra.destination(&self.key)?;
             Ok(Stream::Server(server))
         } else {
             let mut server = Endpoint::parse(&self.address)?.with_key(&self.key)?;
             server.audio_fallback = self.audio_fallback;
+            server.secondary = self.extra.destination(&self.key)?;
             Ok(Stream::Remote(server))
         }
     }
@@ -70,6 +76,8 @@ impl ServerForm {
 
     fn forget_key(&mut self, ctx: &Context) {
         self.key.clear();
+        self.extra.clear(ctx);
+        self.import_message = None;
         self.audio_fallback = false;
         self.viewer.clear();
         ctx.data_mut(|data| {
@@ -139,68 +147,109 @@ impl ServerForm {
         cancel: &mut bool,
     ) -> Option<PathBuf> {
         ui.heading("Stream setup");
-        ui.add_space(4.);
-        ui.horizontal(|ui| {
-            let prev = self.local;
-            ui.selectable_value(&mut self.local, false, "RTMPS");
-            ui.selectable_value(&mut self.local, true, "Local RTMP");
-            if self.local != prev {
-                self.forget_key(ui.ctx());
-                self.checking = None;
-                self.checked = None;
-            }
-        });
-        ui.add_space(4.);
-        if self.local {
-            ui.label("Use a trusted server on this computer.");
-            ui.horizontal(|ui| {
-                ui.label("rtmp://localhost:");
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut self.port)
-                            .desired_width(65.)
-                            .hint_text("Port"),
-                    )
-                    .changed()
-                {
-                    self.forget_key(ui.ctx());
+        ScrollArea::vertical()
+            .max_height((ui.ctx().content_rect().height() - 176.).max(160.))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    let prev = self.local;
+                    ui.selectable_value(&mut self.local, false, "RTMPS");
+                    ui.selectable_value(&mut self.local, true, "Local RTMP");
+                    if self.local != prev {
+                        self.forget_key(ui.ctx());
+                        self.checking = None;
+                        self.checked = None;
+                    }
+                });
+                ui.add_space(4.);
+                if self.local {
+                    ui.label("Use a trusted server on this computer.");
+                    ui.horizontal(|ui| {
+                        ui.label("rtmp://localhost:");
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut self.port)
+                                    .desired_width(65.)
+                                    .hint_text("Port"),
+                            )
+                            .changed()
+                        {
+                            self.forget_key(ui.ctx());
+                        }
+                        ui.label("/live");
+                    });
+                } else {
+                    if audio
+                        && ui
+                            .add_enabled(self.checking.is_none(), Button::new("Import V4V event…"))
+                            .clicked()
+                        && let Some(file) = rfd::FileDialog::new()
+                            .add_filter("Studio event", &["json"])
+                            .pick_file()
+                    {
+                        match connections::event(&file) {
+                            Ok((address, viewer)) => {
+                                self.forget_key(ui.ctx());
+                                self.checked = None;
+                                self.address = address;
+                                self.viewer = viewer;
+                                self.import_message = Some(
+                                    "Check both addresses against the event before entering a key.",
+                                );
+                            }
+                            Err(e) => self.import_message = Some(e),
+                        }
+                    }
+                    if let Some(msg) = self.import_message {
+                        ui.colored_label(GOLD, msg);
+                    }
+                    self.remote(ui);
                 }
-                ui.label("/live");
-            });
-        } else {
-            self.remote(ui);
-        }
-        ui.add_space(4.);
-        ui.strong("Stream key");
-        ui.add(
-            TextEdit::singleline(&mut self.key)
-                .id(Id::new("studio-output-key"))
-                .password(true)
-                .desired_width(ui.available_width()),
-        );
-        ui.colored_label(DIM, "Use your OBS server and key. Studio won’t save them.");
-        if audio {
-            ui.separator();
-            ui.checkbox(
+                ui.add_space(4.);
+                ui.strong("Stream key");
+                ui.add(
+                    TextEdit::singleline(&mut self.key)
+                        .id(Id::new("studio-output-key"))
+                        .password(true)
+                        .desired_width(ui.available_width()),
+                );
+                ui.colored_label(DIM, "Use your OBS server and key. Studio won’t save them.");
+                if audio {
+                    ui.separator();
+                    ui.checkbox(
                 &mut self.audio_fallback,
                 "Switch to audio only if the link struggles",
             )
             .on_hover_text(
                 "For servers that support AAC-only streams. Restore video when the link recovers.",
             );
-            ui.strong("Check audience sound · optional");
-            ui.add(
-                TextEdit::singleline(&mut self.viewer)
-                    .id(Id::new("studio-output-viewer"))
-                    .hint_text("https://host/live/event/index.m3u8")
-                    .desired_width(ui.available_width()),
-            );
-            if let Err(reason) = self.listener() {
-                ui.colored_label(GOLD, reason);
-            } else {
-                ui.colored_label(DIM, "Use a Sapflow viewer link. Checks start when sending.");
-            }
-        }
+                    ui.strong("Check audience sound · optional");
+                    ui.add(
+                        TextEdit::singleline(&mut self.viewer)
+                            .id(Id::new("studio-output-viewer"))
+                            .hint_text("https://host/live/event/index.m3u8")
+                            .desired_width(ui.available_width()),
+                    );
+                    match self.listener() {
+                        Err(reason) => ui.colored_label(GOLD, reason),
+                        Ok(Some(viewer)) if viewer.is_public_programme() => ui.colored_label(
+                            DIM,
+                            "Checks the public mix when sending. A holding screen may be silent.",
+                        ),
+                        Ok(Some(_)) => {
+                            ui.colored_label(DIM, "Checks the Sapflow viewer feed when sending.")
+                        }
+                        Ok(None) => ui.colored_label(
+                            DIM,
+                            "Use a Sapflow link or https://host/live-programme/event/stereo.m3u8",
+                        ),
+                    };
+                }
+                if audio {
+                    self.extra.edit(ui);
+                }
+            });
         let target = self.target();
         if !self.key.is_empty()
             && (self.local || Endpoint::parse(&self.address).is_ok())
@@ -309,6 +358,19 @@ mod tests {
         assert_eq!(form.connection().0, GOLD);
         form.local = true;
         assert_eq!(form.connection().0, DIM);
+    }
+
+    #[test]
+    fn public_return_is_optional_and_never_derived_from_the_publish_key() {
+        let mut form = ServerForm {
+            key: "fixture".into(),
+            ..Default::default()
+        };
+        assert!(form.listener().unwrap().is_none());
+        form.viewer = "https://example.invalid/live-programme/show/stereo.m3u8".into();
+        assert!(form.listener().unwrap().unwrap().is_public_programme());
+        form.viewer.push_str("?key=fixture");
+        assert!(form.listener().is_err());
     }
 
     #[test]

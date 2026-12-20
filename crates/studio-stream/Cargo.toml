@@ -5,7 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+sapflow-client = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
+sapflow-core = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
 sapflow-hls = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
+sapflow-srt = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
 sapflow-rtmp = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"

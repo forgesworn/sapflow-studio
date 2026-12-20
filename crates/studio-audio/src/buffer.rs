@@ -1,6 +1,6 @@
 //! A single producer queues whole blocks and ordered cues. Only the writer
 //! touches the files. Stop drains accepted blocks before reporting completion.
-use crate::{Alerts, Drive, Format, drive, take::Take};
+use crate::{Alerts, Drive, Format, Measurements, drive, measurement::Meter, take::Take};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -31,6 +31,7 @@ struct State {
     overflow: AtomicBool,
     cue_error: AtomicBool,
     alerts: Mutex<Alerts>,
+    measurements: Mutex<Measurements>,
     result: OnceLock<Result<u64, &'static str>>,
 }
 
@@ -99,6 +100,16 @@ impl WavProgress {
             return *b.state.alerts.lock().unwrap();
         }
         *self.state.alerts.lock().unwrap()
+    }
+
+    /// Follow the same surviving WAV as the frame counter and quiet alerts.
+    pub fn measurements(&self) -> Measurements {
+        if self.failed()
+            && let Some(b) = &self.backup
+        {
+            return b.measurements();
+        }
+        *self.state.measurements.lock().unwrap()
     }
 
     pub fn drive(&self) -> Drive {
@@ -318,6 +329,7 @@ fn write(
     let mut next_probe = 0;
     let mut stalled = false;
     let mut published = Alerts::default();
+    let mut meter = Meter::new(format);
     for item in rx {
         match item {
             Item::Samples(samples) => {
@@ -331,6 +343,11 @@ fn write(
                 take.wav.write(&samples).map_err(|_| DISK)?;
                 let frames = take.wav.total;
                 state.written.store(frames, Relaxed);
+                if meter.observe(&samples)
+                    && let Ok(mut snapshot) = state.measurements.try_lock()
+                {
+                    *snapshot = meter.readings;
+                }
                 if take.wav.alerts() != published
                     && let Ok(mut alerts) = state.alerts.try_lock()
                 {
@@ -360,6 +377,7 @@ fn write(
         .map_err(|_| DISK)?;
     state.cue_error.fetch_or(take.log_error, Relaxed);
     *state.alerts.lock().unwrap() = take.wav.alerts();
+    *state.measurements.lock().unwrap() = meter.finish();
     if overflow {
         Err(FULL)
     } else {
@@ -419,6 +437,39 @@ mod tests {
             }
             assert_eq!(frames, 4);
         }
+    }
+
+    #[test]
+    fn measurements_follow_the_surviving_writer_through_stop() {
+        let format = Format {
+            rate: 8000,
+            channels: 2,
+        };
+        let take = || Take::create(&env::temp_dir(), format, true).unwrap();
+        let (mut queue, progress) = WavQueue::start(take(), format, false, Some(take())).unwrap();
+        let main = progress.directory.clone();
+        let backup = progress.backup().unwrap().directory;
+        assert_eq!(progress.measurements(), Measurements::default());
+        // Reject an incomplete frame on the main queue only. The next full
+        // second of inverted stereo must still reach the backup and desk.
+        assert_eq!(queue.offer(vec![0.]), Err(FULL));
+        queue.push([0.25, -0.25, -0.25, 0.25].repeat(4000)).unwrap();
+        queue.close(true);
+        let start = std::time::Instant::now();
+        while !progress.finished() {
+            assert!(start.elapsed().as_secs() < 10);
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let m = progress.measurements();
+        let frames = progress.frames();
+        let saved = progress.wait().0;
+        fs::remove_dir_all(main).unwrap();
+        fs::remove_dir_all(backup).unwrap();
+        assert_eq!(saved, Err(FULL));
+        assert_eq!(frames, 8000);
+        assert_eq!(m.correlation, Some(-1.));
+        assert!(m.had_mono_warning);
+        assert!(m.integrated_lufs.is_some() && m.true_peak_dbtp.is_some());
     }
 
     #[test]

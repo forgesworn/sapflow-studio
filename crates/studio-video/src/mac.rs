@@ -34,6 +34,9 @@ pub struct Status {
     movie_issue: i64,
     pub movie_skipped: u64,
     pub stream_skipped: u64,
+    camera_absent: i64,
+    pub camera_losses: u64,
+    pub holding_frames: u64,
 }
 
 // SAFETY: SFCamera serialises calls. The block contains interleaved,
@@ -81,6 +84,28 @@ impl Status {
     pub fn has_audio(self) -> bool {
         self.audio != 0
     }
+    pub fn camera_absent(self) -> bool {
+        self.camera_absent == 1
+    }
+    pub fn camera_switching(self) -> bool {
+        self.camera_absent == 2
+    }
+    pub fn camera_notice(self) -> Option<&'static str> {
+        if self.problem != 0 {
+            return None;
+        }
+        if self.finished() {
+            (self.camera_losses > 0).then_some(
+                "Camera dropped out during the take. Holding picture covered the gap while sound continued.",
+            )
+        } else if self.camera_switching() {
+            Some("Switching camera. Holding picture active while sound continues.")
+        } else if self.camera_absent() {
+            Some("Camera signal lost. Holding picture active while sound continues.")
+        } else {
+            None
+        }
+    }
     pub fn movie_error(self) -> Option<&'static str> {
         match self.movie_issue {
             0 => None,
@@ -114,6 +139,82 @@ impl Status {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativeSwitchSnapshot {
+    outcome: i64,
+    problem: i64,
+    seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CameraSwitch {
+    Idle,
+    Switching {
+        target: Option<String>,
+    },
+    Switched {
+        camera: Option<String>,
+    },
+    RolledBack {
+        target: Option<String>,
+        reason: &'static str,
+    },
+    Stayed {
+        target: Option<String>,
+        reason: &'static str,
+    },
+    RollbackFailed {
+        target: Option<String>,
+        reason: &'static str,
+    },
+}
+
+impl CameraSwitch {
+    pub fn is_switching(&self) -> bool {
+        matches!(self, Self::Switching { .. })
+    }
+}
+
+fn switch_problem_reason(problem: i64) -> &'static str {
+    match problem {
+        3 => "cannot supply 720p video",
+        10 => "unexpected camera timing",
+        _ => "camera unavailable",
+    }
+}
+
+fn classify_switch(snapshot: NativeSwitchSnapshot, target_name: Option<&str>) -> CameraSwitch {
+    let target = target_name.map(str::to_owned);
+    match snapshot.outcome {
+        1 => CameraSwitch::Switching { target },
+        2 => CameraSwitch::Switched { camera: target },
+        3 => CameraSwitch::RolledBack {
+            target,
+            reason: switch_problem_reason(snapshot.problem),
+        },
+        4 => CameraSwitch::Stayed {
+            target,
+            reason: switch_problem_reason(snapshot.problem),
+        },
+        5 => CameraSwitch::RollbackFailed {
+            target,
+            reason: switch_problem_reason(snapshot.problem),
+        },
+        _ => CameraSwitch::Idle,
+    }
+}
+
+fn map_switch_request_code(code: i64) -> Result<(), &'static str> {
+    match code {
+        0 => Ok(()),
+        1 => Err("Live camera switching requires an active camera with sound."),
+        2 => Err("That camera is already live."),
+        3 => Err("A camera switch is already in progress."),
+        _ => Err("Could not start the camera switch."),
+    }
+}
+
 unsafe extern "C" {
     fn sf_readback(path: *const c_char, audio: bool, bgra: *mut u8) -> i64;
     fn sf_recover(source: *const c_char, destination: *const c_char) -> i64;
@@ -129,6 +230,9 @@ unsafe extern "C" {
     );
     fn sf_read(session: *mut c_void, bytes: *mut u8, after: i64) -> Status;
     fn sf_reset_soundcheck(session: *mut c_void);
+    fn sf_switch_camera(session: *mut c_void, camera: *const c_char) -> i64;
+    fn sf_switch_status(session: *mut c_void) -> NativeSwitchSnapshot;
+    fn sf_active_camera(session: *mut c_void) -> *mut c_char;
     fn sf_stop(session: *mut c_void);
     fn sf_release(session: *mut c_void);
 }
@@ -200,6 +304,12 @@ pub struct Device {
     pub audio: bool,
 }
 
+impl Device {
+    pub fn id(&self) -> &str {
+        self.id.to_str().unwrap_or("")
+    }
+}
+
 pub fn devices() -> Vec<Device> {
     // SAFETY: the native side returns a malloc-owned NUL-terminated JSON
     // string. Parse into owned values before freeing the original allocation.
@@ -224,7 +334,10 @@ pub fn devices() -> Vec<Device> {
         .collect()
 }
 
+static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Session {
+    id: u64,
     native: NonNull<c_void>,
     take: Option<Take>,
     stream: Option<Progress>,
@@ -232,12 +345,15 @@ pub struct Session {
     rate: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     stopping: bool,
     pattern: bool,
+    active_camera: Option<String>,
+    switch_target: Option<String>,
+    switch_seq: u64,
 }
 
 impl Session {
     pub fn open(input: Input) -> Result<Self, &'static str> {
-        let (camera, audio, tone) = match input {
-            Input::Pattern { tone } => (ptr::null(), ptr::null(), tone),
+        let (camera, audio, tone, active_camera) = match input {
+            Input::Pattern { tone } => (ptr::null(), ptr::null(), tone, None),
             Input::Camera { camera, microphone } => {
                 if camera.audio || microphone.is_some_and(|m| !m.audio) {
                     return Err("Choose the matching input type.");
@@ -246,6 +362,7 @@ impl Session {
                     camera.id.as_ptr(),
                     microphone.map_or(ptr::null(), |m| m.id.as_ptr()),
                     false,
+                    Some(camera.id().to_owned()),
                 )
             }
         };
@@ -254,6 +371,7 @@ impl Session {
         let native =
             NonNull::new(unsafe { sf_open(camera, audio, tone) }).ok_or("Cannot start preview.")?;
         Ok(Self {
+            id: NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             native,
             take: None,
             stream: None,
@@ -261,7 +379,87 @@ impl Session {
             rate: None,
             stopping: false,
             pattern: camera.is_null(),
+            active_camera,
+            switch_target: None,
+            switch_seq: 0,
         })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Queue a programme title on the current movie. Empty lines clear it.
+    pub fn set_lower_third(&self, title: &str, detail: &str) -> Result<(), &'static str> {
+        // SAFETY: self owns a live camera session and the native call copies both strings.
+        unsafe { crate::lower_third::set_on_session(self.native, title, detail) }
+    }
+
+    fn sync_switch_state(&mut self) -> NativeSwitchSnapshot {
+        // SAFETY: self owns the live native camera handle.
+        let snap = unsafe { sf_switch_status(self.native.as_ptr()) };
+        if snap.seq != self.switch_seq {
+            self.switch_seq = snap.seq;
+            // SAFETY: sf_active_camera returns a malloc-owned NUL-terminated UTF-8 string or NULL.
+            let current = unsafe {
+                let ptr = sf_active_camera(self.native.as_ptr());
+                if ptr.is_null() {
+                    None
+                } else {
+                    let value = CStr::from_ptr(ptr).to_str().ok().map(str::to_owned);
+                    sf_free(ptr);
+                    value
+                }
+            };
+            if current.is_some() {
+                self.active_camera = current;
+            }
+        }
+        snap
+    }
+
+    pub fn active_camera_id(&mut self) -> Option<&str> {
+        self.sync_switch_state();
+        self.active_camera.as_deref()
+    }
+
+    pub fn camera_switch(&mut self) -> CameraSwitch {
+        let snap = self.sync_switch_state();
+        classify_switch(snap, self.switch_target.as_deref())
+    }
+
+    pub fn switch_camera(&mut self, camera: &Device) -> Result<(), &'static str> {
+        if camera.audio {
+            return Err("Choose a camera, not an audio input.");
+        }
+        if self.pattern {
+            return Err("Camera switching is unavailable on the test pattern.");
+        }
+        if self.stopping {
+            return Err("Cannot switch camera while stopping.");
+        }
+        let s = self.status();
+        if s.finished() || s.error().is_some() {
+            return Err("The camera session is no longer active.");
+        }
+        if !s.has_audio() {
+            return Err("Live camera switching requires an active audio input.");
+        }
+        if s.preview == 0 {
+            return Err("Wait for a picture before switching cameras.");
+        }
+        let snap = self.sync_switch_state();
+        if snap.outcome == 1 {
+            return Err("A camera switch is already in progress.");
+        }
+        if self.active_camera.as_deref() == Some(camera.id()) {
+            return Err("That camera is already live.");
+        }
+        // SAFETY: sf_switch_camera copies the C string during this call and never retains it.
+        let code = unsafe { sf_switch_camera(self.native.as_ptr(), camera.id.as_ptr()) };
+        map_switch_request_code(code)?;
+        self.switch_target = Some(camera.name.clone());
+        Ok(())
     }
 
     pub fn reset_soundcheck(&mut self) {
@@ -320,6 +518,7 @@ impl Session {
     fn snapshot(&self, mut status: Status) -> Status {
         if status.finished()
             && (self.stream_status().is_some_and(|s| !s.finished())
+                || self.secondary_status().is_some_and(|s| !s.finished())
                 || self.take.as_ref().is_some_and(Take::saving_cues)
                 || self.progress().is_some_and(|p| !p.finished()))
         {
@@ -369,6 +568,10 @@ impl Session {
             || s.preview == 0
         {
             return Err("Wait for a picture before recording.");
+        }
+        // SAFETY: sf_switch_status returns a by-value snapshot from the owned native session.
+        if s.camera_switching() || unsafe { sf_switch_status(self.native.as_ptr()).outcome == 1 } {
+            return Err("Wait for the camera switch to finish before recording.");
         }
         studio_audio::check_movie_space(parent, s.audio_format())?;
         let take = Take::prepare(parent, self.pattern, s.has_audio(), backup)?;
@@ -449,16 +652,164 @@ mod tests {
 
     #[test]
     fn native_snapshot_layout_and_error_states() {
-        assert_eq!(std::mem::size_of::<Status>(), 224);
+        assert_eq!(std::mem::size_of::<Status>(), 248);
+        assert_eq!(std::mem::size_of::<NativeSwitchSnapshot>(), 24);
         let mut s = Status {
             recording: 1,
             ..Default::default()
         };
         assert!(s.active());
+        assert!(!s.camera_absent());
+        assert!(!s.camera_switching());
+        assert_eq!(s.camera_notice(), None);
+        s.camera_absent = 1;
+        s.camera_losses = 1;
+        s.holding_frames = 30;
+        assert!(s.active());
+        assert!(s.camera_absent());
+        assert!(!s.camera_switching());
+        assert!(s.error().is_none());
+        assert_eq!(
+            s.camera_notice(),
+            Some("Camera signal lost. Holding picture active while sound continues.")
+        );
+        s.camera_absent = 2;
+        assert!(!s.camera_absent());
+        assert!(s.camera_switching());
+        assert_eq!(
+            s.camera_notice(),
+            Some("Switching camera. Holding picture active while sound continues.")
+        );
+        s.camera_absent = 0;
+        assert_eq!(s.camera_notice(), None);
+        s.done = 1;
+        assert!(s.error().is_none());
+        assert_eq!(
+            s.camera_notice(),
+            Some(
+                "Camera dropped out during the take. Holding picture covered the gap while sound continued."
+            )
+        );
+        s.camera_absent = 1;
+        assert_eq!(
+            s.camera_notice(),
+            Some(
+                "Camera dropped out during the take. Holding picture covered the gap while sound continued."
+            )
+        );
+        s.camera_losses = 0;
+        s.camera_absent = 2;
+        assert_eq!(s.camera_notice(), None);
+        s.done = 0;
         for problem in 1..=10 {
             s.problem = problem;
             assert!(s.error().is_some() && !s.active());
+            assert_eq!(s.camera_notice(), None);
         }
+    }
+
+    #[test]
+    fn switch_classification_and_request_codes() {
+        assert_eq!(
+            classify_switch(NativeSwitchSnapshot::default(), Some("Phone")),
+            CameraSwitch::Idle
+        );
+        let switching = classify_switch(
+            NativeSwitchSnapshot {
+                outcome: 1,
+                problem: 0,
+                seq: 1,
+            },
+            Some("Phone"),
+        );
+        assert!(switching.is_switching());
+        assert_eq!(
+            switching,
+            CameraSwitch::Switching {
+                target: Some("Phone".into()),
+            }
+        );
+        assert_eq!(
+            classify_switch(
+                NativeSwitchSnapshot {
+                    outcome: 2,
+                    problem: 0,
+                    seq: 2,
+                },
+                Some("Phone"),
+            ),
+            CameraSwitch::Switched {
+                camera: Some("Phone".into()),
+            }
+        );
+        assert_eq!(
+            classify_switch(
+                NativeSwitchSnapshot {
+                    outcome: 3,
+                    problem: 3,
+                    seq: 3,
+                },
+                Some("Phone"),
+            ),
+            CameraSwitch::RolledBack {
+                target: Some("Phone".into()),
+                reason: "cannot supply 720p video",
+            }
+        );
+        assert_eq!(
+            classify_switch(
+                NativeSwitchSnapshot {
+                    outcome: 4,
+                    problem: 2,
+                    seq: 4,
+                },
+                Some("Phone"),
+            ),
+            CameraSwitch::Stayed {
+                target: Some("Phone".into()),
+                reason: "camera unavailable",
+            }
+        );
+        assert_eq!(
+            classify_switch(
+                NativeSwitchSnapshot {
+                    outcome: 5,
+                    problem: 10,
+                    seq: 5,
+                },
+                Some("Phone"),
+            ),
+            CameraSwitch::RollbackFailed {
+                target: Some("Phone".into()),
+                reason: "unexpected camera timing",
+            }
+        );
+        assert!(map_switch_request_code(0).is_ok());
+        for code in [1, 2, 3, -1] {
+            assert!(map_switch_request_code(code).is_err());
+        }
+    }
+
+    #[test]
+    fn switch_camera_rejects_audio_pattern_and_stopping_sessions() {
+        let mut session = Session::open(Input::Pattern { tone: true }).unwrap();
+        let mic = Device {
+            name: "USB Mixer".into(),
+            id: CString::new("mic-1").unwrap(),
+            audio: true,
+        };
+        let cam = Device {
+            name: "Phone Camera".into(),
+            id: CString::new("cam-2").unwrap(),
+            audio: false,
+        };
+        assert_eq!(cam.id(), "cam-2");
+        assert!(session.switch_camera(&mic).is_err());
+        assert!(session.switch_camera(&cam).is_err());
+        assert_eq!(session.camera_switch(), CameraSwitch::Idle);
+        assert_eq!(session.active_camera_id(), None);
+        session.stop();
+        assert!(session.switch_camera(&cam).is_err());
     }
 
     #[test]

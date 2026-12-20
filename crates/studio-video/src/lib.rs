@@ -4,9 +4,13 @@
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::*;
+#[cfg(target_os = "macos")]
+pub mod lower_third;
 mod relay;
+#[cfg(target_os = "macos")]
+pub mod remote;
 pub use relay::{Endpoint, LocalServer, RemoteServer, Stream, StreamStatus};
-pub use studio_stream::{ListenState, Listener, Viewer};
+pub use studio_stream::{ListenState, Listener, Secondary, Viewer};
 #[cfg(target_os = "macos")]
 mod master;
 #[cfg(not(target_os = "macos"))]
@@ -15,6 +19,11 @@ mod portable;
 pub use portable::*;
 
 impl Session {
+    pub fn restore_wait(&self) -> std::time::Duration {
+        self.publisher_progress()
+            .map_or(std::time::Duration::ZERO, |p| p.restore_wait())
+    }
+
     pub fn restore_video(&self) {
         if let Some(p) = self.publisher_progress() {
             p.restore_video();
@@ -214,6 +223,14 @@ impl Session {
         self.record_take(parent, Some(stream), None)
     }
 
+    pub fn measurements(&self) -> studio_audio::Measurements {
+        self.progress()
+            .map(studio_audio::WavProgress::measurements)
+            .unwrap_or_default()
+    }
+    pub fn secondary_status(&self) -> Option<StreamStatus> {
+        self.publisher_progress()?.secondary()
+    }
     pub fn backup(&self) -> Option<studio_audio::BackupStatus> {
         self.progress()?.backup()
     }

@@ -46,8 +46,10 @@ VTCompressionSessionRef SFEncoder(void) {
     dispatch_queue_t _queue;
     AVAssetWriter *_writer;
     AVAssetWriterInput *_picture, *_sound;
+    SFLowerThird *_lowerThird;
     NSMutableArray *_pendingAudio;
-    CMTime _origin, _lastVideo, _lastAudio;
+    int64_t _pendingAudioSamples;
+    CMTime _lastVideo, _lastAudio;
     NSInteger _inFlight;
     BOOL _withAudio, _encoded;
 }
@@ -115,6 +117,22 @@ VTCompressionSessionRef SFEncoder(void) {
     [_writer startSessionAtSourceTime:_origin];
 }
 
+- (void)setTitle:(NSString *)title detail:(NSString *)detail {
+    if (_problem)
+        return;
+    BOOL hasTitle =
+        title && [title stringByTrimmingCharactersInSet:
+                            NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                     .length > 0;
+    if (!hasTitle) {
+        [_lowerThird clear];
+        return;
+    }
+    if (!_lowerThird)
+        _lowerThird = [[SFLowerThird alloc] initWithQueue:_queue];
+    [_lowerThird setTitle:title detail:detail];
+}
+
 - (void)finishMaster:(BOOL)clean {
     if (_master) {
         studio_pcm_end(_master, clean);
@@ -124,6 +142,7 @@ VTCompressionSessionRef SFEncoder(void) {
 
 - (void)dealloc {
     [self finishMaster:NO];
+    [_lowerThird invalidate];
 }
 
 - (void)savePCM:(CMSampleBufferRef)sample {
@@ -174,14 +193,25 @@ VTCompressionSessionRef SFEncoder(void) {
     _audioBuffers++;
 }
 
+- (void)drainPendingAudio {
+    if (_pendingAudio.count) {
+        for (id audio in _pendingAudio)
+            [self appendAudio:(__bridge CMSampleBufferRef)audio];
+        [_pendingAudio removeAllObjects];
+        _pendingAudioSamples = 0;
+    }
+}
+
 - (void)audio:(CMSampleBufferRef)sample {
-    if (!_withAudio || _problem || !CMTIME_IS_VALID(_origin))
+    if (!_withAudio || _problem)
         return;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
     if (!CMTIME_IS_NUMERIC(pts)) {
         _problem = SFTiming;
         return;
     }
+    if (!CMTIME_IS_VALID(_origin))
+        _origin = pts;
     if (CMTimeCompare(pts, _origin) < 0)
         return;
     if (CMTIME_IS_VALID(_lastAudio) && CMTimeCompare(pts, _lastAudio) <= 0) {
@@ -189,14 +219,21 @@ VTCompressionSessionRef SFEncoder(void) {
         return;
     }
     _lastAudio = pts;
+    CMTime audioElapsed = CMTimeSubtract(pts, _origin);
+    _milliseconds = CMTimeConvertScale(audioElapsed, 1000, kCMTimeRoundingMethod_Default).value;
     [self savePCM:sample];
     if (!_encoded && !_movieIssue) {
-        if (_pendingAudio.count >= 128) {
-            _problem = SFOverrun;
+        int64_t samples = CMSampleBufferGetNumSamples(sample);
+        if (_pendingAudio.count >= 1024 || _pendingAudioSamples + samples > 48000 * 2) {
+            [self movieFailed:SFOverrun];
+            [self drainPendingAudio];
+            [self appendAudio:sample];
             return;
         }
+        _pendingAudioSamples += samples;
         [_pendingAudio addObject:(__bridge id)sample];
     } else {
+        [self drainPendingAudio];
         [self appendAudio:sample];
     }
 }
@@ -210,7 +247,8 @@ VTCompressionSessionRef SFEncoder(void) {
     if (!_relay.adaptive)
         [_relay offer:sample audio:NO origin:_origin];
     CMTime elapsed = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sample), _origin);
-    _milliseconds = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default).value;
+    if (!_withAudio)
+        _milliseconds = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default).value;
     if (!_movieIssue) {
         if (!_picture.readyForMoreMediaData)
             [self movieFailed:SFOverrun];
@@ -220,40 +258,58 @@ VTCompressionSessionRef SFEncoder(void) {
         else
             _frames++;
     }
-    if (_pendingAudio.count) {
-        for (id audio in _pendingAudio)
-            [self appendAudio:(__bridge CMSampleBufferRef)audio];
-        [_pendingAudio removeAllObjects];
-    }
+    [self drainPendingAudio];
 }
 
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration {
     if (_problem)
         return;
-    if (!CMTIME_IS_NUMERIC(pts) ||
-        (CMTIME_IS_VALID(_lastVideo) && CMTimeCompare(pts, _lastVideo) <= 0)) {
-        _problem = SFTiming;
+    if (!CMTIME_IS_NUMERIC(pts)) {
+        if (!_withAudio)
+            _problem = SFTiming;
         return;
     }
-    if (!CMTIME_IS_VALID(_origin))
-        _origin = pts;
+    if (_withAudio) {
+        if (!CMTIME_IS_VALID(_origin) || CMTimeCompare(pts, _origin) < 0)
+            return;
+        if (CMTIME_IS_VALID(_lastVideo) && CMTimeCompare(pts, _lastVideo) <= 0)
+            return;
+    } else {
+        if (CMTIME_IS_VALID(_lastVideo) && CMTimeCompare(pts, _lastVideo) <= 0) {
+            _problem = SFTiming;
+            return;
+        }
+        if (!CMTIME_IS_VALID(_origin))
+            _origin = pts;
+    }
     _lastVideo = pts;
-    if (_relay.adaptive)
-        [_relay video:pixel time:pts duration:duration origin:_origin];
-    if (_movieIssue && (!_relay || _relay.adaptive)) {
+    BOOL localPaused = _movieIssue && (!_relay || _relay.adaptive);
+    BOOL localEncode = !localPaused && _inFlight < 16 && !_simulateBusy;
+    BOOL relayEncode = _relay.adaptive;
+    CVPixelBufferRef composited =
+        (localEncode || relayEncode) ? [_lowerThird composite:pixel] : NULL;
+    CVPixelBufferRef programme = composited ? composited : pixel;
+    if (relayEncode)
+        [_relay video:programme time:pts duration:duration origin:_origin];
+    if (localPaused) {
+        if (composited)
+            CVPixelBufferRelease(composited);
         CMTime elapsed = CMTimeSubtract(pts, _origin);
-        _milliseconds = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default).value;
+        if (!_withAudio)
+            _milliseconds = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default).value;
         return;
     }
     // An occupied local encoder need not end the WAV or interfere with
     // the independent server encoder. Keep the original media clock.
-    if (_inFlight >= 16 || _simulateBusy) {
+    if (!localEncode) {
+        if (composited)
+            CVPixelBufferRelease(composited);
         _skipped++;
         return;
     }
     _inFlight++;
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
-        _encoder, pixel, pts, duration, NULL, NULL,
+        _encoder, programme, pts, duration, NULL, NULL,
         ^(OSStatus code, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
             if (sample)
                 CFRetain(sample);
@@ -268,6 +324,8 @@ VTCompressionSessionRef SFEncoder(void) {
                     CFRelease(sample);
             });
         });
+    if (composited)
+        CVPixelBufferRelease(composited);
     if (result) {
         _inFlight--;
         _problem = SFHardware;
@@ -285,6 +343,8 @@ VTCompressionSessionRef SFEncoder(void) {
     // Output callbacks have queued all remaining samples ahead of this block.
     dispatch_async(_queue, ^{
         [self->_relay finish:clean && !self->_problem && !self->_inFlight];
+        [self->_lowerThird invalidate];
+        self->_lowerThird = nil;
         if (!self->_problem && !self->_movieIssue &&
             (self->_inFlight || !self->_frames || (self->_withAudio && !self->_audioBuffers)))
             self->_problem = SFNoMedia;

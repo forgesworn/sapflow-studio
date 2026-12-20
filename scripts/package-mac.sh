@@ -20,8 +20,9 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>Sapflow Studio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>Studio.icns</string>
-    <key>CFBundleVersion</key><string>15</string>
-    <key>CFBundleShortVersionString</key><string>0.13.0</string>
+    <key>CFBundleVersion</key><string>16</string>
+    <key>CFBundleShortVersionString</key><string>0.14.0</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key><true/>
     <key>NSCameraUsageDescription</key><string>Preview your camera, record video and optionally send it to a server you select.</string>
     <key>NSMicrophoneUsageDescription</key><string>Check levels, record sound and optionally include it in a stream to a server you select.</string>
     <key>NSHighResolutionCapable</key><true/>

@@ -46,6 +46,7 @@ struct Queue {
     bytes: AtomicUsize,
 }
 pub(crate) struct Owner {
+    secondary: Option<(studio_stream::SecondarySender, Progress)>,
     tx: SyncSender<Message>,
     queue: Arc<Queue>,
     video: VideoBudget,
@@ -54,7 +55,7 @@ pub(crate) struct Owner {
 }
 
 pub(crate) fn publisher(
-    dest: Destination,
+    mut dest: Destination,
     audio: Option<AacRate>,
 ) -> (Progress, Arc<AtomicU32>, Option<Owner>) {
     let (tx, rx) = mpsc::sync_channel(320);
@@ -70,14 +71,23 @@ pub(crate) fn publisher(
     });
     let video = VideoBudget::default();
     let rate = Arc::new(AtomicU32::new(video.target()));
+    let progress = Progress::default();
+    let secondary = match &mut dest {
+        Destination::Rehearsal(_) => None,
+        Destination::Local(server) => server.secondary.take(),
+        Destination::Remote(server) => server.secondary.take(),
+    }
+    .zip(audio)
+    .and_then(|(config, rate)| config.start(rate, progress.clone()).ok())
+    .map(|sender| (sender, progress.clone()));
     let owner = Owner {
+        secondary,
         tx,
         video,
         newest: 0,
         queue: queue.clone(),
         rate: rate.clone(),
     };
-    let progress = Progress::default();
     let indicator = progress.clone();
     let work = thread::Builder::new()
         .name("Studio publisher".into())
@@ -102,6 +112,30 @@ impl Owner {
     }
 
     pub(crate) fn offer(&mut self, ms: u64, packet: Packet) -> Result<u32, &'static str> {
+        // An independent copy of encoded music leaves before any primary
+        // admission or shedding. A broken primary must not stop that copy.
+        if let Some((sender, progress)) = &self.secondary {
+            sender.offer(ms, &packet);
+            if progress.read().finished() {
+                return if progress.secondary_active() {
+                    Ok(self.video.target())
+                } else {
+                    Err("Both stream connections ended.")
+                };
+            }
+        }
+        let result = self.offer_primary(ms, packet);
+        if let Err(reason) = result
+            && let Some((_, progress)) = &self.secondary
+            && progress.secondary_active()
+        {
+            progress.fail(reason);
+            return Ok(self.video.target());
+        }
+        result
+    }
+
+    fn offer_primary(&mut self, ms: u64, packet: Packet) -> Result<u32, &'static str> {
         if self.queue.discarding.load(Relaxed)
             && !(self.queue.rescue_audio && matches!(packet, Packet::Sound(_)))
         {
@@ -133,6 +167,9 @@ impl Owner {
     }
 
     pub(crate) fn end(&self) {
+        if let Some((sender, _)) = &self.secondary {
+            sender.end();
+        }
         self.queue.ended.store(true, Relaxed);
         let _ = self.tx.try_send(Message::End);
     }
@@ -232,6 +269,7 @@ fn no_media_cannot_open_a_server_connection() {
 fn sparse_pictures_do_not_hold_a_drained_connection_at_low_quality() {
     let (tx, rx) = mpsc::sync_channel(1);
     let mut owner = Owner {
+        secondary: None,
         tx,
         queue: Arc::default(),
         video: VideoBudget::default(),

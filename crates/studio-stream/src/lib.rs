@@ -4,6 +4,8 @@
 mod listen;
 pub use listen::{ListenState, Listener, Viewer};
 mod quality;
+mod secondary;
+pub use secondary::{Secondary, SecondarySender};
 mod transport;
 use transport::Transport;
 pub use transport::{Endpoint, RemoteServer};
@@ -58,6 +60,7 @@ pub struct LocalServer {
     port: u16,
     key: String,
     pub audio_fallback: bool,
+    pub secondary: Option<Secondary>,
 }
 
 impl LocalServer {
@@ -70,6 +73,7 @@ impl LocalServer {
             port,
             key: key.to_owned(),
             audio_fallback: false,
+            secondary: None,
         })
     }
 }
@@ -117,11 +121,47 @@ impl Status {
 
 #[derive(Default)]
 struct Activity {
+    secondary: Option<Status>,
     status: Status,
     sent: Option<Instant>,
     ending: bool,
     restore: bool,
+    budget: RestoreBudget,
     recoveries: u32,
+}
+
+// A restore followed by another rescue costs two recorder rolls. Reserve
+// headroom for genuine outages within the receiver's default burst of eight.
+// This is local pacing, not an assertion that the remote recorder is running.
+#[derive(Default)]
+struct RestoreBudget {
+    spent: u8,
+    refill: Option<Instant>,
+}
+impl RestoreBudget {
+    fn wait(&mut self, now: Instant) -> Duration {
+        let interval = Duration::from_secs(120);
+        while let Some(due) = self.refill {
+            if now < due {
+                return if self.spent >= 3 {
+                    due - now
+                } else {
+                    Duration::ZERO
+                };
+            }
+            self.spent -= 1;
+            self.refill = (self.spent > 0).then_some(due + interval);
+        }
+        Duration::ZERO
+    }
+    fn spend(&mut self, now: Instant) -> bool {
+        if !self.wait(now).is_zero() {
+            return false;
+        }
+        self.spent += 1;
+        self.refill.get_or_insert(now + Duration::from_secs(120));
+        true
+    }
 }
 
 #[derive(Default, Clone)]
@@ -129,6 +169,21 @@ pub struct Progress(Arc<Mutex<Activity>>);
 impl Progress {
     fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn set_secondary(&self, next: Status) {
+        let mut state = self.activity();
+        if state
+            .secondary
+            .is_none_or(|s| !s.finished() && (s != Status::Stopping || next.finished()))
+        {
+            state.secondary = Some(next);
+        }
+    }
+    pub fn secondary(&self) -> Option<Status> {
+        self.activity().secondary
+    }
+    pub fn secondary_active(&self) -> bool {
+        self.secondary().is_some_and(|s| !s.finished())
     }
     pub fn read(&self) -> Status {
         self.activity().status
@@ -162,9 +217,15 @@ impl Progress {
     pub fn recoveries(&self) -> u32 {
         self.activity().recoveries
     }
+    pub fn restore_wait(&self) -> Duration {
+        self.activity().budget.wait(Instant::now())
+    }
     pub fn restore_video(&self) {
         let mut state = self.activity();
-        if state.status == Status::AudioOnly && !state.ending {
+        if state.status == Status::AudioOnly
+            && !state.ending
+            && state.budget.wait(Instant::now()).is_zero()
+        {
             state.restore = true;
         }
     }
@@ -189,6 +250,9 @@ impl Progress {
         {
             return Err("Stream ended before it could reconnect.");
         }
+        if !audio_only && state.status == Status::AudioOnly && !state.budget.spend(Instant::now()) {
+            return Err("Video restore is cooling down.");
+        }
         state.status = Status::Reconnecting {
             attempt,
             limit,
@@ -198,7 +262,11 @@ impl Progress {
         Ok(())
     }
     pub fn stop_sending(&self) {
-        let status = &mut self.activity().status;
+        let mut state = self.activity();
+        if state.secondary.is_some_and(|s| !s.finished()) {
+            state.secondary = Some(Status::Stopping);
+        }
+        let status = &mut state.status;
         if matches!(
             *status,
             Status::Starting | Status::Sending | Status::Reconnecting { .. } | Status::AudioOnly
@@ -388,6 +456,22 @@ struct Ordered {
 }
 
 impl Ordered {
+    // Decide before mutating the queue so that handover still owns the
+    // incoming packet as well as every unoffered AAC frame. Keep room for
+    // both supported sample clocks and a delayed video callback.
+    fn picture_starved(&self, ms: u64, packet: &Packet) -> bool {
+        self.audio
+            && match packet {
+                Packet::Sound(_) => {
+                    self.queues[1].len() >= 40
+                        || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 900)
+                }
+                Packet::Picture { .. } => {
+                    self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 1000)
+                }
+            }
+    }
+
     fn push(&mut self, ms: u64, packet: Packet) -> Result<()> {
         let track = usize::from(matches!(packet, Packet::Sound(_)));
         let size = match &packet {
@@ -527,6 +611,10 @@ impl Broadcast {
             },
             config: None,
         })
+    }
+
+    pub fn picture_starved(&self, ms: u64, packet: &Packet) -> bool {
+        !self.audio_only && self.pending.picture_starved(ms, packet)
     }
 
     pub fn push(&mut self, ms: u64, packet: Packet) -> Result<()> {

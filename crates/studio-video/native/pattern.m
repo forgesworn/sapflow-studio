@@ -43,6 +43,50 @@ CVPixelBufferRef SFPattern(int64_t frame) {
     return pixel;
 }
 
+// Lightweight neutral holding card shown while selected audio continues without a camera picture.
+CVPixelBufferRef SFHoldingPicture(void) {
+    CVPixelBufferRef pixel = NULL;
+    NSDictionary *attributes = @{(NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    if (CVPixelBufferCreate(NULL, SFWidth, SFHeight, kCVPixelFormatType_32BGRA,
+                            (__bridge CFDictionaryRef)attributes, &pixel))
+        return NULL;
+    if (CVPixelBufferLockBaseAddress(pixel, 0)) {
+        CVPixelBufferRelease(pixel);
+        return NULL;
+    }
+    const size_t stride = CVPixelBufferGetBytesPerRow(pixel);
+    uint8_t *base = CVPixelBufferGetBaseAddress(pixel);
+    for (int y = 0; y < SFHeight; ++y) {
+        uint32_t *row = (uint32_t *)(base + y * stride);
+        BOOL inPanelY = y >= 286 && y < 434;
+        BOOL borderY = inPanelY && (y < 288 || y >= 432);
+        int dy = y >= 360 ? y - 360 : 360 - y;
+        for (int x = 0; x < SFWidth; ++x) {
+            uint32_t colour = 0xff1c212b;
+            if (inPanelY && x >= 420 && x < 860) {
+                if (borderY || x < 422 || x >= 858) {
+                    colour = 0xff3a4354;
+                } else {
+                    colour = 0xff232936;
+                    if (x >= 591 && x < 689 && dy < 36) {
+                        int offset = x - 591;
+                        int slot = offset / 22;
+                        int local = offset % 22;
+                        if (slot >= 0 && slot < 5 && local < 10) {
+                            int dist = slot >= 2 ? slot - 2 : 2 - slot;
+                            if (dy < (3 - dist) * 12)
+                                colour = 0xff7a869a;
+                        }
+                    }
+                }
+            }
+            row[x] = colour;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pixel, 0);
+    return pixel;
+}
+
 CMSampleBufferRef SFPulse(int64_t frame) {
     enum { frames = 1600 };
     float pair[frames * 2];

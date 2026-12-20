@@ -260,6 +260,7 @@ impl Session {
         }
         if status.done
             && (self.stream_status().is_some_and(|s| !s.finished())
+                || self.secondary_status().is_some_and(|s| !s.finished())
                 || self.take.as_ref().is_some_and(Take::saving_cues)
                 || self.progress().is_some_and(|p| !p.finished()))
         {
@@ -571,8 +572,7 @@ fn run(
                 }
             }
             if let Some(e) = video_error {
-                feed = None;
-                if wav.is_none() {
+                if format.is_none() || (wav.is_none() && feed.is_none()) {
                     break Err(e);
                 }
                 // Keep recording and cueing the selected mixer after camera loss.
@@ -582,6 +582,12 @@ fn run(
                 camera = None;
                 shared.lock().unwrap().status.video_error = Some(e);
             }
+        }
+        if video_error.is_some()
+            && !samples.is_empty()
+            && let Some(feed) = &mut feed
+        {
+            feed.push(us, None, &samples);
         }
         if output.is_some() {
             let mut state = shared.lock().unwrap();
