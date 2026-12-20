@@ -38,7 +38,7 @@ pub struct Status {
     pub camera_losses: u64,
     pub holding_frames: u64,
     master_frame: i64,
-    video_pending: i64,
+    pub(super) video_pending: i64,
 }
 
 // SAFETY: SFCamera serialises calls. The block contains interleaved,

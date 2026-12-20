@@ -45,11 +45,20 @@ enum { SFMusicRate = 320000, SFVideoRate = 4000000 };
 typedef NS_ENUM(uint8_t, SFPCMResult) { SFPCMFailed, SFPCMOK, SFPCMSlow, SFPCMLow };
 // Borrowed stereo floats are valid until the next serial mix or release.
 extern const float *studio_mix(void *bus, void *master, bool recording, const void *data,
-                               uint32_t channels, size_t frames, bool *reset);
+                               uint32_t channels, size_t frames, bool *reset, int64_t deliveryUs);
 extern void studio_mix_end(void *bus);
 extern SFPCMResult studio_pcm(void *input, int64_t pts, const void *data, size_t bytes);
 extern void studio_pcm_end(void *input, bool clean);
 VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
+
+// Round on the unshifted programme clock both before and after encoding.
+// The first three distinct pictures may land on 0, 0 and 1 ms. Preserve
+// each, but never turn an actual duplicate into a new picture.
+static inline int64_t SFRelayPictureSlot(int64_t elapsed, BOOL audio, BOOL newer, int64_t previous) {
+    if (audio && newer && elapsed <= 1 && elapsed <= previous && previous < 2)
+        return previous + 1;
+    return elapsed;
+}
 
 // Optional stream tap. Its worker owns the Rust sender until finish or deallocation.
 @interface SFRelay : NSObject
@@ -64,6 +73,7 @@ VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration origin:(CMTime)origin;
 - (void)offer:(CMSampleBufferRef)sample audio:(BOOL)audio origin:(CMTime)origin;
 - (void)finish:(BOOL)clean;
+- (void)finishForLowSpace;
 @end
 
 // A per-title status word only. It never retains a camera, movie or frame.
@@ -94,6 +104,11 @@ typedef NS_ENUM(uint8_t, SFTitleState) {
 
 int sf_lower_third_selftest(void);
 
+// Only the generated pattern can inject a blocked writer.
+typedef NS_ENUM(uint8_t, SFWriterStall) {
+    SFWriterNormal, SFWriterStart, SFWriterAudio, SFWriterVideo, SFWriterFinish
+};
+
 @interface SFMovie : NSObject
 @property(nonatomic, strong) SFRelay *relay;
 @property(nonatomic) void *master;
@@ -102,7 +117,9 @@ int sf_lower_third_selftest(void);
 @property(readonly) SFProblem problem;
 @property(readonly) int64_t movieIssue;
 @property(nonatomic) BOOL simulateMovieFailure;
+@property(nonatomic) SFWriterStall simulateWriterStall;
 @property(nonatomic) BOOL simulateEncoderFailure;
+@property(nonatomic) BOOL simulateEncoderStall;
 @property(nonatomic) BOOL simulateBusy;
 @property(readonly) uint64_t skipped;
 @property(readonly) int64_t frames, milliseconds, audioBuffers, masterFrame, videoPending;

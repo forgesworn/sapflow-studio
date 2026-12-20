@@ -1,5 +1,7 @@
 #import "Studio.h"
 #import <stdatomic.h>
+#import <time.h>
+#include "movie-writer.inc"
 
 // Only the worker accesses these resources until it hands them to the
 // camera queue. Cancellation never waits for a hardware service to return.
@@ -7,7 +9,6 @@
 @public
     atomic_bool cancelled;
     VTCompressionSessionRef local, feed;
-    AVAssetWriter *writer;
 }
 @end
 
@@ -37,6 +38,8 @@ enum { SFOpeningPictures = 4 };
 - (void)prepare:(void (^)(SFMovieOpening *))block;
 - (void)submitPicture:(CVPixelBufferRef)image time:(CMTime)pts duration:(CMTime)duration;
 + (BOOL)verifyOpeningCancellation;
++ (BOOL)verifyLowSpace:(SFRelay *)relay;
++ (BOOL)verifyWriterPressure;
 @end
 
 VTCompressionSessionRef SFEncoder(void) {
@@ -88,9 +91,15 @@ static BOOL settleMovieFrame(NSInteger *pending, BOOL *settled) {
     return YES;
 }
 
-static BOOL movieEncoderStalled(NSInteger pending, CMTime submitted, CMTime pts) {
-    return pending >= 16 && CMTIME_IS_NUMERIC(submitted) &&
-           CMTimeCompare(CMTimeSubtract(pts, submitted), CMTimeMake(1, 1)) >= 0;
+static BOOL movieEncoderStalled(NSInteger pending, uint64_t progress, uint64_t now) {
+    // The stream rejects a full second without pictures. Reserve time for
+    // the rehearsal to bring up a replacement and produce its first IDR.
+    // A camera switch or late adoption can jump PTS almost instantly.
+    return pending > 0 && now >= progress && now - progress >= 400 * NSEC_PER_MSEC;
+}
+
+bool sf_movie_low_space_selftest(SFRelay *relay) {
+    return [SFMovie verifyLowSpace:relay];
 }
 
 bool sf_movie_flight_selftest(void) {
@@ -99,11 +108,12 @@ bool sf_movie_flight_selftest(void) {
     if (!settleMovieFrame(&pending, &failed) || settleMovieFrame(&pending, &failed) ||
         pending != 1 || !settleMovieFrame(&pending, &successful) || pending != 0)
         return false;
-    CMTime submitted = CMTimeMake(15, 30);
-    return [SFMovie verifyOpeningCancellation] &&
-           !movieEncoderStalled(16, submitted, CMTimeMake(44, 30)) &&
-           !movieEncoderStalled(15, submitted, CMTimeMake(45, 30)) &&
-           movieEncoderStalled(16, submitted, CMTimeMake(45, 30));
+    uint64_t submitted = NSEC_PER_SEC, deadline = submitted + 400 * NSEC_PER_MSEC;
+    return [SFMovie verifyOpeningCancellation] && [SFMovie verifyWriterPressure] &&
+           !movieEncoderStalled(16, submitted, deadline - 1) &&
+           !movieEncoderStalled(0, submitted, deadline) &&
+           movieEncoderStalled(12, submitted, deadline) &&
+           movieEncoderStalled(16, submitted, deadline);
 }
 
 // Hardware H.264 samples pass through the writer unchanged. Its audio input
@@ -111,14 +121,20 @@ bool sf_movie_flight_selftest(void) {
 @implementation SFMovie {
     VTCompressionSessionRef _encoder;
     dispatch_queue_t _queue;
-    AVAssetWriter *_writer;
-    AVAssetWriterInput *_picture, *_sound;
+    NSURL *_url;
+    SFMovieFile *_file;
+    NSUInteger _fileAudio, _fileSamples, _fileVideo, _fileBytes;
+    double _fileDeadline;
+    BOOL _watchingFile;
+    void (^_fileDone)(void);
     SFLowerThird *_lowerThird;
     SFTitleTally *_titleTally;
     id _programmeCard; // ARC retains the immutable CVPixelBuffer.
     NSMutableArray *_pendingAudio;
     int64_t _pendingAudioSamples;
-    CMTime _sourceOrigin, _lastVideo, _lastAudio, _lastSubmission;
+    CMTime _sourceOrigin, _lastVideo, _lastAudio;
+    uint64_t _progress;
+    int64_t _rehearsalSlot;
     SFMovieOpening *_opening;
     id _openingImages[SFOpeningPictures];
     CMTime _openingTimes[SFOpeningPictures], _openingDurations[SFOpeningPictures];
@@ -134,7 +150,8 @@ bool sf_movie_flight_selftest(void) {
     _relay = relay;
     _withAudio = audio;
     _pendingAudio = [NSMutableArray array];
-    _origin = _sourceOrigin = _lastVideo = _lastAudio = _lastSubmission = kCMTimeInvalid;
+    _origin = _sourceOrigin = _lastVideo = _lastAudio = kCMTimeInvalid;
+    _rehearsalSlot = -1;
     return self;
 }
 
@@ -146,16 +163,15 @@ bool sf_movie_flight_selftest(void) {
         [self encoderFailed:SFHardware];
         return self;
     }
+    _url = url;
+    if (fault == SFWrite)
+        [self movieFailed:SFWrite];
     BOOL stream = relay != nil, adaptive = relay.adaptive;
     [self prepare:^(SFMovieOpening *job) {
         if (fault != SFHardware)
             job->local = SFEncoder();
         if (stream && (adaptive || !job->local) && !atomic_load(&job->cancelled))
             job->feed = SFEncoder();
-        if (job->local && fault != SFWrite && !atomic_load(&job->cancelled)) {
-            job->writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
-            job->writer.movieFragmentInterval = CMTimeMake(2, 1);
-        }
     }];
     return self;
 }
@@ -184,11 +200,8 @@ bool sf_movie_flight_selftest(void) {
     _encoder = job->local;
     job->local = NULL;
     _hardware = _encoder != NULL;
-    _writer = job->writer;
     if (!_encoder)
         [self encoderFailed:SFHardware];
-    else if (!_writer)
-        [self movieFailed:SFWrite];
     if ((_relay.adaptive || !_encoder) && [_relay adoptOpeningEncoder:job->feed])
         job->feed = NULL;
     for (NSUInteger i = 0; i < _openingCount; ++i) {
@@ -198,6 +211,8 @@ bool sf_movie_flight_selftest(void) {
         _openingImages[i] = nil;
     }
     _openingCount = 0;
+    // Opening pictures were submitted together only just now.
+    _progress = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     return YES;
 }
 
@@ -249,38 +264,124 @@ bool sf_movie_flight_selftest(void) {
         _movieIssue = 4;
 }
 
-- (void)start:(CMSampleBufferRef)sample {
-    _picture =
-        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                           outputSettings:nil
-                                         sourceFormatHint:CMSampleBufferGetFormatDescription(sample)];
-    _picture.expectsMediaDataInRealTime = YES;
-    if (![_writer canAddInput:_picture]) {
+// The camera queue owns all counts, deadlines and take status. The one
+// outstanding timer retains only a weak reference to this particular movie.
+- (void)fileFinished:(BOOL)complete {
+    if (!_file)
+        return; // A timed-out writer returned after its take was released.
+    if (!complete && !_problem && !_movieIssue)
         [self movieFailed:SFWrite];
+    _file = nil;
+    _fileDeadline = 0;
+    _fileAudio = _fileVideo = _fileBytes = _fileSamples = 0;
+    void (^done)(void) = _fileDone;
+    _fileDone = nil;
+    if (done)
+        done();
+}
+
+- (void)watchFile {
+    if (_watchingFile || !_fileDeadline)
+        return;
+    double remaining = _fileDeadline - NSProcessInfo.processInfo.systemUptime;
+    if (remaining <= 0) {
+        [_file abandon];
+        [self fileFinished:NO];
         return;
     }
-    [_writer addInput:_picture];
-    if (_withAudio) {
-        _sound = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
-                                                    outputSettings:@{
-                                                        AVFormatIDKey : @(kAudioFormatMPEG4AAC),
-                                                        AVSampleRateKey : @48000,
-                                                        AVNumberOfChannelsKey : @2,
-                                                        AVEncoderBitRateKey : @(SFMusicRate),
-                                                        AVEncoderAudioQualityKey : @(AVAudioQualityMax)
-                                                    }];
-        _sound.expectsMediaDataInRealTime = YES;
-        if (![_writer canAddInput:_sound]) {
-            [self movieFailed:SFWrite];
+    _watchingFile = YES;
+    __weak SFMovie *movie = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)),
+                   _queue, ^{
+        SFMovie *owner = movie;
+        if (owner) {
+            owner->_watchingFile = NO;
+            [owner watchFile];
+        }
+    });
+}
+
+- (void)fileProgress {
+    if (_fileDone)
+        return; // Acknowledgements cannot extend the finalisation deadline.
+    _fileDeadline = (_fileAudio || _fileVideo) ? NSProcessInfo.processInfo.systemUptime + 2. : 0;
+    [self watchFile];
+}
+
+- (void)writeSample:(CMSampleBufferRef)sample audio:(BOOL)audio {
+    if (!_file) {
+        _file = [[SFMovieFile alloc] initAt:_url audio:_withAudio stall:_simulateWriterStall];
+        if (!_file) {
+            [self movieFailed:SFOverrun];
             return;
         }
-        [_writer addInput:_sound];
     }
-    if (![_writer startWriting]) {
-        [self movieFailed:SFWrite];
+    // The opening audio allowance covers 2 s at 48 kHz, including very
+    // small mixer callbacks. Count H.264 bytes as well as picture slots.
+    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
+    size_t bytes = data ? CMBlockBufferGetDataLength(data) : 0;
+    NSUInteger frames = audio ? CMSampleBufferGetNumSamples(sample) : 0;
+    if (!bytes || bytes > 8 * 1024 * 1024 - _fileBytes || (audio && _fileAudio >= 1024) ||
+        frames > 96000 - _fileSamples || (!audio && _fileVideo >= 16)) {
+        [self movieFailed:SFOverrun];
         return;
     }
-    [_writer startSessionAtSourceTime:_origin];
+    _fileBytes += bytes;
+    _fileSamples += frames;
+    if (audio)
+        _fileAudio++;
+    else
+        _fileVideo++;
+    if (!_fileDeadline)
+        [self fileProgress];
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+    CMTime origin = _origin;
+    dispatch_queue_t queue = _queue;
+    __weak SFMovie *movie = self;
+    [_file append:sample audio:audio origin:origin completion:^(SFProblem result) {
+        dispatch_async(queue, ^{
+            SFMovie *owner = movie;
+            if (!owner || !owner->_file)
+                return;
+            owner->_fileBytes -= bytes;
+            owner->_fileSamples -= frames;
+            if (audio)
+                owner->_fileAudio--;
+            else
+                owner->_fileVideo--;
+            if (result != SFOK) {
+                if (!owner->_problem && !owner->_movieIssue)
+                    [owner movieFailed:result];
+            } else if (audio) {
+                owner->_audioBuffers++;
+            } else {
+                owner->_frames++;
+                if (!owner->_withAudio)
+                    owner->_milliseconds = CMTimeConvertScale(CMTimeSubtract(pts, origin), 1000,
+                                                               kCMTimeRoundingMethod_Default).value;
+            }
+            [owner fileProgress];
+        });
+    }];
+}
+
+- (void)finishFile:(void (^)(void))done {
+    if (!_file) {
+        done();
+        return;
+    }
+    _fileDone = [done copy];
+    double deadline = NSProcessInfo.processInfo.systemUptime + 4.;
+    // Stop cannot buy another four seconds for an already retired writer.
+    if (_fileDeadline && (_movieIssue || _problem))
+        deadline = MIN(deadline, _fileDeadline);
+    _fileDeadline = deadline;
+    [self watchFile];
+    dispatch_queue_t queue = _queue;
+    __weak SFMovie *movie = self;
+    [_file finish:^(BOOL complete) {
+        dispatch_async(queue, ^{ [movie fileFinished:complete]; });
+    }];
 }
 
 - (void)endTitle {
@@ -318,6 +419,7 @@ bool sf_movie_flight_selftest(void) {
 }
 
 - (void)dealloc {
+    [_file abandon];
     if (_opening)
         atomic_store(&_opening->cancelled, true);
     if (_encoder) {
@@ -356,12 +458,6 @@ bool sf_movie_flight_selftest(void) {
     } else if (result == SFPCMSlow || result == SFPCMLow) {
         if (!_movieIssue || result == SFPCMLow)
             _movieIssue = result;
-        // The private rehearsal also writes to this drive. An adaptive
-        // server broadcast never consumes the local audio reserve.
-        if (result == SFPCMLow && _relay && !_relay.adaptive) {
-            [_relay finish:YES];
-            _relay = nil;
-        }
     }
 }
 
@@ -370,15 +466,7 @@ bool sf_movie_flight_selftest(void) {
         [_relay offer:sample audio:YES origin:_origin];
     if (_problem || _movieIssue)
         return;
-    if (!_sound.readyForMoreMediaData) {
-        [self movieFailed:SFOverrun];
-        return;
-    }
-    if (![_sound appendSampleBuffer:sample]) {
-        [self movieFailed:SFWrite];
-        return;
-    }
-    _audioBuffers++;
+    [self writeSample:sample audio:YES];
 }
 
 - (void)drainPendingAudio {
@@ -391,7 +479,9 @@ bool sf_movie_flight_selftest(void) {
 }
 
 - (int64_t)videoPending {
-    return _inFlight + _openingCount;
+    // Once the local movie retires, future encoder callbacks can go only
+    // to the rehearsal. Do not count those as unwritten MP4 pictures.
+    return _fileVideo + ((_movieIssue || _problem) ? 0 : _inFlight + _openingCount);
 }
 
 - (void)audio:(CMSampleBufferRef)sample sourceTime:(CMTime)sourcePts {
@@ -435,27 +525,25 @@ bool sf_movie_flight_selftest(void) {
         [self drainPendingAudio];
         [self appendAudio:sample];
     }
+    // Include every opening block and this last accepted block. Only a
+    // private rehearsal competes for the local drive's remaining space.
+    if (_movieIssue == SFPCMLow && _relay && !_relay.adaptive) {
+        [_relay finishForLowSpace];
+        _relay = nil;
+    }
 }
 
 - (void)encoded:(CMSampleBufferRef)sample {
-    if (!_encoded && !_movieIssue)
-        [self start:sample];
     _encoded = YES;
     if (_problem)
         return;
     if (!_relay.adaptive)
         [_relay offer:sample audio:NO origin:_origin];
-    CMTime elapsed = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sample), _origin);
-    if (!_withAudio)
-        _milliseconds = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default).value;
     if (!_movieIssue) {
-        if (!_picture.readyForMoreMediaData)
-            [self movieFailed:SFOverrun];
-        else if ((_simulateMovieFailure && _milliseconds >= 2000) ||
-                 ![_picture appendSampleBuffer:sample])
+        if (_simulateMovieFailure && _milliseconds >= 2000)
             [self movieFailed:SFWrite];
         else
-            _frames++;
+            [self writeSample:sample audio:NO];
     }
     [self drainPendingAudio];
 }
@@ -482,8 +570,23 @@ bool sf_movie_flight_selftest(void) {
             _origin = pts;
     }
     _lastVideo = pts;
+    // A rehearsal normally uses these same encoded pictures. Skip
+    // collisions on its millisecond clock before creating a reference
+    // picture. Throwing away a compressed sample would corrupt the GOP.
+    if (_relay && !_relay.adaptive) {
+        CMTime elapsed = CMTimeConvertScale(CMTimeSubtract(pts, _origin), 1000,
+                                            kCMTimeRoundingMethod_Default);
+        int64_t slot = SFRelayPictureSlot(elapsed.value, _withAudio, _rehearsalSlot >= 0,
+                                          _rehearsalSlot);
+        if (!CMTIME_IS_NUMERIC(elapsed) || slot <= _rehearsalSlot) {
+            _skipped++;
+            return;
+        }
+        _rehearsalSlot = slot;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!_encoderFailed && ((_simulateEncoderFailure && _milliseconds >= 1000) ||
-                            movieEncoderStalled(_inFlight, _lastSubmission, pts)))
+                            movieEncoderStalled(_inFlight, _progress, now)))
         [self encoderFailed:SFHardware];
     BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive));
     BOOL localEncode = !localPaused && _inFlight < 16 && !_simulateBusy;
@@ -544,8 +647,11 @@ bool sf_movie_flight_selftest(void) {
         _skipped++;
         return;
     }
+    if (!_inFlight)
+        _progress = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     _inFlight++;
-    _lastSubmission = pts;
+    if (_simulateEncoderStall && _milliseconds >= 1000)
+        return; // Synthetic missing callback, including a successful submission.
     __block BOOL settled = NO;
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
         _encoder, programme, pts, duration, NULL, NULL,
@@ -554,6 +660,7 @@ bool sf_movie_flight_selftest(void) {
                 CFRetain(sample);
             dispatch_async(self->_queue, ^{
                 if (settleMovieFrame(&self->_inFlight, &settled)) {
+                    self->_progress = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     if (code || !sample || (flags & kVTEncodeInfo_FrameDropped))
                         [self encoderFailed:SFOverrun];
                     else if (!self->_problem && !self->_encoderFailed)
@@ -586,29 +693,70 @@ bool sf_movie_flight_selftest(void) {
         if (self->_movieIssue)
             [self drainPendingAudio];
         if (!self->_problem && !self->_movieIssue &&
-            (self->_inFlight || !self->_frames || (self->_withAudio && !self->_audioBuffers)))
+            ((!self->_frames && !self->_fileVideo) ||
+             (self->_withAudio && !self->_audioBuffers && !self->_fileAudio)))
             self->_problem = SFNoMedia;
         [self->_relay finish:clean && !self->_problem];
         [self endTitle];
         [self->_lowerThird invalidate];
         self->_lowerThird = nil;
-        if (!self->_writer || self->_writer.status != AVAssetWriterStatusWriting) {
-            if (!self->_problem && !self->_movieIssue)
-                [self movieFailed:SFWrite];
-            done();
-            return;
-        }
-        [self->_picture markAsFinished];
-        [self->_sound markAsFinished];
-        [self->_writer finishWritingWithCompletionHandler:^{
-            dispatch_async(self->_queue, ^{
-                if (!self->_problem && !self->_movieIssue &&
-                    self->_writer.status != AVAssetWriterStatusCompleted)
-                    [self movieFailed:SFWrite];
-                done();
-            });
-        }];
+        [self finishFile:done];
     });
+}
+
++ (BOOL)verifyWriterPressure {
+    dispatch_queue_t queue = dispatch_queue_create("studio.test.movie.progress", DISPATCH_QUEUE_SERIAL);
+    SFMovie *movie = [[SFMovie alloc] initAudio:YES queue:queue relay:nil];
+    __block BOOL ok = NO;
+    dispatch_sync(queue, ^{
+        // Encoder pressure and file pressure have different owners. One
+        // frame on the file queue cannot exhaust the full encoder budget.
+        movie->_origin = movie->_lastVideo = kCMTimeZero;
+        movie->_inFlight = 15;
+        movie->_fileVideo = 1;
+        movie->_simulateBusy = YES;
+        movie->_progress = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        [movie video:NULL time:CMTimeMake(1, 1) duration:CMTimeMake(1, 30)];
+        ok = !movie.movieIssue && !movie.problem && movie.videoPending == 16 && movie.skipped == 1;
+        [movie movieFailed:SFWrite];
+        ok = ok && movie.videoPending == 1;
+    });
+    return ok;
+}
+
++ (BOOL)verifyLowSpace:(SFRelay *)relay {
+    dispatch_queue_t queue = dispatch_queue_create("studio.test.low.movie", DISPATCH_QUEUE_SERIAL);
+    SFMovie *movie = [[SFMovie alloc] initAudio:YES queue:queue relay:relay];
+    __block BOOL ok = YES;
+    dispatch_sync(queue, ^{
+        for (int i = 0; i < 3; ++i) {
+            CMSampleBufferRef audio = SFPulse(i);
+            if (!audio) {
+                ok = NO;
+                break;
+            }
+            if (i == 2)
+                movie->_movieIssue = SFPCMLow;
+            [movie audio:audio sourceTime:CMTimeMake(i, 30)];
+            CFRelease(audio);
+            ok = ok && movie->_pendingAudio.count == (NSUInteger)(i == 2 ? 0 : i + 1);
+            if (i == 0) {
+                movie->_opening = [SFMovieOpening new];
+                CVPixelBufferRef pixel = SFPattern(0);
+                if (!pixel) {
+                    ok = NO;
+                    break;
+                }
+                int offsets[] = {10000, 10331, 10334};
+                for (int j = 0; j < 3; ++j)
+                    [movie video:pixel time:CMTimeMake(offsets[j], 10000) duration:CMTimeMake(1, 30)];
+                CVPixelBufferRelease(pixel);
+                ok = ok && movie.videoPending == 2 && movie.skipped == 1;
+            }
+        }
+        ok = ok && !movie.relay && movie.masterFrame == 3200;
+    });
+    return ok;
 }
 
 + (BOOL)verifyOpeningCancellation {

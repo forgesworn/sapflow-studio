@@ -597,7 +597,16 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                                  openingFault:fault relay:relay];
         self->_movie.master = master;
         self->_movie.simulateMovieFailure = test && !strcmp(test, "movie");
+        if (test && !strcmp(test, "writer-start-stall"))
+            self->_movie.simulateWriterStall = SFWriterStart;
+        if (test && !strcmp(test, "writer-audio-stall"))
+            self->_movie.simulateWriterStall = SFWriterAudio;
+        if (test && !strcmp(test, "writer-video-stall"))
+            self->_movie.simulateWriterStall = SFWriterVideo;
+        if (test && !strcmp(test, "writer-finish-stall"))
+            self->_movie.simulateWriterStall = SFWriterFinish;
         self->_movie.simulateEncoderFailure = test && !strcmp(test, "encoder");
+        self->_movie.simulateEncoderStall = test && !strcmp(test, "encoder-stall");
         [self clearLevels];
         self->_exerciseEncoders = !self->_camera && envEnabled("STUDIO_TEST_ENCODER");
         self->_testClockFault = self->_exerciseEncoders && envEnabled("STUDIO_TEST_CLOCK_FAULT");
@@ -1975,6 +1984,23 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     if (_closing)
         return;
     _lastAudio = [self currentTime];
+    // Read both timestamps on the microphone session clock, before any
+    // programme correction. The generated source has no hardware clock.
+    CMTime sourcePts = CMSampleBufferGetPresentationTimeStamp(sample);
+    int64_t deliveryUs = -1;
+    if (_movie.master && CMTIME_IS_NUMERIC(sourcePts)) {
+        CMClockRef clock = sessionClock(_audioCapture);
+        CMTime delivered = clock ? CMClockGetTime(clock) : kCMTimeInvalid;
+        if (_useFakeTime)
+            delivered = CMTimeMakeWithSeconds(_lastAudio, 1000000000);
+        if (CMTIME_IS_NUMERIC(delivered) && delivered.epoch == sourcePts.epoch &&
+            CMTimeCompare(delivered, sourcePts) >= 0) {
+            CMTime age = CMTimeConvertScale(CMTimeSubtract(delivered, sourcePts), 1000000,
+                                            kCMTimeRoundingMethod_Default);
+            if (CMTIME_IS_NUMERIC(age))
+                deliveryUs = age.value;
+        }
+    }
     const AudioStreamBasicDescription *desc =
         CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
     if (!desc || desc->mFormatID != kAudioFormatLinearPCM || desc->mBitsPerChannel != 32 ||
@@ -2006,7 +2032,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     }
     bool reset = false;
     const float *mix = studio_mix(_bus, _movie.master, _movie != nil, data, _inputChannels,
-                                  frames, &reset);
+                                  frames, &reset, deliveryUs);
     if (reset)
         [self clearLevels];
     if (!mix || !studio_measure(&_state.soundcheck, (const uint8_t *)mix, frames * 8, peaks)) {
@@ -2021,7 +2047,6 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     } else if (!_movie && _lastAudio - _lastClip > 1.5) {
         _state.clips = 0;
     }
-    CMTime sourcePts = CMSampleBufferGetPresentationTimeStamp(sample);
     if (_movie && _testClockFault) {
         // Only the generated pilot. Perturb its driver timestamps without
         // changing a sample, including two blocks with no usable clock.

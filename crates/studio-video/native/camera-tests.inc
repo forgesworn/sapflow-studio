@@ -1562,7 +1562,7 @@ bool sf_capture_clock_selftest(void *bus, void *master, int64_t jumpNs, bool sha
                 // The first source stamp falls just past half a 48 kHz frame.
                 // Alternate by a single 24 MHz clock tick, rounded to ns.
                 int64_t ns = 100000010417LL + i * 512LL * 1000000000LL / 48000;
-                desk->_fakeTime = (double)ns / 1e9;
+                desk->_fakeTime = (double)ns / 1e9 + 0.012;
                 CMTime pts = CMTimeMake(ns, 1000000000);
                 CMTime observed = pts;
                 if (i % 2)

@@ -469,13 +469,23 @@ mod programme_tests {
     #[test]
     #[ignore = "requires a hardware H.264 encoder on macOS"]
     fn local_movie_faults_leave_the_wav_and_rehearsal_running_until_stopped() {
-        const FAULTS: [&str; 4] = ["encoder-open", "writer-open", "encoder", "movie"];
+        const FAULTS: [&str; 9] = [
+            "encoder-open",
+            "writer-open",
+            "encoder",
+            "encoder-stall",
+            "movie",
+            "writer-start-stall",
+            "writer-audio-stall",
+            "writer-video-stall",
+            "writer-finish-stall",
+        ];
         let Ok(fault) = std::env::var("STUDIO_MOVIE_FAULT_CHILD") else {
             // Give each generated session its own environment without changing
             // a process-wide simulation flag under other tests.
             for fault in FAULTS {
                 let result = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--ignored", "--exact",
+                    .args(["--ignored", "--exact", "--nocapture",
                         "programme_tests::local_movie_faults_leave_the_wav_and_rehearsal_running_until_stopped"])
                     .env("STUDIO_MOVIE_FAULT_CHILD",fault)
                     .env("STUDIO_TEST_DRIVE",fault)
@@ -495,21 +505,64 @@ mod programme_tests {
         session
             .stream_and_record(&local.0, Stream::Rehearsal)
             .unwrap();
+        let stalled_finish = fault == "writer-finish-stall";
+        let armed = Instant::now();
         wait(&session, |s| {
-            s.status().movie_error().is_some() && s.status().milliseconds >= 250
+            let status = s.status();
+            // A writer can have accepted frames still awaiting confirmation
+            // when the encoder stops. Snapshot only after these drain.
+            let ready = match fault.as_str() {
+                "writer-finish-stall" => status.frames > 0,
+                "movie" | "encoder" | "encoder-stall" => {
+                    status.movie_error().is_some() && status.video_pending == 0
+                }
+                _ => status.movie_error().is_some(),
+            };
+            ready && status.milliseconds >= 250
         });
         let broken = session.status();
         assert!(broken.active() && broken.error().is_none());
-        assert_eq!(broken.frames == 0, fault.ends_with("-open"));
+        assert_eq!(broken.movie_error().is_none(), stalled_finish);
+        assert_eq!(
+            broken.frames == 0,
+            fault.ends_with("-open") || fault == "writer-start-stall"
+        );
         let before = session.wav_frames();
         session.mark("After the local video fault").unwrap();
-        wait(&session, |s| s.status().milliseconds >= 2700);
+        // Cross the two-second live watchdog in one blocked-append case.
+        // In the other, stop just before that deadline and ensure it holds.
+        let wait_until = if fault == "writer-audio-stall" {
+            3500
+        } else {
+            2700
+        };
+        wait(&session, |s| s.status().milliseconds >= wait_until);
+        if fault == "writer-audio-stall" {
+            assert_eq!(session.status().video_pending, 0);
+        }
         assert!(session.wav_frames() > before);
-        assert_eq!(session.status().frames, broken.frames);
+        if !stalled_finish {
+            assert_eq!(session.status().frames, broken.frames);
+        }
+        if fault.ends_with("-stall") {
+            // A synchronous stall would block ten seconds in the generated
+            // fixture. The WAV and relay must continue at their usual rate.
+            assert!(armed.elapsed() < Duration::from_secs(5), "{fault}");
+        }
+        let stopping = Instant::now();
         session.stop();
         assert!(session.stopping());
         wait(&session, |s| s.status().finished());
-        assert_eq!(session.status().error(), broken.movie_error());
+        if stalled_finish {
+            assert!(stopping.elapsed() >= Duration::from_secs(3));
+            assert_eq!(session.status().error(), Some(FAILED_MOVIE));
+        } else {
+            assert_eq!(session.status().error(), broken.movie_error());
+        }
+        if fault.ends_with("-stall") {
+            let limit = if stalled_finish { 7 } else { 2 };
+            assert!(stopping.elapsed() < Duration::from_secs(limit), "{fault}");
+        }
         assert!(!session.cue_error());
         assert!(matches!(session.master_status(),Some(MasterStatus::Saved(n)) if n>=129600));
         assert!(
@@ -519,5 +572,26 @@ mod programme_tests {
         );
         let received = readback(&session.folder().unwrap().join("Stream.mp4"), true).unwrap();
         assert!(received.peak.is_some_and(|level| level > 4000));
+        if fault.ends_with("-stall") {
+            let saved = session.status();
+            let pcm = samples(session.folder().unwrap());
+            assert_eq!(
+                pcm.len() as i64 / 2,
+                ((saved.milliseconds * 30 + 500) / 1000 + 1) * 1600
+            );
+            assert!(
+                pcm.chunks_exact(2 * 1600)
+                    .all(|batch| batch.iter().any(|v| *v != 0))
+            );
+            // A late file callback must never revive or change the take.
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(session.status().frames, saved.frames);
+            assert_eq!(session.status().movie_error(), saved.movie_error());
+            println!(
+                "{fault} kept {} master frames, stopped in {:?}",
+                pcm.len() / 2,
+                stopping.elapsed()
+            );
+        }
     }
 }

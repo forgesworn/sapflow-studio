@@ -41,6 +41,7 @@ unsafe extern "C" fn studio_mix(
     channels: u32,
     frames: usize,
     reset: *mut bool,
+    delivery_us: i64,
 ) -> *const f32 {
     let fail = std::ptr::null();
     if owner.is_null()
@@ -55,7 +56,10 @@ unsafe extern "C" fn studio_mix(
     let count = frames * channels as usize;
     bus.raw.resize(count, 0.);
     unsafe { std::ptr::copy_nonoverlapping(data, bus.raw.as_mut_ptr().cast(), count * 4) };
-    let extras = unsafe { master.as_mut() }.and_then(|input| input.extras.as_mut());
+    let extras = unsafe { master.as_mut() }.and_then(|input| {
+        input.clock.stage_delivery(delivery_us);
+        input.extras.as_mut()
+    });
     let Ok(changed) = bus.mixer.process(
         &bus.raw,
         channels as u16,
@@ -450,6 +454,13 @@ mod tests {
         let lines = parse_clock_log(&dir.path().join(clock::FILE_NAME), &[dir.path()]);
         assert_eq!(lines.len(), if jump { 4 } else { 2 });
         assert_eq!(lines.last().unwrap()["events_dropped"], 0);
+        let delivery = lines.last().unwrap();
+        assert_eq!(delivery["microphone_delivery_buffers"], 120);
+        assert_eq!(
+            delivery["max_first_sample_age_us"],
+            if delta < 0 { 862_000 } else { 12_000 }
+        );
+        assert_eq!(delivery["over_250ms_buffers"], u64::from(delta < 0));
         if jump {
             assert_eq!(lines[1]["delta_frames"], delta);
             assert_eq!(lines[2]["delta_frames"], -delta);

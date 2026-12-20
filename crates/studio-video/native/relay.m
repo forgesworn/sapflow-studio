@@ -162,18 +162,6 @@ enum {
     SFMaxConfigBytes = 65536
 };
 
-// Preflight and the encoder callback must agree on rounding. Two distinct
-// opening pictures can arrive within the first half millisecond.
-static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64_t previous) {
-    int64_t picture = elapsed + lead;
-    // A third frame at 1 ms must clear the second frame nudged to 1 ms.
-    // Bound the nudge to the opening pair of intervals. Do not retime a
-    // duplicate or a stalled stream to manufacture a new frame.
-    if (lead && newer && elapsed <= 1 && picture <= previous && previous < lead + 2)
-        return previous + 1;
-    return picture;
-}
-
 // A stuck VideoToolbox service must not retain a take, a camera surface
 // or a microphone buffer. Only test encoders have an Objective-C context.
 @interface SFRelayRetry : NSObject {
@@ -248,7 +236,7 @@ static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64
     CMTime _lastVideoInputPts;
     int64_t _lastVideoInputMs;
     BOOL _sentVideo;
-    int64_t _lastVideoMs;
+    int64_t _lastVideoMs, _pictureLeadMs;
     CMTime _lastVideoPts;
     AudioConverterRef _aac;
     SFSource _source;
@@ -497,12 +485,16 @@ static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64
     // Its decode time can be earlier to accommodate unmodified leading AAC.
     // Both tracks run on the serial relay queue. The sample position
     // of PCM zero includes the retained converter priming remainder.
-    int64_t lead = _aac ? (_packetOrigin - _first + 24) / 48 : SFOverlapMs;
+    // Latch this offset at the first picture. An AAC converter which
+    // opens later cannot move a previously accepted video clock back.
+    if (!_sentVideo && _hasAudio)
+        _pictureLeadMs = _aac ? (_packetOrigin - _first + 24) / 48 : SFOverlapMs;
     BOOL newer = _sentVideo && CMTimeCompare(elapsed, _lastVideoPts) > 0;
-    int64_t ms = relayPictureTime(scaled.value, _hasAudio ? lead : 0, newer, _lastVideoMs);
-    if (_sentVideo && (!newer || ms <= _lastVideoMs))
+    int64_t ms = SFRelayPictureSlot(scaled.value, _hasAudio, newer, _lastVideoMs);
+    if ((_sentVideo && (!newer || ms <= _lastVideoMs)) || ms > INT64_MAX - _pictureLeadMs)
         return NO;
-    uint32_t target = _sink->offer(_owner, false, ms, bytes, length, config.bytes, config.length);
+    uint32_t target = _sink->offer(_owner, false, ms + _pictureLeadMs, bytes, length,
+                                   config.bytes, config.length);
     if (target) {
         _sentVideo = YES;
         _lastVideoMs = ms;
@@ -704,8 +696,8 @@ static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64
         // Only the owning queue resumes from the interrupted (odd) state.
         state = atomic_fetch_add(&_videoState, 1) + 1;
     }
-    int64_t expectedMs = relayPictureTime(scaled.value, _hasAudio ? SFOverlapMs : 0,
-                                           _hasSubmittedVideo, _lastVideoInputMs);
+    int64_t expectedMs = SFRelayPictureSlot(scaled.value, _hasAudio, _hasSubmittedVideo,
+                                            _lastVideoInputMs);
     // Only skip raw pictures. Discarding an encoded reference frame
     // could leave viewers unable to decode the pictures that follow it.
     if ((_hasSubmittedVideo &&
@@ -733,7 +725,9 @@ static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64
         return;
     }
     uint32_t requested = atomic_load(&_requested);
-    if (_applied != requested) {
+    // A rehearsal taking over a failed movie encoder must keep the same
+    // SFEncoder settings and picture, even if a lower budget was requested.
+    if (_adaptive && _applied != requested) {
         // Request a one-second limit with headroom for keyframes.
         NSDictionary *settings = @{
             (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate : @(requested),
@@ -746,7 +740,7 @@ static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64
         }
         _applied = requested;
     }
-    CVPixelBufferRef source = [self streamPicture:pixel];
+    CVPixelBufferRef source = _adaptive ? [self streamPicture:pixel] : CVPixelBufferRetain(pixel);
     if (!source) {
         [self failVideoForState:state];
         return;
@@ -875,6 +869,28 @@ static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64
     }
 }
 
+- (void)finishAudio:(BOOL)clean {
+    if (_owner) {
+        BOOL ok = clean && !atomic_load(&_failed) &&
+                  (!_aac || [self encode:NULL frames:0 time:0]);
+        [self close:ok];
+    }
+}
+
+// Only used when the local rehearsal is being retired during capture.
+// Preserve queued audio and confirmed pictures. Never wait on the camera
+// queue for outstanding video or on the encoder before sealing the AAC.
+- (void)finishForLowSpace {
+    if (atomic_exchange(&_finishing, true))
+        return;
+    atomic_store(&_finished, true);
+    dispatch_async(_queue, ^{
+        [self finishAudio:YES];
+        self->_retryJob = nil;
+        [self endVideo:NO];
+    });
+}
+
 - (void)finish:(BOOL)clean {
     if (atomic_exchange(&_finishing, true))
         return;
@@ -884,11 +900,7 @@ static int64_t relayPictureTime(int64_t elapsed, int64_t lead, BOOL newer, int64
     [self endVideo:clean && !atomic_load(&_failed) && !(atomic_load(&_videoState) & 1)];
     atomic_store(&_finished, true);
     dispatch_async(_queue, ^{
-        if (self->_owner) {
-            BOOL ok = clean && !atomic_load(&self->_failed) &&
-                      (!self->_aac || [self encode:NULL frames:0 time:0]);
-            [self close:ok];
-        }
+        [self finishAudio:clean];
     });
 }
 
@@ -1281,6 +1293,7 @@ static const SFVideoOps SFFakeVideoOps = {
 };
 
 extern bool sf_movie_flight_selftest(void);
+extern bool sf_movie_low_space_selftest(SFRelay *relay);
 
 // Only synthetic clocks can jump through the whole holdoff in one call.
 // Give the real worker a chance to return before advancing that clock.
@@ -1825,6 +1838,65 @@ int sf_relay_aac_and_ownership_selftest(void) {
 
 int sf_relay_video_timestamps_and_scaling_selftest(void) {
     @autoreleasepool {
+        // Retire a rehearsal with an active replacement encoder before
+        // the first movie callback. Opening PCM, including the low-space
+        // block, reaches AAC before teardown without a synchronous flush.
+        {
+            SFTestSinkState *sink = [SFTestSinkState new];
+            SFFakeVideoState *video = [SFFakeVideoState new];
+            SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                                       sink:&SFTestSink
+                                                   videoOps:&SFFakeVideoOps
+                                                   videoCtx:(__bridge void *)video];
+            relay.hasAudio = YES;
+            if (![relay adoptOpeningEncoder:fakeVideoCreate((__bridge void *)video)] ||
+                !sf_movie_low_space_selftest(relay))
+                return 18;
+            [relay drainQueueForTest];
+            if (relay.acceptedAudioFramesForTest != 4800 || !sink.audioCount ||
+                sink.endCount != 1 || !sink.endComplete || video.completeCount ||
+                video.invalidateCount != 1 || video.releaseCount != 1)
+                return 19;
+        }
+        // A first picture preceding PCM must not collide with the next
+        // one when late AAC changes the measured leading overlap.
+        for (int adaptive = 0; adaptive <= 1; ++adaptive) {
+            SFTestSinkState *sink = [SFTestSinkState new];
+            SFFakeVideoState *video = [SFFakeVideoState new];
+            SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                                       sink:&SFTestSink
+                                                   videoOps:&SFFakeVideoOps
+                                                   videoCtx:(__bridge void *)video];
+            sink.nextTarget = 1000000;
+            relay.hasAudio = YES;
+            relay.adaptive = adaptive;
+            CVPixelBufferRef pixel = SFPattern(0);
+            CMSampleBufferRef audio = makeTestAudioSample(48000, 2, 1600, CMTimeMake(4800, 48000));
+            if (!pixel || !audio) {
+                if (pixel)
+                    CVPixelBufferRelease(pixel);
+                if (audio)
+                    CFRelease(audio);
+                return 20;
+            }
+            testVideoAtFrame(relay, pixel, 0);
+            [relay drainQueueForTest];
+            [relay offer:audio audio:YES origin:kCMTimeZero];
+            CFRelease(audio);
+            [relay drainQueueForTest];
+            video.nextFrameSync = NO;
+            [relay video:pixel time:CMTimeMake(1, 1000) duration:CMTimeMake(1, 30) origin:kCMTimeZero];
+            CVPixelBufferRelease(pixel);
+            [relay finish:YES];
+            [relay drainQueueForTest];
+            if (!sink.endComplete || sink.videoCount != 2 || !sink.audioCount ||
+                sink.videoTimestamps[0].longLongValue != SFOverlapMs ||
+                sink.videoTimestamps[1].longLongValue != SFOverlapMs + 1 ||
+                relay.videoInterruptedForTest ||
+                (adaptive ? video.lastBitrate != 1000000 : video.setPropertiesCount != 0))
+                return 21;
+        }
+
         // Subtest A: Late opening picture retains its true delay after the overlap.
         {
             SFTestSinkState *sink = [[SFTestSinkState alloc] init];

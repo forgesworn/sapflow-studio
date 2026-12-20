@@ -84,8 +84,44 @@ enum ClockEvent {
     },
 }
 
+/// An observation of callback latency, independent of timestamp continuity.
+/// A clock reset can affect this estimate without any delayed delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Delivery {
+    buffers: u64,
+    total_us: u128,
+    max_us: u64,
+    over_250ms: u64,
+}
+
+impl Delivery {
+    fn observe(&mut self, age_us: u64) {
+        self.buffers = self.buffers.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(u128::from(age_us));
+        self.max_us = self.max_us.max(age_us);
+        self.over_250ms = self.over_250ms.saturating_add(u64::from(age_us > 250_000));
+    }
+
+    fn fields(self) -> String {
+        let Self {
+            buffers,
+            total_us,
+            max_us,
+            over_250ms,
+        } = self;
+        if buffers == 0 {
+            return r#""microphone_delivery_buffers":0"#.into();
+        }
+        let mean_us = total_us / u128::from(buffers);
+        format!(
+            r#""microphone_delivery_buffers":{buffers},"mean_first_sample_age_us":{mean_us},"max_first_sample_age_us":{max_us},"over_250ms_buffers":{over_250ms}"#
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClockSummary {
+    delivery: Delivery,
     clean_close: bool,
     check_timing: bool,
     total_frames: u64,
@@ -370,6 +406,7 @@ fn format_event(event: &ClockEvent) -> String {
 
 fn format_finish(summary: &ClockSummary, events_logged: u64, events_dropped: u64) -> String {
     let ClockSummary {
+        delivery,
         clean_close,
         check_timing: summary_check_timing,
         total_frames,
@@ -388,6 +425,7 @@ fn format_finish(summary: &ClockSummary, events_logged: u64, events_dropped: u64
         pts_resumptions,
         ended_with_invalid_pts,
     } = *summary;
+    let delivery = delivery.fields();
     let overflowed = events_dropped > 0;
     let check_timing = summary_check_timing || overflowed;
     let quality = if !clean_close {
@@ -400,7 +438,7 @@ fn format_finish(summary: &ClockSummary, events_logged: u64, events_dropped: u64
         "clean"
     };
     format!(
-        "{{\"kind\":\"finish\",\"quality\":\"{quality}\",\"clean_close\":{clean_close},\"check_timing\":{check_timing},\"total_frames\":{total_frames},\"actual_frames\":{actual_frames},\"opening_pad_frames\":{opening_pad_frames},\"buffers\":{buffers},\"discontinuities\":{discontinuities},\"gap_events\":{gap_events},\"overlap_events\":{overlap_events},\"gap_frames\":{gap_frames},\"overlap_frames\":{overlap_frames},\"max_abs_delta_frames\":{max_abs_delta_frames},\"invalid_pts_runs\":{invalid_pts_runs},\"invalid_pts_buffers\":{invalid_pts_buffers},\"invalid_pts_frames\":{invalid_pts_frames},\"pts_resumptions\":{pts_resumptions},\"ended_with_invalid_pts\":{ended_with_invalid_pts},\"events_logged\":{events_logged},\"events_dropped\":{events_dropped},\"overflowed\":{overflowed}}}\n"
+        "{{\"kind\":\"finish\",\"quality\":\"{quality}\",\"clean_close\":{clean_close},\"check_timing\":{check_timing},\"total_frames\":{total_frames},\"actual_frames\":{actual_frames},\"opening_pad_frames\":{opening_pad_frames},\"buffers\":{buffers},\"discontinuities\":{discontinuities},\"gap_events\":{gap_events},\"overlap_events\":{overlap_events},\"gap_frames\":{gap_frames},\"overlap_frames\":{overlap_frames},\"max_abs_delta_frames\":{max_abs_delta_frames},\"invalid_pts_runs\":{invalid_pts_runs},\"invalid_pts_buffers\":{invalid_pts_buffers},\"invalid_pts_frames\":{invalid_pts_frames},\"pts_resumptions\":{pts_resumptions},\"ended_with_invalid_pts\":{ended_with_invalid_pts},\"events_logged\":{events_logged},\"events_dropped\":{events_dropped},\"overflowed\":{overflowed},{delivery}}}\n"
     )
 }
 
@@ -484,6 +522,8 @@ impl ClockObserver {
 
 /// Write-side clock state owned exclusively by the serial capture queue.
 pub(crate) struct ClockTracker {
+    staged_delivery_us: Option<u64>,
+    delivery: Delivery,
     timing_flagged: Arc<AtomicBool>,
     sinks: Vec<SinkSender>,
     wav_frames: u64,
@@ -572,6 +612,8 @@ impl ClockTracker {
             deadline: OnceLock::new(),
         };
         let tracker = Self {
+            staged_delivery_us: None,
+            delivery: Delivery::default(),
             timing_flagged,
             sinks,
             wav_frames: 0,
@@ -635,9 +677,18 @@ impl ClockTracker {
         }
     }
 
+    /// One serial mixer call precedes each PCM handoff. Ignore synthetic
+    /// or unavailable timestamps and blocks rejected by both WAV writers.
+    pub fn stage_delivery(&mut self, age_us: i64) {
+        self.staged_delivery_us = u64::try_from(age_us).ok();
+    }
+
     /// Record a finite PCM block that has already been accepted into the WAV
     /// queue. Never blocks capture and never fails WAV delivery.
     pub fn observe_accepted(&mut self, pts: i64, pad: usize, block_frames: usize) {
+        if let Some(age) = self.staged_delivery_us.take() {
+            self.delivery.observe(age);
+        }
         let wav_frame = self.wav_frames;
         let is_first = self.buffers == 0;
         let pad_frames = pad as u64;
@@ -731,6 +782,7 @@ impl ClockTracker {
 
     fn summary(&self, clean_close: bool) -> ClockSummary {
         ClockSummary {
+            delivery: self.delivery,
             clean_close,
             check_timing: self.check_timing,
             total_frames: self.wav_frames,
@@ -814,6 +866,31 @@ mod tests {
     }
 
     #[test]
+    fn microphone_estimates_are_optional_and_never_change_the_recorded_clock() {
+        let dir = TempDir::new("delivery");
+        let backup = TempDir::new("delivery-copy");
+        let (observer, mut tracker) = ClockTracker::start(dir.path(), Some(backup.path()));
+        for (pts, age) in [-1, 10_000, 250_000, 250_001].into_iter().enumerate() {
+            tracker.stage_delivery(age);
+            tracker.observe_accepted(pts as i64, 0, 1);
+        }
+        tracker.stage_delivery(1_000_000); // Rejected PCM never enters the summary.
+        tracker.finish(true);
+        assert!(!observer.wait_and_check());
+        for folder in [dir.path(), backup.path()] {
+            let entries = parse_jsonl(&folder.join(FILE_NAME));
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1]["quality"], "clean");
+            assert_eq!(entries[1]["buffers"], 4);
+            let delivery = &entries[1];
+            assert_eq!(delivery["microphone_delivery_buffers"], 3);
+            assert_eq!(delivery["mean_first_sample_age_us"], 170_000);
+            assert_eq!(delivery["max_first_sample_age_us"], 250_001);
+            assert_eq!(delivery["over_250ms_buffers"], 1);
+        }
+    }
+
+    #[test]
     fn extreme_pts_deltas_and_opening_bounds_never_overflow() {
         let dir = TempDir::new("bounds");
         let (observer, mut tracker) = ClockTracker::start(dir.path(), None);
@@ -849,6 +926,8 @@ mod tests {
         assert_eq!(lines[2]["observed_pts"], i64::MAX);
         assert_eq!(lines[2]["delta_frames"], 18_446_744_073_709_551_613u64);
         assert_eq!(lines[3]["kind"], "finish");
+        assert_eq!(lines[3]["microphone_delivery_buffers"], 0);
+        assert!(lines[3].get("max_first_sample_age_us").is_none());
         assert_eq!(lines[3]["quality"], "check_timing");
         assert_eq!(lines[3]["total_frames"], 2);
         assert_eq!(lines[3]["discontinuities"], 2);
