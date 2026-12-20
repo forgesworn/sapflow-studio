@@ -1,6 +1,17 @@
 use super::*;
 use std::net::TcpListener;
 
+#[test]
+fn first_idr_is_decodable_before_its_presentation_but_only_with_sound() {
+    for t in [0, 22, 342, 750] {
+        assert_eq!(picture_clock(t, true, true), (0, t as i32));
+        assert_eq!(picture_clock(t, false, true), (t, 0));
+        assert_eq!(picture_clock(t, true, false), (t, 0));
+    }
+    assert_eq!(picture_clock(751, true, true), (751, 0));
+    assert_eq!(picture_clock(u32::MAX, true, true), (u32::MAX, 0));
+}
+
 fn queues(audio: bool) -> Ordered {
     Ordered {
         initial_pictures: 0,

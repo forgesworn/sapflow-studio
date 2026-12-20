@@ -71,13 +71,14 @@ impl Backlog {
     }
 }
 
-// A first reconnect can keep both tracks. Hold just the opening picture
-// over the queued sound. The next picture resumes the capture clock. Leave
+// A first reconnect can keep both tracks. Queue the opening pair until
+// the publisher knows the earliest sound and picture to present. Leave
 // headroom under Ordered's one-second limit and its 48-packet audio queue.
 const MAX_HOLD: Duration = studio_stream::OPENING_HOLD;
 
 struct Opening {
     origin: u64,
+    first_ms: u64,
     first: Packet,
     second: (u64, Packet),
 }
@@ -200,6 +201,7 @@ impl Link<'_> {
             }
             return Ok(Some(Opening {
                 origin,
+                first_ms: first_ms - origin,
                 first,
                 second: (ms - origin, packet),
             }));
@@ -272,7 +274,7 @@ struct Epoch {
 impl Epoch {
     // Video can arrive before the AAC encoder releases the sound leading
     // into this keyframe. Start the new connection at the earliest possible
-    // next AAC unit and extend only its first picture across that lead.
+    // next AAC unit. The first picture retains its own presentation time.
     fn restore_origin(&self, key: u64, last: Option<u64>, rate: Option<AacRate>) -> Option<u64> {
         let step = match rate? {
             AacRate::Hz44100 => 23,
@@ -500,7 +502,7 @@ pub(super) fn publish(
                     continue;
                 };
                 epoch.origin = Some(opening.origin);
-                stream.push(0, opening.first)?;
+                stream.push(opening.first_ms, opening.first)?;
                 stream.push(opening.second.0, opening.second.1)?;
             }
             if link.audio_only || quick {
@@ -1055,17 +1057,19 @@ mod tests {
     }
 
     #[test]
-    fn quick_reconnect_holds_one_fresh_picture_over_unmodified_music() {
+    fn quick_reconnect_never_shows_the_first_fresh_picture_ahead_of_the_music() {
         let (opening, _) = quick_opening(625, 1000, false);
         let opening = opening.unwrap();
         assert_eq!(opening.origin, 625);
+        assert_eq!(opening.first_ms, 342);
         assert!(matches!(opening.first, Packet::Picture { avcc: Some(_), data } if data == [2]));
         assert!(
             matches!(opening.second, (375, Packet::Picture { avcc: None, data }) if data == [3])
         );
         // If audio starts after the keyframe it must not move video later.
         let (opening, _) = quick_opening(978, 1034, false);
-        assert_eq!(opening.unwrap().origin, 967);
+        let opening = opening.unwrap();
+        assert_eq!((opening.origin, opening.first_ms), (967, 0));
     }
 
     #[test]

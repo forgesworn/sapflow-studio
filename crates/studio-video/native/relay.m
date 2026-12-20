@@ -150,8 +150,8 @@ static OSStatus pull(AudioConverterRef converter, UInt32 *count, AudioBufferList
 // Keep one complete AAC access unit for the decoder's overlap window.
 enum {
     SFOverlap = 1024,
-    SFOverlapMs = (SFOverlap + 24) / 48,
-    SFOpeningAnchorLimitMs = 750,
+    // Whole milliseconds covering the AAC overlap on the FLV clock.
+    SFOverlapMs = (SFOverlap + 47) / 48,
     SFMaxAudioBlockBytes = 384000,
     // Two seconds or 1,024 callbacks can arrive together from SFMovie.
     // Allow live input behind that burst, bounding payload and objects.
@@ -161,6 +161,14 @@ enum {
     SFMaxVideoPacketBytes = (1024 * 1024) - 5,
     SFMaxConfigBytes = 65536
 };
+
+// Preflight and the encoder callback must agree on rounding. Two distinct
+// opening pictures can arrive within the first half millisecond.
+static int64_t relayPictureTime(int64_t elapsed, BOOL audio, BOOL started, int64_t previous) {
+    if (!audio)
+        return elapsed;
+    return elapsed + SFOverlapMs + (started && previous == SFOverlapMs && elapsed == 0);
+}
 
 // A stuck VideoToolbox service must not retain a take, a camera surface
 // or a microphone buffer. Only test encoders have an Objective-C context.
@@ -480,12 +488,9 @@ enum {
     CMTime scaled = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default);
     if (!CMTIME_IS_NUMERIC(scaled) || scaled.value < 0)
         return NO;
-    int64_t ms = scaled.value;
-    // Open the stream at zero when the opening picture arrives within the startup
-    // window. Hold only that opening picture through AAC priming, keeping
-    // subsequent pictures in sync with the audio clock.
-    if (_hasAudio)
-        ms = (!_sentVideo && ms <= SFOpeningAnchorLimitMs) ? 0 : ms + SFOverlapMs;
+    // Pass presentation time to the publisher even for the opening IDR.
+    // Its decode time can be earlier to accommodate unmodified leading AAC.
+    int64_t ms = relayPictureTime(scaled.value, _hasAudio, _sentVideo, _lastVideoMs);
     if (_sentVideo && ms <= _lastVideoMs)
         return NO;
     uint32_t target = _sink->offer(_owner, false, ms, bytes, length, config.bytes, config.length);
@@ -689,10 +694,7 @@ enum {
         // Only the owning queue resumes from the interrupted (odd) state.
         state = atomic_fetch_add(&_videoState, 1) + 1;
     }
-    int64_t expectedMs = scaled.value;
-    if (_hasAudio)
-        expectedMs =
-            (!_hasSubmittedVideo && expectedMs <= SFOpeningAnchorLimitMs) ? 0 : expectedMs + SFOverlapMs;
+    int64_t expectedMs = relayPictureTime(scaled.value, _hasAudio, _hasSubmittedVideo, _lastVideoInputMs);
     // Only skip raw pictures. Discarding an encoded reference frame
     // could leave viewers unable to decode the pictures that follow it.
     if ((_hasSubmittedVideo &&
@@ -1803,7 +1805,7 @@ int sf_relay_aac_and_ownership_selftest(void) {
 
 int sf_relay_video_timestamps_and_scaling_selftest(void) {
     @autoreleasepool {
-        // Subtest A: Late opening picture with audio is anchored to 0 ms; later frames add overlap.
+        // Subtest A: Late opening picture retains its true delay after the overlap.
         {
             SFTestSinkState *sink = [[SFTestSinkState alloc] init];
             SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
@@ -1834,13 +1836,13 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             [relay finish:YES];
             [relay drainQueueForTest];
             if (sink.videoCount != 3 || !sink.endComplete ||
-                sink.videoTimestamps[0].longLongValue != 0 ||
+                sink.videoTimestamps[0].longLongValue != 17 + SFOverlapMs ||
                 sink.videoTimestamps[1].longLongValue != 50 + SFOverlapMs ||
                 sink.videoTimestamps[2].longLongValue != 83 + SFOverlapMs)
                 return 2;
         }
 
-        // Subtest B: Sub-millisecond second picture moves to SFOverlapMs instead of colliding at 0.
+        // Subtest B: Preserve distinct sub-millisecond opening pictures.
         {
             SFTestSinkState *sink = [[SFTestSinkState alloc] init];
             SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
@@ -1871,8 +1873,8 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             [relay finish:YES];
             [relay drainQueueForTest];
             if (sink.videoCount != 3 || !sink.endComplete ||
-                sink.videoTimestamps[0].longLongValue != 0 ||
-                sink.videoTimestamps[1].longLongValue != SFOverlapMs ||
+                sink.videoTimestamps[0].longLongValue != SFOverlapMs ||
+                sink.videoTimestamps[1].longLongValue != SFOverlapMs + 1 ||
                 sink.videoTimestamps[2].longLongValue != 33 + SFOverlapMs)
                 return 4;
         }

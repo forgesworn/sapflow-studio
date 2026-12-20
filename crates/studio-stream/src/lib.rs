@@ -781,6 +781,18 @@ impl Ordered {
     }
 }
 
+// A late opening IDR must admit all earlier sound without showing a
+// future scene too soon. Anchor its decode time at zero, then use FLV's
+// composition offset to retain the actual presentation time. Never
+// re-anchor a subsequent keyframe or a wrapped 32-bit timestamp.
+fn picture_clock(ms: u32, first: bool, audio: bool) -> (u32, i32) {
+    if first && audio && Duration::from_millis(ms.into()) <= OPENING_HOLD {
+        (0, ms as i32)
+    } else {
+        (ms, 0)
+    }
+}
+
 pub struct Broadcast {
     wire: Wire,
     receiver: Option<rehearsal::Receiver>,
@@ -922,16 +934,19 @@ impl Broadcast {
         p.tick(now).map_err(protocol)?;
         match packet {
             Packet::Picture { avcc, data } => {
+                let (dts, composition) =
+                    picture_clock(ms, self.config.is_none(), self.pending.audio);
                 if let Some(new) = avcc {
                     if self.config.as_ref().is_some_and(|old| old != new) {
                         return Err("Stream picture format changed. Check the camera.");
                     }
                     if self.config.is_none() {
-                        p.send_avc_config_at(ms, new).map_err(protocol)?;
+                        p.send_avc_config_at(dts, new).map_err(protocol)?;
                         self.config = Some(new.clone());
                     }
                 }
-                p.send_avc(ms, 0, avcc.is_some(), data).map_err(protocol)?;
+                p.send_avc(dts, composition, avcc.is_some(), data)
+                    .map_err(protocol)?;
             }
             Packet::Sound(data) => p.send_aac(ms, data).map_err(protocol)?,
         }
