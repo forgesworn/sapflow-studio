@@ -51,6 +51,24 @@ class TestPictures(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     finish(relay)
 
+    def test_only_complete_picture_recovery_passes_the_desk(self):
+        def desk(cut=None):
+            relay = Measurement(1600 * 90 * 30, True)
+            for number, (start, stop) in enumerate([(0, 120), (730, 850), (1200, 1360), (1700, 2700)]):
+                if cut == "one" and number > 0 or cut == "missed" and number == 2:
+                    continue
+                if cut == "tail" and number == 3:
+                    stop -= 30
+                if cut == "slow" and number == 3:
+                    start += 420
+                relay.add(((i * 1600, bytes([241]) * 40 if i < 770 and i >= 730 and cut != "card"
+                            else marker(i)) for i in range(start, stop)), 0)
+            finish(relay)
+        desk()
+        for fault in ("one", "missed", "tail", "slow", "card"):
+            with self.subTest(fault=fault), self.assertRaises(AssertionError):
+                desk(fault)
+
     def test_no_repeats_reversal_or_invented_tail(self):
         for pts, seq in [(3200, 1), (3200, 0), (1600, 2), (160000, 100)]:
             with self.assertRaises(AssertionError):

@@ -72,7 +72,7 @@ Keep a short private summary of revisions, commands, results and exceptions.
 | WAV and isolated inputs | Every 24-bit sample must match across each half-hour roll. Compare both copies and cue records. Pre-roll stays separate. |
 | Movie | The decoded left and right channels must match the correct WAV window at zero lag. Report any exposed AAC padding separately. |
 | Receiver | Both copies must match the exact encoder packet sequence and receipt. Subtract only the reported leading and trailing codec frames. |
-| Pictures | Read the source counter from each decoded picture. Expect only six deliberately omitted local frames. The white card replaces the counter during the cut. Receiver omissions include time spent in audio-only mode. |
+| Pictures | Read the source counter from each decoded picture. Expect only six deliberately omitted local frames. The white card replaces the counter during the cut. Receiver omissions include time spent in audio-only mode. Require the camera card, fresh pictures after each failure and a moving picture in the last second. The standalone desk script enables the music and picture checks automatically. |
 | Monitor | Check both pilot tones, the playback deadlines, queue depth and rebuffer count. The silent monitor exercises the mix and output clock. Physical output still requires a headphone test. |
 
 For failures, first determine whether the WAV was affected. Keep a separate

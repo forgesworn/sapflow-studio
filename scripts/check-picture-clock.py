@@ -42,6 +42,7 @@ class Measurement:
         assert self.limit < 1 << 20 and rem == 0
         self.desk = desk
         self.previous = -1
+        self.parts = 0
         self.cards = self.count = self.gaps = self.injected = self.longest = 0
         self.minimum = self.maximum = None
 
@@ -68,19 +69,36 @@ class Measurement:
                 self.maximum = delta if self.maximum is None else max(self.maximum, delta)
             self.count += 1
         assert last is not None, "empty picture track"
+        self.parts += 1
+
+    def check_restoration(self):
+        # A 75+ second desk run loses its uplink, stalls the new socket
+        # and interrupts the encoder. Each must return to moving pictures.
+        # Long sets add another two outages and another stalled socket.
+        long_set = self.limit >= 600 * 30
+        assert self.parts >= (7 if long_set else 4), ("missing restored video", self.parts)
+        assert self.cards, "no received camera holding card"
+        assert self.limit - self.previous - 1 < 30, "moving pictures missing at the end"
+        # Budget 25 seconds per blackout (10 s offline plus the 9 s
+        # confidence wait and fresh IDR) and 15 s per other disruption.
+        budget = (25 + 2 * 15) + (2 * 25 + 15 if long_set else 0)
+        assert self.limit - self.count <= budget * 30, "excessive missing pictures"
+        assert self.longest <= 25 * 30, "picture recovery took over 25 seconds"
 
     def finish(self, local):
         assert self.minimum is not None and self.count <= self.limit
         tail = self.limit - self.previous - 1
         missing = self.limit - self.count
         print("Picture clock", "local" if local else "receiver", self.count, "of", self.limit,
-              "pictures,", self.cards, "cards,", missing, "omissions,", self.gaps, "breaks, longest span without counter",
+              "pictures in", self.parts, "parts,", self.cards, "cards,", missing, "omissions,", self.gaps, "breaks, longest span without counter",
               max(self.longest, tail), "pictures, offset", self.minimum, "to", self.maximum, "samples", flush=True)
         if local:
             assert self.cards >= 60 if self.desk else not self.cards
             assert self.minimum == self.maximum == 0, "local picture moved on the source clock"
             assert missing == 6 and self.injected == 0, "expected only the six injected local encoder stalls"
         else:
+            if self.desk:
+                self.check_restoration()
             assert max(abs(self.minimum), abs(self.maximum)) <= 96, "receiver picture differs from sound by over 2 ms"
 
 

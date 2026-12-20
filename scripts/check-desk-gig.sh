@@ -24,6 +24,7 @@ mkdir "$mountpoint"
 hdiutil attach -nobrowse -mountpoint "$mountpoint" "$scratch/fixture.sparseimage" >/dev/null
 export STUDIO_CHECK_BACKUP="$mountpoint/copies"
 mkdir "$STUDIO_CHECK_BACKUP"
+export STUDIO_TEST_PICTURE_CLOCK=1 STUDIO_TEST_MUSIC=1
 export STUDIO_AUDIT_AAC=1 STUDIO_TEST_DESK=1 STUDIO_TEST_RELAY_FAULT=1
 # The day schedule alternates single cuts with further breaks on recovery.
 if [[ ${STUDIO_TEST_FESTIVAL_SET:-} != 1 ]]; then export STUDIO_TEST_DRAIN_CUT=1; fi
