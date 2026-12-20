@@ -88,10 +88,24 @@ struct Opening {
 fn retry_delays(rescue_audio: bool) -> &'static [u64] {
     if rescue_audio {
         &[
-            250, 500, 750, 1000, 1250, 1500, 2000, 2000, 2000, 4000, 8000, 8000, 8000,
+            250, 500, 750, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 4000, 8000,
+            8000, 8000,
         ]
     } else {
         &[250, 500, 1000, 2000, 4000, 8000, 8000, 8000, 8000]
+    }
+}
+
+// An admitted connection may fail while draining nearly twelve seconds
+// of music. Give its first retry the short delay without resetting the
+// attempt limit. Repeated open-and-close peers still exhaust the budget.
+fn retry_wait(delay: u64, rescue: bool, status: StreamStatus, released: bool) -> u64 {
+    if released {
+        0
+    } else if rescue && matches!(status, StreamStatus::Sending | StreamStatus::AudioOnly) {
+        retry_delays(true)[0]
+    } else {
+        delay
     }
 }
 
@@ -194,15 +208,15 @@ impl Link<'_> {
             // A quick first reconnect can keep video. After a failed
             // attempt, use the opted-in AAC track to drain the outage.
             self.audio_only |= self.queue.rescue_audio && self.attempts > 1;
+            let keep = preserve && self.attempts == 1;
+            let wait = retry_wait(delay, self.queue.rescue_audio, self.progress.read(), keep);
             self.progress
                 .reconnect(self.attempts, delays.len() as u8, self.audio_only)?;
-            let keep = preserve && self.attempts == 1;
             // During a video restoration even a slow TLS negotiation must
             // reserve the producer queue for AAC. Ask for a fresh IDR once
             // the link is ready, never send P-frames from a discarded GOP.
             let discard_picture = !keep || self.audio_only || self.queue.rescue_audio;
             self.queue.discarding.store(discard_picture, Relaxed);
-            let wait = if keep { 0 } else { delay };
             let due = Instant::now() + Duration::from_millis(wait);
             loop {
                 if self.queue.ended.load(Relaxed)
@@ -257,8 +271,10 @@ impl Epoch {
             AacRate::Hz44100 => 23,
             AacRate::Hz48000 => 21,
         };
-        let next = self.origin?.checked_add(last?)?.checked_add(step)?;
-        (key.saturating_sub(next) <= MAX_HOLD.as_millis() as u64).then_some(key.min(next))
+        let origin = self.origin?;
+        let next = origin.checked_add(last?)?.checked_add(step)?;
+        (key >= origin && key.abs_diff(next) <= MAX_HOLD.as_millis() as u64)
+            .then_some(key.min(next))
     }
 
     fn time(&mut self, audio_only: bool, at: Instant, ms: u64, packet: &Packet) -> Option<u64> {
@@ -340,15 +356,20 @@ pub(super) fn publish(
         // Keep transmitting music until a picture can actually start a
         // decodable new stream. Do not spend a whole GOP waiting off air.
         let anchor = epoch.restore_origin(ms, stream.latest_sound(), audio);
-        let restore = restoring
+        let candidate = restoring
             && link.audio_only
             && anchor.is_some()
             && matches!(packet, Packet::Picture { avcc: Some(_), .. })
-            && at.elapsed() < Duration::from_millis(200)
+            && at.elapsed() < Duration::from_millis(200);
+        let Some(relative) = epoch.time(link.audio_only && !candidate, at, ms, &packet) else {
+            queue.sent.fetch_max(ms, Relaxed);
+            continue;
+        };
+        let restore = candidate
             // Reserve the recorder roll before closing a healthy audio
             // connection. A simultaneous stop or refusal must leave it open.
             && progress.reconnect(1, retry_delays(true).len() as u8, false).is_ok();
-        let Some(relative) = epoch.time(link.audio_only && !restore, at, ms, &packet) else {
+        if candidate && !restore {
             queue.sent.fetch_max(ms, Relaxed);
             continue;
         };
@@ -407,10 +428,7 @@ pub(super) fn publish(
                 held.push(ms, packet);
             }
         }
-        if restore {
-            // A broken close is still followed by receipt reconciliation.
-            let _ = stream.handover();
-        }
+        let mut released = (switch || restore) && stream.handover().is_ok();
         let mut uncertain = fallback.then(|| (base, stream.take_tail()));
         drop(stream);
         link.audio_only = !restore
@@ -425,7 +443,7 @@ pub(super) fn publish(
             link.attempts = 0;
         }
         loop {
-            stream = link.reconnect(switch || restore, &mut held)?;
+            stream = link.reconnect(std::mem::take(&mut released), &mut held)?;
             if let Some((base, tail)) = uncertain.take() {
                 held.reclaim(base, stream.missing_sound(tail));
             }
@@ -471,6 +489,7 @@ pub(super) fn publish(
                             // Catch-up was slower than capture. The next
                             // retained packet starts a new clock. Keep the
                             // remaining contiguous tail for the next socket.
+                            released = stream.handover().is_ok();
                             failed = true;
                             break;
                         }
@@ -575,6 +594,28 @@ mod tests {
         }
         assert!((39000..=40000).contains(&elapsed));
         assert_eq!(rescue.last(), Some(&8000));
+        assert_eq!(retry_wait(4000, true, StreamStatus::AudioOnly, false), 250);
+        assert_eq!(retry_wait(4000, false, StreamStatus::Sending, false), 4000);
+        assert_eq!(retry_wait(4000, true, StreamStatus::AudioOnly, true), 0);
+        let waiting = StreamStatus::Reconnecting {
+            attempt: 14,
+            limit: 17,
+            audio_only: true,
+        };
+        assert_eq!(retry_wait(4000, true, waiting, false), 4000);
+        // Any outage up to ten seconds, followed by a second cut
+        // during the first 750 ms of recovery, stays inside the tail
+        // on the retry schedule alone. Handshakes cost additional time.
+        for blackout in 0..=10_000 {
+            let mut due = 0;
+            for delay in rescue {
+                due += delay;
+                if due > blackout {
+                    break;
+                }
+            }
+            assert!(due + 750 + retry_wait(4000, true, StreamStatus::AudioOnly, false) < 12_000);
+        }
     }
 
     #[test]
@@ -782,6 +823,18 @@ mod tests {
         assert_eq!(
             clock.restore_origin(11_081, Some(1000), Some(AacRate::Hz44100)),
             Some(11_023)
+        );
+        assert_eq!(
+            clock.restore_origin(9_999, Some(0), Some(AacRate::Hz48000)),
+            None
+        );
+        assert_eq!(
+            clock.restore_origin(10_270, Some(1000), Some(AacRate::Hz48000)),
+            None
+        );
+        assert_eq!(
+            clock.restore_origin(10_999, Some(1000), Some(AacRate::Hz48000)),
+            Some(10_999)
         );
         clock.origin = clock.restore_origin(11_081, Some(1000), Some(AacRate::Hz48000));
         assert_eq!(

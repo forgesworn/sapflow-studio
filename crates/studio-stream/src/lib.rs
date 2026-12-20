@@ -460,6 +460,43 @@ impl Wire {
         Ok(drained)
     }
 
+    // deleteStream being accepted locally does not release the remote
+    // publication. Wait for FIN or its terminal receipt, including any
+    // already decrypted bytes. A timeout is a transport failure and pays
+    // the usual retry delay. Only a receipt can attest media delivery.
+    fn wait_for_release(&mut self, budget: Duration) -> Result<()> {
+        let deadline = Instant::now() + budget;
+        let mut buf = [0; 16384];
+        while Instant::now() < deadline {
+            self.progress.check()?;
+            self.socket.service()?;
+            match self.socket.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    if let Some(parser) = &mut self.opening {
+                        let ok = parser.feed(&buf[..n]).is_some();
+                        if parser.closing(&mut self.tail) {
+                            return Ok(());
+                        }
+                        if !ok {
+                            self.opening = None;
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return Err(CONNECTION),
+            }
+        }
+        Err(SLOW)
+    }
+
     // Service acknowledgement windows and deadlines even when the peer stops
     // reading. Bound both retained wire bytes and time outside the publisher.
     fn pump(&mut self, opening: bool) -> Result<()> {
@@ -790,17 +827,17 @@ impl Broadcast {
         std::mem::take(&mut self.pending.queues[1])
     }
 
-    /// Close an audio-only connection cleanly before a planned return to
-    /// video. Keep the shared progress alive for the new connection.
+    /// End a deliberate track change. The caller already holds the
+    /// pending music. Never let queued pictures delay its next connection.
     pub fn handover(&mut self) -> Result<()> {
-        if !self.audio_only || self.receiver.is_some() {
+        if self.receiver.is_some() || !self.pending.queues[1].is_empty() {
             return Err(MEDIA);
         }
-        self.drain(true)?;
         self.wire.publisher.finish().map_err(protocol)?;
         self.wire.pump(false)?;
+        let release = self.wire.wait_for_release(Duration::from_millis(450));
         self.wire.socket.close();
-        Ok(())
+        release
     }
 
     pub fn stop_sending(mut self) -> Result<()> {

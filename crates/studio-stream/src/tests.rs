@@ -336,6 +336,58 @@ fn radio_declares_only_sound_and_preserves_the_44100_clock() {
 }
 
 #[test]
+fn deliberate_handover_waits_for_release_but_has_a_deadline() {
+    for release in [true, false] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = LocalServer::new(listener.local_addr().unwrap().port(), "test").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let receiver = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut rt = sapflow_rtmp::Connection::new(456);
+            let mut buf = [0; 2048];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0);
+                rt.feed(&buf[..n]).unwrap();
+                while let Some(ev) = rt.poll().unwrap() {
+                    match ev {
+                        sapflow_rtmp::Event::Publish { .. } => rt.accept_publish(),
+                        sapflow_rtmp::Event::Finished => {
+                            if release {
+                                thread::sleep(Duration::from_millis(60));
+                                tx.send(()).unwrap();
+                            } else {
+                                thread::sleep(Duration::from_millis(650));
+                            }
+                            return;
+                        }
+                        _ => (),
+                    }
+                }
+                socket.write_all(&rt.take_output()).unwrap();
+            }
+        });
+        let mut stream = Broadcast::open_tracks(
+            Destination::Local(server),
+            Some(AacRate::Hz48000),
+            true,
+            Progress::default(),
+        )
+        .unwrap();
+        stream.push(0, sound()).unwrap();
+        if release {
+            stream.handover().unwrap();
+            rx.try_recv()
+                .expect("the old publication was released first");
+        } else {
+            assert_eq!(stream.handover(), Err(SLOW));
+        }
+        receiver.join().unwrap();
+    }
+}
+
+#[test]
 fn stalled_picture_hands_over_before_rejecting_any_music() {
     for hz in [44_100, 48_000] {
         let mut ordered = queues(true);
