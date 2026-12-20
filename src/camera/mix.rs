@@ -1,5 +1,6 @@
 //! A mix belongs to one preview. Draft choices do not change the signal,
 //! arm a writer or enable monitoring.
+mod profile;
 use super::*;
 use studio_audio::{
     Audience, ChannelRoute, PreRoll, STEMS, Tracks,
@@ -9,6 +10,7 @@ use studio_audio::{
 #[derive(Default)]
 pub(super) struct Panel {
     draft: Option<Mix>,
+    review: Option<profile::Inputs>,
     confirmed: bool,
     private: bool,
     discard: bool,
@@ -129,6 +131,7 @@ impl Panel {
 
     pub(super) fn lock_for_take(&mut self) {
         self.draft = None;
+        self.review = None;
         self.clear_consent();
     }
 
@@ -298,7 +301,133 @@ impl Panel {
         self.message = None;
     }
 
-    fn dialog(&mut self, ctx: &Context, session: &mut Session) -> bool {
+    fn load_draft(&mut self, inputs: profile::Inputs, mix: Mix) {
+        self.clear_consent();
+        self.review = Some(inputs);
+        self.draft = Some(mix);
+    }
+
+    fn profile_buttons(
+        &mut self,
+        ui: &mut Ui,
+        session: &mut Session,
+        selected: Result<profile::Selection<'_>, &'static str>,
+        status: MixStatus,
+        mix: &mut Mix,
+    ) {
+        let ready = selected.is_ok() && status.fresh() && !status.saving;
+        let unchanged = status.mix == Some(*mix);
+        ui.horizontal_wrapped(|ui| {
+            let load = ui.add_enabled(ready, Button::new("Load mix…"))
+                .on_hover_text("Replace the draft only. Check the channels before applying.")
+                .clicked();
+            let save = ui.add_enabled(ready && unchanged, Button::new("Save applied mix…"))
+                .on_hover_text("Save device names, format and applied routing. No audio, folders or monitoring settings.")
+                .clicked();
+            if let Err(reason) = selected {
+                ui.colored_label(DIM, reason);
+            } else if !ready {
+                ui.colored_label(GOLD, "Waiting for mixer");
+            }
+            if !load && !save {
+                return;
+            }
+            let picker = rfd::FileDialog::new().add_filter("Studio programme mix", &["json"]);
+            let path = if load {
+                picker.set_title("Load a mix for review").pick_file()
+            } else {
+                picker.set_title("Save the applied mix").set_file_name("show.mix.json").save_file()
+            };
+            let Some(path) = path else { return };
+            self.clear_consent();
+            let result = selected.and_then(|pair| pair.inspect(session)).and_then(|(inputs, applied)| {
+                if status.mix != Some(applied) {
+                    return Err("The active mix changed. Check the live channels again.");
+                }
+                if load {
+                    *mix = inputs.load(&path)?;
+                    self.load_draft(inputs, *mix);
+                } else {
+                    inputs.save(&path, applied)?;
+                    self.message = Some("Applied mix saved. Check the physical wiring before reuse.");
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.message = Some(error);
+            }
+        });
+    }
+
+    fn review_mix(&self, ui: &mut Ui, mix: Mix) {
+        let Some(inputs) = &self.review else { return };
+        ui.add(
+            Label::new(RichText::new(format!("Check draft · {}", inputs.mixer())).strong())
+                .truncate(),
+        )
+        .on_hover_text(inputs.mixer());
+        let route = match mix.route {
+            ChannelRoute::Mono(n) => format!("Dual mono Ch {n}"),
+            ChannelRoute::Pair { left, right } => format!("Left {left} · Right {right}"),
+        };
+        let room = mix.tracks.audience.map_or_else(
+            || "Audience off".into(),
+            |mic| format!("Audience Ch {} at {} dB to viewers", mic.channel, mic.db),
+        );
+        ui.colored_label(GOLD, format!("{route} · {room}"));
+        let dry = mix
+            .tracks
+            .dry
+            .into_iter()
+            .filter(|&n| n != 0)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dry = if dry.is_empty() { "off" } else { &dry };
+        ui.colored_label(
+            GOLD,
+            format!(
+                "Local dry channels {dry} · Private pre-roll {}",
+                mix.preroll.label()
+            ),
+        );
+    }
+
+    fn consent(&self, mix: Mix, buffered: bool) -> bool {
+        (!buffered || self.discard)
+            && (!(self.review.is_some() || mix.tracks.active()) || self.confirmed)
+            && (!mix.preroll.enabled() || self.private)
+    }
+
+    fn apply_draft(
+        &self,
+        session: &mut Session,
+        expected: Option<Mix>,
+        inspect: impl FnOnce(&mut Session) -> Result<(profile::Inputs, Mix), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mix = self.draft.ok_or("Check the mix before applying.")?;
+        let buffered = expected.is_some_and(|m| m.preroll.enabled());
+        if !self.consent(mix, buffered) {
+            return Err("Review the channels and private settings before applying.");
+        }
+        if let Some(reviewed) = &self.review {
+            let (current, applied) = inspect(session)?;
+            if &current != reviewed || expected != Some(applied) {
+                return Err("The inputs changed. Check the setup and load the mix again.");
+            }
+        }
+        if session.mix_status().mix != expected {
+            return Err("The active mix changed. Check it again before applying.");
+        }
+        session.set_mix(mix)
+    }
+
+    fn dialog(
+        &mut self,
+        ctx: &Context,
+        session: &mut Session,
+        selected: Result<profile::Selection<'_>, &'static str>,
+    ) -> bool {
         if session.folder().is_some() || session.stopping() {
             if self.open() {
                 self.lock_for_take();
@@ -319,6 +448,7 @@ impl Panel {
                 "{} inputs · {} Hz · selection locks when recording starts",
                 status.input_channels, status.rate
             ));
+            self.profile_buttons(ui, session, selected, status, &mut mix);
             // A frame can arrive between painting and Apply. Require consent
             // whenever pre-roll is enabled, even before the first frame.
             let buffered = status.mix.is_some_and(|m| m.preroll.enabled());
@@ -329,17 +459,22 @@ impl Panel {
             } else {
                 238.
             };
+            let footer = footer + 40. + if self.review.is_some() { 78. } else { 0. };
             ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - footer).max(130.))
+                .max_height((ctx.content_rect().height() - footer).max(86.))
                 .auto_shrink([false, true])
                 .show(ui, |ui| self.options(ui, session, status, &mut mix));
             if mix != original {
                 self.clear_consent();
             }
             ui.separator();
+            self.review_mix(ui, mix);
             let changed = status.mix != Some(mix);
             let valid = mix.validate(status.input_channels);
-            if let Some(reason) = self.message.or(valid.err()) {
+            if let Some(reason) = self.message {
+                ui.colored_label(GOLD, reason);
+            }
+            if let Err(reason) = valid {
                 ui.colored_label(GOLD, reason);
             } else if changed {
                 if buffered {
@@ -348,7 +483,7 @@ impl Panel {
                         "Discard buffered pre-roll when applying this mix.",
                     );
                 }
-                if mix.tracks.active() {
+                if mix.tracks.active() || self.review.is_some() {
                     ui.checkbox(
                         &mut self.confirmed,
                         "I checked the programme and local channel selections.",
@@ -363,30 +498,33 @@ impl Panel {
                     ui.checkbox(&mut self.private, label);
                 }
             }
-            let consent = (!buffered || self.discard)
-                && (!mix.tracks.active() || self.confirmed)
-                && (!mix.preroll.enabled() || self.private);
+            let consent = self.consent(mix, buffered)
+                && (self.review.is_none()
+                    || (selected.is_ok() && status.fresh() && !status.saving));
             ui.horizontal(|ui| {
                 apply = primary(ui, "Apply mix", changed && valid.is_ok() && consent).clicked();
                 close = ui.button(if changed { "Cancel" } else { "Done" }).clicked();
                 if ui.button("Reset choices").clicked() {
                     mix = Mix::new(status.input_channels).unwrap_or(mix);
+                    self.review = None;
                     self.clear_consent();
                 }
             });
         });
         self.draft = Some(mix);
         if apply {
-            match session.set_mix(mix) {
+            match self.apply_draft(session, status.mix, |s| selected?.inspect(s)) {
                 Ok(()) => {
                     *self = Self::default();
                     return true;
                 }
-                Err(reason) => self.message = Some(reason),
+                Err(reason) => {
+                    self.clear_consent();
+                    self.message = Some(reason);
+                }
             }
         } else if close || modal.should_close() {
-            self.draft = None;
-            self.clear_consent();
+            self.lock_for_take();
         }
         false
     }
@@ -394,8 +532,9 @@ impl Panel {
 
 impl Camera {
     pub(super) fn mix_dialog(&mut self, ctx: &Context) {
+        let selected = profile::Selection::new(&self.cameras, self.video, &self.mics, self.sound);
         if let Some(session) = self.session.as_mut()
-            && self.audio_mix.dialog(ctx, session)
+            && self.audio_mix.dialog(ctx, session, selected)
         {
             self.health.rehearsal = None;
             self.reset_soundcheck();

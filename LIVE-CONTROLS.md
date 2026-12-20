@@ -60,7 +60,12 @@ settings again before going live. A previous result can disappear when
 you change routing, add extra inputs or encounter a warning. Even a
 successful **Last rehearsal** cannot verify the current setup.
 Prepared cards stay on the camera desk between takes. A venue file remembers
-the mode and device names. It does not recall a mix or an interval card.
+only mode and device names. To reuse checked routing, save a separate mix
+from **Programme mix… → Save applied mix…** in preview. At the next visit,
+**Load mix…** fills the draft only. Read back the audience feed, dry channels
+and private pre-roll before **Apply mix**. Follow the
+[mix recall checks](AUDIO-DESK.md#recall-a-checked-programme-mix) and
+rehearse with the actual wiring. Neither file includes an interval card.
 
 ## Read the Mac title indicator
 

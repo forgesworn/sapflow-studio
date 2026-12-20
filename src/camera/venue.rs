@@ -37,27 +37,39 @@ impl Mode {
 const INVALID: &str = "Choose a Studio venue file with a camera and mixer.";
 const MISSING: &str = "Input missing or duplicated. Select the camera and mixer by hand.";
 
-fn unique<'a>(names: impl Iterator<Item = &'a str>, wanted: &str) -> Result<usize, &'static str> {
+pub(super) fn unique<'a>(
+    names: impl Iterator<Item = &'a str>,
+    wanted: &str,
+) -> Result<usize, &'static str> {
     let mut matches = names.enumerate().filter(|(_, name)| *name == wanted);
     let (index, _) = matches.next().ok_or(MISSING)?;
     matches.next().is_none().then_some(index).ok_or(MISSING)
 }
 
-fn read(path: &Path) -> Result<(Mode, String, String), &'static str> {
-    let file = File::open(path).map_err(|_| INVALID)?;
-    if !file
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= 4096)
-    {
-        return Err(INVALID);
+pub(super) fn valid_name(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+}
+
+pub(super) fn read_json(path: &Path) -> Option<serde_json::Value> {
+    let bounded = |m: std::fs::Metadata| m.is_file() && m.len() <= 4096;
+    if !path.metadata().is_ok_and(bounded) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    if !file.metadata().is_ok_and(bounded) {
+        return None;
     }
     let mut data = Vec::new();
-    file.take(4097)
-        .read_to_end(&mut data)
-        .map_err(|_| INVALID)?;
-    let value: serde_json::Value = serde_json::from_slice(&data).map_err(|_| INVALID)?;
-    if data.len() > 4096 || value["version"] != 1 || value.as_object().is_none_or(|m| m.len() != 4)
-    {
+    file.take(4097).read_to_end(&mut data).ok()?;
+    if data.len() > 4096 {
+        return None;
+    }
+    serde_json::from_slice(&data).ok()
+}
+
+fn read(path: &Path) -> Result<(Mode, String, String), &'static str> {
+    let value = read_json(path).ok_or(INVALID)?;
+    if value["version"] != 1 || value.as_object().is_none_or(|m| m.len() != 4) {
         return Err(INVALID);
     }
     let mode = match value["mode"].as_str() {
@@ -69,29 +81,29 @@ fn read(path: &Path) -> Result<(Mode, String, String), &'static str> {
     let name = |field: &str| {
         value[field]
             .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+            .filter(|s| valid_name(s))
             .map(str::to_owned)
             .ok_or(INVALID)
     };
     Ok((mode, name("camera")?, name("mixer")?))
 }
 
-fn write(path: &Path, mode: Mode, camera: &str, mixer: &str) -> Result<(), &'static str> {
+pub(super) fn write_json(path: &Path, json: &serde_json::Value) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let mut out = options.write(true).create_new(true).open(path)?;
+    out.write_all(json.to_string().as_bytes())?;
+    out.sync_all()
+}
+
+fn write(path: &Path, mode: Mode, camera: &str, mixer: &str) -> Result<(), &'static str> {
     let json = serde_json::json!({"version":1,"mode":mode.name(),"camera":camera,"mixer":mixer});
-    let mut out = options
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|_| "Choose a new venue filename in a writable folder.")?;
-    out.write_all(json.to_string().as_bytes())
-        .and_then(|()| out.sync_all())
-        .map_err(|_| "Could not finish saving the venue.")
+    write_json(path, &json)
+        .map_err(|_| "Could not save. Choose a new venue filename in a writable folder.")
 }
 
 impl Camera {

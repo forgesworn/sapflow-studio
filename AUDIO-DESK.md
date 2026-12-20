@@ -30,6 +30,15 @@ During **STARTING**, the independent recorder keeps the meters and headphones ru
 4. Reopen **Programme mix…** to monitor the applied mix. Check the physical connection and use the headphone steps above. **Stop monitor** silences only the headphones. Apply any changes before starting a take. A mix change stops monitoring and resets the soundcheck. The mix locks for the take. A new preview starts with the first pair or a single mono input, with extra inputs, pre-roll and monitoring off.
 5. Run **Rehearse stream…** and listen to the result before going live. If a local video error appears, check the WAV and stream indicators separately. Sound can continue even after the local picture stops. Use **Stop recording…** when the performance ends.
 
+## Recall a checked programme mix
+
+In camera setup, **Save venue…** remembers the mode and the two device names. **Open venue…** selects those inputs for you to check. It leaves preview closed.
+
+1. Start preview on the actual camera and mixer. Apply and check the mix. Reopen **Programme mix… → Save applied mix…** and choose a new filename such as `show.mix.json`. The separate file records device names, input count, sample rate, channel numbers, audience level and private pre-roll duration. It contains no sound, stream settings, folders or headphone choice.
+2. At the next visit, start preview with the same devices. Choose **Programme mix… → Load mix…**. This replaces your draft only. Duplicate or missing devices, a different input count or a different sample rate prevent recall. The test pattern cannot load or save hardware mixes.
+3. Read **Check draft** against the physical patch. Check each side, the audience channel and gain sent to viewers, the dry channels and the private pre-roll duration. Device names cannot verify the wiring. **Cancel** keeps the current mix and any buffered sound.
+4. To change the mix, tick the review boxes and choose **Apply mix**. Applying stops monitoring and clears any previous private pre-roll. If you enabled pre-roll, the new preview starts buffering now. Check levels, reselect headphones if needed and rehearse again.
+
 ## Prepare a programme card
 
 1. From camera preview, choose **Programme cards…**, select A, B or C and enter a headline and optional second line. Select a colour and choose **Prepare preview**. Check the spelling and layout. Editing any text or colour requires a new preview.
