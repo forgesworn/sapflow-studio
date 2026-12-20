@@ -153,6 +153,10 @@ enum {
     SFOverlapMs = (SFOverlap + 24) / 48,
     SFOpeningAnchorLimitMs = 750,
     SFMaxAudioBlockBytes = 384000,
+    // Two seconds or 1,024 callbacks can arrive together from SFMovie.
+    // Allow live input behind that burst, bounding payload and objects.
+    SFMaxQueuedAudioFrames = 3 * 48000,
+    SFMaxQueuedAudioBlocks = 1536,
     // Matches studio-stream's Ordered::push limit ((1 << 20) - 5).
     SFMaxVideoPacketBytes = (1024 * 1024) - 5,
     SFMaxConfigBytes = 65536
@@ -169,6 +173,9 @@ enum {
    videoState:(uint64_t)videoState;
 - (void)failVideoForState:(uint64_t)expected;
 - (void)drainQueueForTest;
+- (void)pauseQueueForTest:(BOOL)paused;
+- (unsigned int)queuedAudioFramesForTest;
+- (int64_t)acceptedAudioFramesForTest;
 - (unsigned int)inFlightForTest;
 - (BOOL)hasAudioConverterForTest;
 - (BOOL)hasOwnerForTest;
@@ -187,6 +194,7 @@ enum {
     void *_videoCtx;
     dispatch_queue_t _queue;
     dispatch_semaphore_t _videoSlots, _audioSlots;
+    atomic_uint _queuedAudioFrames;
     // Even values are active video generations; odd values mark an interrupted GOP.
     atomic_uint_fast64_t _videoState;
     CMTime _retryVideo;
@@ -234,6 +242,7 @@ enum {
     _videoOps = videoOps ? videoOps : &SFDefaultVideoOps;
     _videoCtx = videoCtx;
     atomic_init(&_videoState, 0);
+    atomic_init(&_queuedAudioFrames, 0);
     atomic_init(&_failed, false);
     atomic_init(&_finishing, false);
     atomic_init(&_finished, false);
@@ -242,10 +251,9 @@ enum {
     _retryVideo = kCMTimeInvalid;
     _lastVideoInputPts = kCMTimeInvalid;
     _queue = dispatch_queue_create("studio.stream", DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL);
-    // Delayed camera startup can release two seconds of PCM in a burst.
-    // Neither those blocks nor a full queue of pictures consume each other's slots.
+    // A full video queue cannot consume the PCM budget.
     _videoSlots = dispatch_semaphore_create(16);
-    _audioSlots = dispatch_semaphore_create(128);
+    _audioSlots = dispatch_semaphore_create(SFMaxQueuedAudioBlocks);
     if (!_queue || !_videoSlots || !_audioSlots)
         return nil;
     return self;
@@ -706,6 +714,23 @@ enum {
     [self offer:sample audio:audio origin:origin videoState:atomic_load(&_videoState)];
 }
 
+// Keep both reservations until the worker releases the actual buffer. Use
+// its byte length so invalid sample counts cannot evade the memory limit.
+- (unsigned int)reserveAudio:(CMSampleBufferRef)sample {
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+    size_t bytes = block ? CMBlockBufferGetDataLength(block) : 0;
+    if (!bytes || bytes > SFMaxAudioBlockBytes || bytes % 8 ||
+        dispatch_semaphore_wait(_audioSlots, DISPATCH_TIME_NOW))
+        return 0;
+    unsigned int frames = (unsigned int)(bytes / 8);
+    if (atomic_fetch_add(&_queuedAudioFrames, frames) > SFMaxQueuedAudioFrames - frames) {
+        atomic_fetch_sub(&_queuedAudioFrames, frames);
+        dispatch_semaphore_signal(_audioSlots);
+        return 0;
+    }
+    return frames;
+}
+
 - (void)offer:(CMSampleBufferRef)sample
         audio:(BOOL)audio
        origin:(CMTime)origin
@@ -715,7 +740,8 @@ enum {
     if (!audio && ((videoState & 1) || videoState != atomic_load(&_videoState)))
         return;
     dispatch_semaphore_t slots = audio ? _audioSlots : _videoSlots;
-    if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
+    unsigned int reserved = audio ? [self reserveAudio:sample] : 0;
+    if (audio ? !reserved : dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
         if (!audio) {
             [self failVideoForState:videoState];
             return;
@@ -741,6 +767,8 @@ enum {
         if (self->_owner && self->_sink->requestKeyframe(self->_owner))
             atomic_store(&self->_keyframe, true);
         CFRelease(sample);
+        if (reserved)
+            atomic_fetch_sub(&self->_queuedAudioFrames, reserved);
         dispatch_semaphore_signal(slots);
     });
 }
@@ -784,6 +812,21 @@ enum {
 
 - (void)drainQueueForTest {
     dispatch_sync(_queue, ^{});
+}
+
+- (void)pauseQueueForTest:(BOOL)paused {
+    if (paused)
+        dispatch_suspend(_queue);
+    else
+        dispatch_resume(_queue);
+}
+
+- (unsigned int)queuedAudioFramesForTest {
+    return atomic_load(&_queuedAudioFrames);
+}
+
+- (int64_t)acceptedAudioFramesForTest {
+    return _inputFrames;
 }
 
 - (unsigned int)inFlightForTest {
@@ -1412,8 +1455,62 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
     }
 }
 
+// The first encoded picture can release two seconds of audio to a private
+// rehearsal while the AAC worker is still opening. Suspend that worker so
+// this test never depends on the scheduler winning a race with the producer.
+static BOOL testAudioBurst(UInt32 frames, UInt32 blocks, BOOL overflow) {
+    SFTestSinkState *sink = [SFTestSinkState new];
+    SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                               sink:&SFTestSink videoOps:&SFFakeVideoOps
+                                           videoCtx:NULL];
+    relay.hasAudio = YES;
+    [relay pauseQueueForTest:YES];
+    BOOL ok = YES;
+    for (int i = 0; ok && i < 16; ++i) {
+        CMSampleBufferRef picture = makeTestH264Sample(CMTimeMake(i, 30), !i, 48);
+        if (picture) {
+            [relay offer:picture audio:NO origin:kCMTimeZero];
+            CFRelease(picture);
+        } else {
+            ok = NO;
+        }
+    }
+    for (UInt32 i = 0; ok && i < blocks; ++i) {
+        UInt32 at = i * frames / blocks, count = (i + 1) * frames / blocks - at;
+        CMSampleBufferRef sample = makeTestAudioSample(48000, 2, count, CMTimeMake(at, 48000));
+        if (sample) {
+            [relay offer:sample audio:YES origin:kCMTimeZero];
+            CFRelease(sample);
+        } else {
+            ok = NO;
+        }
+    }
+    ok = ok && (overflow || relay.queuedAudioFramesForTest == frames);
+    [relay pauseQueueForTest:NO];
+    [relay finish:YES];
+    [relay drainQueueForTest];
+    if (!ok || relay.queuedAudioFramesForTest || sink.endCount != 1 ||
+        sink.sawOfferAfterEnd || relay.hasOwnerForTest ||
+        relay.hasAudioConverterForTest || relay.hasDanglingSourceForTest)
+        return NO;
+    if (overflow)
+        return !sink.endComplete && !sink.audioCount;
+    int64_t end = relay.lastEmittedAudioEndForTest;
+    return sink.endComplete && relay.acceptedAudioFramesForTest == frames &&
+           sink.videoCount == 16 && sink.firstAudioMs == 0 &&
+           sink.audioMonotonic && sink.audioStepsValid && end >= frames && end - frames < 1024;
+}
+
 int sf_relay_aac_and_ownership_selftest(void) {
     @autoreleasepool {
+        if (!testAudioBurst(96000, 750, NO) || !testAudioBurst(96000, 375, NO) ||
+            !testAudioBurst(96000, 1024, NO))
+            return 17;
+        // Bound retained payload and callback objects independently.
+        if (!testAudioBurst(144000, 1536, NO) || !testAudioBurst(144000, 3, NO) ||
+            !testAudioBurst(144001, 4, YES) ||
+            !testAudioBurst(1536, 1536, NO) || !testAudioBurst(1537, 1537, YES))
+            return 18;
         // Subtest A: Real SFPulse PCM through CoreAudio AAC-LC, priming and tail flush.
         {
             SFTestSinkState *sink = [[SFTestSinkState alloc] init];
