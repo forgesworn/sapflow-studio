@@ -43,6 +43,14 @@ pub(super) struct Cards {
 }
 
 impl Cards {
+    pub(super) fn has_work(&self) -> bool {
+        self.job.is_some()
+            || self
+                .slots
+                .iter()
+                .any(|s| s.prepared.is_some() || s.draft != Draft::default())
+    }
+
     pub(super) fn demo(&mut self) {
         self.open = true;
         self.slots[0].draft = Draft {

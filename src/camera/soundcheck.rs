@@ -68,11 +68,6 @@ fn review_warning(
             "Check WAV timing",
             "Listen for gaps and check sync against the picture before using this take.",
         )
-    } else if mix.raw_clips.contains(&true) {
-        (
-            "Input clipped before mixing",
-            "Check the individual channel gains and listen for distortion.",
-        )
     } else if mix.audience_error {
         (
             "Check audience mic",
@@ -83,15 +78,20 @@ fn review_warning(
             "Check for DC offset",
             "Listen to the WAV and check the cable and interface.",
         )
+    } else if mix::files_failed(mix) {
+        (
+            "Check local files",
+            "Check the dry channels and pre-roll in the take folder.",
+        )
+    } else if mix.raw_clips.contains(&true) {
+        (
+            "Input clipped before mixing",
+            "Check the individual channel gains and listen for distortion.",
+        )
     } else if clips > 0 || check.peaks.into_iter().any(|level| level >= 32768) {
         (
             "Check for clipping",
             "Listen to the loudest passages for distortion.",
-        )
-    } else if mix::failed(mix) {
-        (
-            "Check local files",
-            "Check the dry channels and pre-roll in the take folder.",
         )
     } else {
         return None;
@@ -101,6 +101,16 @@ fn review_warning(
         detail,
         colour: GOLD,
     })
+}
+
+fn current_signal_fault(check: Soundcheck, format: Option<Format>) -> bool {
+    check.dc_offset()
+        || format.is_some_and(|f| {
+            matches!(
+                check.signal(f),
+                Signal::Quiet | Signal::LeftOnly | Signal::RightOnly | Signal::Cancelling
+            )
+        })
 }
 
 fn rehearsal_picture_ok(status: Status) -> bool {
@@ -142,7 +152,7 @@ fn assess(
         } else if l.max(r) >= 32768
             // A held clip stays visible by the meter. Give later signal
             // loss or cancellation priority in the live advice.
-            && !(take && matches!(signal, Quiet | LeftOnly | RightOnly | Cancelling))
+            && !(take && current_signal_fault(check, Some(format)))
         {
             let side = match (l >= 32768, r >= 32768, format.channels) {
                 (_, _, 1) => "Mono input clipped",
@@ -375,13 +385,25 @@ impl Camera {
         )
     }
 
+    pub(super) fn main_failed(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            let drive = session.drive();
+            drive.failed
+                || drive.overflow
+                || matches!(session.master_status(), Some(MasterStatus::Failed(_)))
+        })
+    }
+
+    pub(super) fn main_running(&self) -> bool {
+        self.session.as_ref().and_then(Session::master_status) == Some(MasterStatus::Writing)
+            && !self.main_failed()
+            && self.health.wav_running()
+    }
+
     pub(super) fn mix(&self) -> Advice {
         let s = self.status;
         let take = self.has_take();
-        if matches!(
-            self.session.as_ref().and_then(Session::master_status),
-            Some(MasterStatus::Failed(_))
-        ) {
+        if self.main_failed() {
             return Advice {
                 title: "Main WAV incomplete",
                 detail: if let Some(b) = self.session.as_ref().and_then(Session::backup)
@@ -404,9 +426,7 @@ impl Camera {
             return Advice {
                 title: match self.session.as_ref().and_then(Session::master_status) {
                     Some(MasterStatus::Saved(_)) => "WAV saved",
-                    Some(MasterStatus::Writing) if self.health.wav_running() => {
-                        "WAV recording continues"
-                    }
+                    Some(MasterStatus::Writing) if self.main_running() => "WAV recording continues",
                     _ => "Local video incomplete",
                 },
                 detail: issue,
@@ -419,11 +439,6 @@ impl Camera {
                 detail: "Check the input and any saved files before using this take.",
                 colour: GOLD,
             };
-        }
-        if (s.finished() || !self.health.stalled() && self.programme().raw_clips.contains(&true))
-            && let Some(advice) = self.audio_review()
-        {
-            return advice;
         }
         if s.finished() && self.health.alerts.waiting {
             return Advice {
@@ -438,6 +453,11 @@ impl Camera {
                 detail: "Listen to the WAV at the marked times before using this take.",
                 colour: GOLD,
             };
+        }
+        if s.finished()
+            && let Some(advice) = self.audio_review()
+        {
+            return advice;
         }
         if s.finished() && s.has_audio() && s.clips == 0 {
             return Advice {
@@ -471,7 +491,7 @@ impl Camera {
                 colour: GOLD,
             };
         }
-        assess(
+        let current = assess(
             s.soundcheck,
             s.audio_format(),
             !s.finished() && self.health.stalled(),
@@ -480,7 +500,18 @@ impl Camera {
             programme
                 .mix
                 .is_some_and(|mix| matches!(mix.route, ChannelRoute::Mono(_))),
-        )
+        );
+        // Input clips latch for the whole take. Keep them by the meters,
+        // without replacing current dropouts, DC or mono cancellation.
+        if !s.finished()
+            && !self.health.stalled()
+            && !current_signal_fault(s.soundcheck, s.audio_format())
+            && mix::failed(programme)
+            && let Some(warning) = self.audio_review()
+        {
+            return warning;
+        }
+        current
     }
 
     pub(super) fn rehearsed(&self) -> bool {
@@ -501,6 +532,10 @@ impl Camera {
         let drive = session.drive();
         let wav = if drive.failed || drive.overflow {
             ("Incomplete", GOLD)
+        } else if session.master_status() == Some(MasterStatus::Writing)
+            && drive.low_seconds.is_some()
+        {
+            ("Low space", GOLD)
         } else {
             self.health
                 .wav_state(session.master_status(), self.status.has_audio())
@@ -691,7 +726,12 @@ mod tests {
             review_warning(check, 0, mix, good, drive).unwrap().title,
             "Input clipped before mixing"
         );
-        mix.raw_clips[2] = false;
+        mix.audience_error = true;
+        assert_eq!(
+            review_warning(check, 0, mix, good, drive).unwrap().title,
+            "Check audience mic"
+        );
+        mix.audience_error = false;
         check
             .observe(
                 Format {

@@ -6,6 +6,8 @@
 | **Video & stream…** | Use **Programme mix…** to choose what goes to the movie, stream and WAV. Add dry channels, a room mic, monitoring and a separate private pre-roll WAV. |
 | **Test tone** | Generated stereo for checking levels, routing, pre-roll and saving. It leaves the microphone and speakers closed. |
 
+On the video desk, **Keep preview** keeps the camera and buffered music active. Changing inputs clears private pre-roll. Prepared cards remain on that camera desk until you leave it. Applying a new programme mix also clears pre-roll, so check that you have saved the passages you need first.
+
 Both desks offer **Back up WAV…** on another volume. Studio starts a new WAV part every 30 minutes. Check the actual mixer, drives and headphones before the show.
 
 ## Set up the independent recorder
@@ -14,7 +16,7 @@ Both desks offer **Back up WAV…** on another volume. Studio starts a new WAV p
 2. Choose either pre-roll or extra channels. Both start off.
    - **Pre-roll** keeps up to 15, 30 or 60 seconds of the selected mix in memory. Recording includes the displayed lead-in on both WAVs, potentially including talk while choosing the folder. Turn it **Off** to clear it. Changing the main channels clears the buffer and starts it again if enabled.
    - **Dry tracks & audience…** lets you choose up to four separate mono WAVs from the same device. For crowd sound, choose an **Audience mic** outside the main channels and set its level from −30 to −6 dB relative to the main input. Studio adds it to the main mix and its backup, scaling both contributions for headroom. To save the mic separately, select it in a dry slot too.
-3. For extra channels, confirm and choose **Apply channels**. This clears pre-roll and stops monitoring. Check the channel levels. **Main only** removes the extras. Changing the main routing also resets them.
+3. To cancel a change and keep the input running, choose **Keep pre-roll** or **Keep channels**. For extra channels, confirm and choose **Apply channels**. This clears pre-roll and stops monitoring. Check the channel levels. **Main only** removes the extras. Changing the main routing also resets them.
 4. For headphones, turn down the hardware volume. Choose **Find headphones…**, select the output and confirm it feeds only headphones. Choose **Start monitoring at 3%** and adjust up to 25%. Device names cannot prove the physical wiring. Speakers can cause feedback.
 5. Choose **Back up WAV…** if wanted, then **Record WAV…** and the main folder. Press **M** for cues. Use **Stop monitor** to silence headphones independently. Choose **Stop WAV… → Stop and save** and wait for all files.
 

@@ -750,12 +750,12 @@ impl Studio {
                     if self
                         .camera
                         .as_ref()
-                        .is_some_and(camera::Camera::has_preroll)
+                        .is_some_and(camera::Camera::has_preview_work)
                     {
                         if self.dirty || self.log_dirty {
-                            "Buffered private pre-roll and unsaved scene edits or cues will be lost. Cancel to keep them."
+                            "Preview mix changes, private pre-roll, local programme cards and unsaved scenes or cues will be lost. Cancel to keep them."
                         } else {
-                            "Buffered private pre-roll will be lost. Cancel to keep the preview open."
+                            "Any preview mix changes, private pre-roll and local programme cards will be lost. Cancel to keep the preview open."
                         }
                     } else {
                         "Unsaved scene edits or cues will be lost. Cancel to save your show and export the cue log."
@@ -826,6 +826,17 @@ impl Studio {
                     self.notice = "Log cleared.".into();
                 }
                 Dialog::Exit => {
+                    // Revalidate at acceptance. An older exit prompt must
+                    // never tear down an active take or a recovery job.
+                    if self.camera.as_ref().is_some_and(camera::Camera::busy)
+                        || self.audio.armed()
+                        || self.audio.recovering()
+                        || self.repair.busy()
+                    {
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                        ctx.request_repaint();
+                        return;
+                    }
                     self.closing = true;
                     self.camera = None;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -884,30 +895,23 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         if self.camera.is_some() {
             let close = ctx.input(|i| i.viewport().close_requested());
-            let leave = self.camera.as_mut().unwrap().update(ctx);
-            let (busy, has_preroll) = {
-                let camera = self.camera.as_ref().unwrap();
-                (camera.busy(), camera.has_preroll())
-            };
-            if leave && self.dialog.is_none() {
-                self.camera = None;
-                if close && !self.closing && (self.dirty || self.log_dirty) {
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                    self.dialog = Some(Dialog::Exit);
-                }
-                ctx.request_repaint();
-                return;
-            }
+            let camera = self.camera.as_mut().unwrap();
             if close
                 && !self.closing
                 && (self.dialog.is_some()
-                    || (!busy && (self.dirty || self.log_dirty || has_preroll)))
+                    || !camera.busy()
+                        && (self.dirty || self.log_dirty || camera.has_preview_work()))
             {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 if self.dialog.is_none() {
                     self.dialog = Some(Dialog::Exit);
                 }
                 ctx.request_repaint();
+            }
+            if camera.show(ctx, self.dialog.is_some()) {
+                self.camera = None;
+                ctx.request_repaint();
+                return;
             }
             if self.dialog.is_some() {
                 self.modal(ctx);
@@ -920,14 +924,14 @@ impl eframe::App for Studio {
             return;
         }
         let close = ctx.input(|i| i.viewport().close_requested());
-        let audio_preroll = matches!(self.dialog, Some(Dialog::Audio))
-            && self
-                .audio
-                .session
-                .as_ref()
-                .is_some_and(|s| !s.armed() && s.status().preroll_frames > 0);
+        let audio_preroll =
+            matches!(self.dialog, Some(Dialog::Audio)) && self.audio.protected_check();
         if (self.repair.busy() || audio_preroll) && close {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if audio_preroll {
+                self.audio.guard_close();
+                ctx.request_repaint();
+            }
         } else if close
             && !self.closing
             && (self.dirty || self.log_dirty || self.audio.armed() || self.audio.recovering())
@@ -1250,6 +1254,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
             let _ = step(&mut app, RawInput::default());
         }
+
+        let _ = click(&mut app, "Back to desk");
+        let _ = click(&mut app, "Keep preview");
+        assert!(app.camera.as_ref().unwrap().has_preroll());
+        assert!(app.camera.as_ref().unwrap().has_prepared_cards());
 
         // Requesting close opens Dialog::Exit without dropping the camera first.
         let out = step(&mut app, close_input());

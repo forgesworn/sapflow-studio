@@ -165,12 +165,10 @@ impl Camera {
             ("Off", DIM)
         } else if !self.status.finished() && self.health.stalled() {
             ("Stalled", GOLD)
-        } else if session.mix_status().raw_clips.contains(&true) {
-            ("Clipped", GOLD)
-        } else if self.status.soundcheck.dc_offset() {
-            ("DC offset", GOLD)
         } else if self.status.finished() {
             ("Ended", DIM)
+        } else if self.status.soundcheck.dc_offset() {
+            ("DC offset", GOLD)
         } else if self
             .health
             .alerts
@@ -179,6 +177,8 @@ impl Camera {
             || self.health.alerts.waiting
         {
             ("Quiet", GOLD)
+        } else if session.mix_status().raw_clips.contains(&true) {
+            ("Clipped", GOLD)
         } else if self.status.soundcheck.frames == 0 {
             ("Checking", DIM)
         } else {
@@ -188,6 +188,7 @@ impl Camera {
             None => ("Off", DIM),
             Some(b) if b.failed() || (self.status.finished() && !b.saved()) => ("Failed", GOLD),
             Some(b) if b.saved() => ("Saved", TEAL),
+            Some(b) if b.drive.low_seconds.is_some() => ("Low space", GOLD),
             Some(b) if b.drive.slow() => ("Slow", GOLD),
             Some(b) if b.frames == 0 => ("Starting", DIM),
             Some(_) => ("Writing", TEAL),

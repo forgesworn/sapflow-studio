@@ -68,7 +68,10 @@ impl Report {
     }
 
     fn usable(&self, wavs: MainWavs) -> bool {
-        wavs.check(self.main).is_ok_and(|c| !c.low()) && !matches!(self.backup, Some(Err(_)))
+        wavs.check(self.main).is_ok_and(|c| !c.low())
+            && self
+                .backup
+                .is_none_or(|probe| probe.is_ok_and(|c| !c.low()))
     }
 }
 
@@ -117,10 +120,17 @@ impl Gig {
     }
 
     fn can_start(&self) -> bool {
-        self.report.as_ref().is_some_and(|r| {
-            r.usable(self.main_wavs)
-                && (self.checked_backup.is_none() || matches!(r.backup, Some(Ok(_))))
-        })
+        !self.needs_refresh()
+            && self.report.as_ref().is_some_and(|r| {
+                r.usable(self.main_wavs)
+                    && (self.checked_backup.is_none() || matches!(r.backup, Some(Ok(_))))
+            })
+    }
+
+    fn needs_refresh(&self) -> bool {
+        self.report
+            .as_ref()
+            .is_some_and(|r| r.started.elapsed() >= DRIVE_FRESH)
     }
 
     fn verify_volumes(&mut self, backup: Option<&BackupFolder>) -> bool {
@@ -179,10 +189,7 @@ impl Gig {
             self.run(backup.folder.as_ref(), format);
         }
         if let Some(path) = &self.folder {
-            let stale = self
-                .report
-                .as_ref()
-                .is_some_and(|r| r.started.elapsed() >= DRIVE_FRESH);
+            let stale = self.needs_refresh();
             let status = |result| drive_status(result, self.pending.is_some(), stale);
             let (colour, text) = status(self.report.as_ref().map(|r| self.main_wavs.check(r.main)));
             line(ui, "Main", colour, &text);
@@ -241,6 +248,7 @@ enum Action {
     Close,
     Setup,
     Back,
+    Recheck,
     Rehearse,
     Send,
 }
@@ -315,6 +323,7 @@ fn reconcile_setup_inputs<T>(
 
 impl Camera {
     /// True when an unrecorded preview currently holds private pre-roll in memory.
+    #[cfg(test)]
     pub fn has_preroll(&self) -> bool {
         !self.has_take() && !self.status.finished() && self.programme().preroll_frames > 0
     }
@@ -457,20 +466,32 @@ impl Camera {
                             action = Action::Close;
                         }
                     }
+                    // Keep rechecking away from the Send button. A double click
+                    // on a fast drive must never put the rehearsal on air.
+                    if gig.needs_refresh() && ui.button("Recheck first").clicked() {
+                        action = Action::Recheck;
+                    }
                 });
             });
         if modal.should_close() || self.status.finished() {
             action = Action::Close;
         }
-        if matches!(action, Action::Rehearse | Action::Send)
-            && !gig.verify_volumes(self.backup.folder.as_ref())
-        {
-            // A different volume may have appeared under either path.
-            // Require a fresh choice before writing to that location.
-            action = Action::Stay;
+        if matches!(action, Action::Rehearse | Action::Send) {
+            if gig.needs_refresh() {
+                // The result expired between painting and pressing Start.
+                action = Action::Recheck;
+            } else if !gig.verify_volumes(self.backup.folder.as_ref()) {
+                // A different volume may have appeared under either path.
+                // Require a fresh choice before writing to that location.
+                action = Action::Stay;
+            }
         }
         match action {
             Action::Stay => self.gig = Some(gig),
+            Action::Recheck => {
+                gig.run(self.backup.folder.as_ref(), self.status.audio_format());
+                self.gig = Some(gig);
+            }
             Action::Close => self.cancel_server(ctx),
             Action::Setup => {
                 self.server = Some(ServerForm {
@@ -661,6 +682,23 @@ mod tests {
             },
             preroll: studio_audio::PreRoll::Seconds60,
         }
+    }
+
+    #[test]
+    fn low_backup_requires_a_drive_change_or_explicit_single_drive_choice() {
+        let mut report = Report::check(&std::env::temp_dir(), None, Some(FORMAT));
+        let mut main = report.main.unwrap();
+        main.wav_seconds = Some(7200);
+        report.main = Ok(main);
+        let mut backup = main;
+        backup.wav_seconds = Some(900);
+        report.backup = Some(Ok(backup));
+        assert!(!report.usable(MainWavs::default()));
+        backup.wav_seconds = Some(901);
+        report.backup = Some(Ok(backup));
+        assert!(report.usable(MainWavs::default()));
+        report.backup = None;
+        assert!(report.usable(MainWavs::default()));
     }
 
     #[test]
@@ -902,6 +940,16 @@ mod tests {
         assert!(!desk.gig.as_ref().unwrap().can_start());
         click(&ctx, &mut desk, "Remove");
         wait(&ctx, &mut desk, |d| d.gig.as_ref().unwrap().can_start());
+        // Expiry keeps the start control in place. Rechecking is separate
+        // and must not start a take when the probe returns.
+        let gig = desk.gig.as_mut().unwrap();
+        gig.report.as_mut().unwrap().started = Instant::now() - DRIVE_FRESH;
+        assert!(!gig.can_start());
+        click(&ctx, &mut desk, "Rehearse privately");
+        assert!(!desk.has_take() && desk.gig.as_ref().unwrap().needs_refresh());
+        click(&ctx, &mut desk, "Recheck first");
+        wait(&ctx, &mut desk, |d| d.gig.as_ref().unwrap().can_start());
+        assert!(!desk.has_take());
         click(&ctx, &mut desk, "Stream setup…");
         assert!(desk.gig.is_none());
         let form = desk.server.as_mut().unwrap();
@@ -935,6 +983,13 @@ mod tests {
                 "{label} missing in {labels:?}"
             );
         }
+        let gig = desk.gig.as_mut().unwrap();
+        gig.report.as_mut().unwrap().started = Instant::now() - DRIVE_FRESH;
+        assert!(!gig.can_start());
+        click(&ctx, &mut desk, "Recheck first");
+        wait(&ctx, &mut desk, |d| d.gig.as_ref().unwrap().can_start());
+        assert!(!desk.has_take() && desk.server.is_some());
+        assert!(desk.session.as_ref().unwrap().stream_status().is_none());
         click(&ctx, &mut desk, "Back");
         assert!(desk.gig.is_none() && desk.server.is_some());
         click(&ctx, &mut desk, "Review gig check");

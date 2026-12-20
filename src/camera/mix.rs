@@ -11,16 +11,17 @@ pub(super) struct Panel {
     draft: Option<Mix>,
     confirmed: bool,
     private: bool,
+    discard: bool,
     message: Option<&'static str>,
     phones: crate::headphones::Panel,
 }
 
 pub(super) fn failed(s: MixStatus) -> bool {
-    s.tracks.failed > 0
-        || s.tracks.report_failed
-        || s.preroll_saved == Some(false)
-        || s.audience_error
-        || s.raw_clips.contains(&true)
+    files_failed(s) || s.audience_error || s.raw_clips.contains(&true)
+}
+
+pub(super) fn files_failed(s: MixStatus) -> bool {
+    s.tracks.failed > 0 || s.tracks.report_failed || s.preroll_saved == Some(false)
 }
 
 pub(super) fn clipped_inputs(mix: Mix, clips: [bool; 3]) -> Vec<u16> {
@@ -293,6 +294,7 @@ impl Panel {
         self.phones.clear_consent();
         self.confirmed = false;
         self.private = false;
+        self.discard = false;
         self.message = None;
     }
 
@@ -317,7 +319,16 @@ impl Panel {
                 "{} inputs · {} Hz · selection locks when recording starts",
                 status.input_channels, status.rate
             ));
-            let footer = if status.mix == Some(mix) { 166. } else { 238. };
+            // A frame can arrive between painting and Apply. Require consent
+            // whenever pre-roll is enabled, even before the first frame.
+            let buffered = status.mix.is_some_and(|m| m.preroll.enabled());
+            let footer = if status.mix == Some(mix) {
+                166.
+            } else if buffered {
+                270.
+            } else {
+                238.
+            };
             ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - footer).max(130.))
                 .auto_shrink([false, true])
@@ -331,6 +342,12 @@ impl Panel {
             if let Some(reason) = self.message.or(valid.err()) {
                 ui.colored_label(GOLD, reason);
             } else if changed {
+                if buffered {
+                    ui.checkbox(
+                        &mut self.discard,
+                        "Discard buffered pre-roll when applying this mix.",
+                    );
+                }
                 if mix.tracks.active() {
                     ui.checkbox(
                         &mut self.confirmed,
@@ -346,7 +363,8 @@ impl Panel {
                     ui.checkbox(&mut self.private, label);
                 }
             }
-            let consent = (!mix.tracks.active() || self.confirmed)
+            let consent = (!buffered || self.discard)
+                && (!mix.tracks.active() || self.confirmed)
                 && (!mix.preroll.enabled() || self.private);
             ui.horizontal(|ui| {
                 apply = primary(ui, "Apply mix", changed && valid.is_ok() && consent).clicked();
@@ -395,10 +413,11 @@ mod tests {
             draft: Some(Mix::new(2).unwrap()),
             confirmed: true,
             private: true,
+            discard: true,
             ..Default::default()
         };
         panel.lock_for_take();
-        assert!(!panel.open() && !panel.confirmed && !panel.private);
+        assert!(!panel.open() && !panel.confirmed && !panel.private && !panel.discard);
     }
 
     #[test]

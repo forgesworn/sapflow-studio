@@ -18,7 +18,17 @@ pub(super) struct Audio {
     last_backup: Option<PathBuf>,
     banner: alerts::Banner,
     preroll: PreRoll,
+    pending: Option<Change>,
     notice: Option<&'static str>,
+}
+
+/// Keep the current check running until the operator accepts the loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Input,
+    Route(ChannelRoute),
+    PreRoll(PreRoll),
+    Close,
 }
 
 pub(super) fn loudness(m: studio_audio::Measurements) -> String {
@@ -213,18 +223,11 @@ fn adjacent_pairs(input_channels: u16) -> Vec<(u16, u16)> {
     pairs
 }
 
-fn routing_controls(
-    ui: &mut Ui,
-    check: &mut Session,
-    status: &Status,
-    notice: &mut Option<&'static str>,
-) {
-    let Some(route) = status.route else {
-        return;
-    };
+fn routing_controls(ui: &mut Ui, status: &Status, editable: bool) -> Option<ChannelRoute> {
+    let route = status.route?;
     let total = status.input_channels;
     if total < 2 {
-        return;
+        return None;
     }
     ui.add_space(4.);
     ui.horizontal(|ui| {
@@ -238,7 +241,6 @@ fn routing_controls(
         ChannelRoute::Pair { left, right } => (left, Some(right)),
     };
     let mut next = route;
-    let editable = !check.stopping() && !status.done;
     ui.add_enabled_ui(editable, |ui| {
         ui.horizontal(|ui| {
             if total > 2 {
@@ -291,12 +293,7 @@ fn routing_controls(
                 });
         });
     });
-    if next != route {
-        match check.set_route(next) {
-            Ok(()) => *notice = None,
-            Err(e) => *notice = Some(e),
-        }
-    }
+    (next != route).then_some(next)
 }
 
 fn signal(status: &Status) -> (&'static str, Color32) {
@@ -340,7 +337,15 @@ impl Audio {
         let Some(s) = self.session.as_ref().filter(|s| s.armed()) else {
             return false;
         };
-        let status = s.status();
+        Self::status_line(ui, &mut self.banner, &s.status(), s.stopping())
+    }
+
+    fn status_line(
+        ui: &mut Ui,
+        banner: &mut alerts::Banner,
+        status: &Status,
+        stopping: bool,
+    ) -> bool {
         let stalled = status
             .last_frame
             .is_some_and(|t| t.elapsed() > Duration::from_secs(1));
@@ -351,15 +356,8 @@ impl Audio {
                 ui.label("Main WAV");
             }
             ui.separator();
-            backup::show(ui, b, s.stopping());
+            backup::show(ui, b, stopping);
             ui.separator();
-        }
-        if !status.done && status.drive.overflow && alerts::drive(ui, status.drive) {
-            return true;
-        }
-        if s.stopping() {
-            ui.label("Saving audio. Keep the drives connected.");
-            return true;
         }
         if status.track_status.failed > 0 {
             ui.colored_label(GOLD, "Dry track incomplete");
@@ -367,13 +365,133 @@ impl Audio {
         if status.audience_error {
             ui.colored_label(GOLD, "Check audience mic");
         }
+        if !status.done && status.drive.overflow && alerts::drive(ui, status.drive) {
+            return true;
+        }
+        if stopping {
+            ui.label("Saving audio. Keep the drives connected.");
+            return true;
+        }
         if !status.done && !status.primary_failed && !stalled && alerts::drive(ui, status.drive) {
             return true;
         }
-        !status.done
-            && self
-                .banner
-                .show(ui, status.alerts, status.milliseconds(), stalled, false)
+        !status.done && banner.show(ui, status.alerts, status.milliseconds(), stalled, false)
+    }
+
+    pub(super) fn guard_close(&mut self) {
+        self.pending.get_or_insert(Change::Close);
+    }
+
+    pub(super) fn protected_check(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| !s.armed() && !s.stopping() && self.protect_check(&s.status()))
+    }
+
+    fn buffering(&self, status: &Status) -> bool {
+        // Include commands still on their way to the input thread.
+        self.session
+            .as_ref()
+            .is_some_and(|s| !s.armed() && !s.stopping())
+            && (self.preroll.enabled() || status.preroll.enabled() || status.preroll_frames > 0)
+    }
+
+    fn protect_check(&self, status: &Status) -> bool {
+        self.buffering(status) || status.tracks.active() || !self.channels.ready()
+    }
+
+    fn request_change(&mut self, change: Change, status: &Status) {
+        let confirm = match change {
+            Change::PreRoll(next) => {
+                self.buffering(status)
+                    && next.seconds() < self.preroll.seconds().max(status.preroll.seconds())
+            }
+            _ => self.protect_check(status),
+        };
+        if confirm {
+            self.pending = Some(change);
+        } else {
+            self.apply_change(change);
+        }
+    }
+
+    fn apply_change(&mut self, change: Change) {
+        let result = match change {
+            Change::Input | Change::Close => self.session.as_mut().map_or(Ok(()), Session::stop),
+            Change::Route(next) => self
+                .session
+                .as_mut()
+                .ok_or("Check levels before routing.")
+                .and_then(|s| s.set_route(next)),
+            Change::PreRoll(next) => self
+                .session
+                .as_mut()
+                .map_or(Ok(()), |s| s.set_preroll(next)),
+        };
+        self.notice = result.err();
+        if result.is_ok() {
+            match change {
+                Change::Input | Change::Close => {
+                    self.preroll = PreRoll::Off;
+                    self.headphones.reset();
+                    self.channels = tracks::Selection::default();
+                }
+                Change::Route(_) => self.headphones.reset(),
+                Change::PreRoll(next) => self.preroll = next,
+            }
+        }
+    }
+
+    /// True only after an explicit dismissal of the current check.
+    fn confirm_change(&mut self, ctx: &Context, change: Change) -> bool {
+        let mut accept = false;
+        let mut cancel = false;
+        self.headphones.clear_consent();
+        let response = Modal::new(Id::new("audio-change")).show(ctx, |ui| {
+            ui.set_width(412.);
+            let status = self.session.as_ref().map(Session::status).unwrap_or_default();
+            let buffering = self.buffering(&status);
+            let action = match change {
+                Change::Close => "Stop checking levels?".to_owned(),
+                Change::Input => "Change audio input?".to_owned(),
+                Change::Route(route) => format!("Switch to {}?", route.label()),
+                Change::PreRoll(PreRoll::Off) => "Turn off pre-roll?".to_owned(),
+                Change::PreRoll(next) => format!("Shorten pre-roll to {}?", next.label()),
+            };
+            ui.heading(action);
+            if buffering {
+                ui.colored_label(GOLD, format!("Pre-roll held in memory · {} · Nothing saved", clock(status.preroll_ms())));
+                ui.label(match change {
+                    Change::PreRoll(next) if next.enabled() => "Audio older than the new limit will be discarded.",
+                    Change::Route(_) => "This discards the buffered audio and starts fresh pre-roll on the new channels.",
+                    _ => "This discards the buffered audio. To save it, keep pre-roll and choose Record WAV.",
+                });
+            }
+            if status.tracks.active() || !self.channels.ready() {
+                ui.label("Dry track and audience mic choices will be cleared.");
+            }
+            if matches!(change, Change::Input | Change::Close | Change::Route(_)) {
+                ui.label("This also stops headphone monitoring.");
+            }
+            ui.horizontal(|ui| {
+                cancel = primary(ui, if buffering { "Keep pre-roll" } else { "Keep channels" }, true).clicked();
+                accept = ui.button(match change {
+                    Change::Close => "Discard and close check",
+                    Change::Input => "Discard and change input",
+                    Change::Route(_) => "Discard and switch channels",
+                    Change::PreRoll(PreRoll::Off) => "Discard and turn off",
+                    Change::PreRoll(_) => "Shorten pre-roll",
+                }).clicked();
+            });
+        });
+        if cancel || response.should_close() {
+            self.pending = None;
+        } else if accept {
+            self.pending = None;
+            self.apply_change(change);
+            return change == Change::Close && self.notice.is_none();
+        }
+        false
     }
 
     fn apply_devices(&mut self, mut devices: Vec<Source>) {
@@ -468,8 +586,16 @@ impl Audio {
         } else {
             ui.label(RichText::new("24-bit WAV · New file every 30 minutes").color(DIM));
         }
+        if let Some(check) = self.session.as_ref()
+            && let Some(route) = routing_controls(
+                ui,
+                status,
+                !check.stopping() && !status.done && self.channels.ready(),
+            )
+        {
+            self.request_change(Change::Route(route), status);
+        }
         if let Some(check) = self.session.as_mut() {
-            routing_controls(ui, check, status, &mut self.notice);
             self.channels.controls(ui, check, status, &mut self.notice);
             self.headphones.show(ui, check, status);
         }
@@ -499,13 +625,7 @@ impl Audio {
             });
         });
         if next_preroll != active_preroll {
-            self.preroll = next_preroll;
-            if let Some(check) = self.session.as_mut() {
-                match check.set_preroll(next_preroll) {
-                    Ok(()) => self.notice = None,
-                    Err(e) => self.notice = Some(e),
-                }
-            }
+            self.request_change(Change::PreRoll(next_preroll), status);
         }
         if status.tracks.active() {
             self.preroll = PreRoll::Off;
@@ -685,6 +805,7 @@ impl Studio {
         let armed = s.armed();
         self.audio.headphones.reset();
         self.audio.channels = tracks::Selection::default();
+        self.audio.pending = None;
         self.audio.session = None;
         self.audio.banner = alerts::Banner::default();
         if armed {
@@ -764,6 +885,14 @@ impl Studio {
     }
 
     pub(super) fn audio_dialog(&mut self, ctx: &Context) {
+        if let Some(change) = self.audio.pending {
+            if self.audio.confirm_change(ctx, change) {
+                self.audio.backup = Default::default();
+            } else {
+                self.dialog = Some(Dialog::Audio);
+            }
+            return;
+        }
         let mut dismiss = false;
         let mut arm = None;
         if self.audio.inputs.is_empty() {
@@ -787,7 +916,7 @@ impl Studio {
                 ui.colored_label(GOLD, "Apply or discard channel changes before recording.");
             }
             ui.horizontal(|ui| {
-                if let Some(check) = a.session.as_mut() {
+                if let Some(check) = a.session.as_ref() {
                     if primary(
                         ui,
                         "Record WAV…",
@@ -806,9 +935,7 @@ impl Studio {
                         .add_enabled(!check.stopping(), Button::new("Change input"))
                         .clicked()
                     {
-                        a.preroll = PreRoll::Off;
-                        a.notice = None;
-                        let _ = check.stop();
+                        a.request_change(Change::Input, &status);
                     }
                 } else {
                     if primary(ui, "Check levels", true).clicked() {
@@ -825,13 +952,14 @@ impl Studio {
                         a.load();
                     }
                 }
-                let cancel = if status.preroll_frames > 0 {
-                    "Discard pre-roll"
-                } else {
-                    "Cancel"
-                };
+                let protect = a.protect_check(&status);
+                let cancel = if protect { "Close check…" } else { "Cancel" };
                 if ui.button(cancel).clicked() {
-                    dismiss = true;
+                    if protect {
+                        a.guard_close();
+                    } else {
+                        dismiss = true;
+                    }
                 }
             });
             ui.separator();
@@ -875,21 +1003,12 @@ impl Studio {
                     self.dialog = Some(Dialog::Audio);
                 }
             }
-        } else if dismiss
-            || (response.should_close()
-                && !self
-                    .audio
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| !s.armed() && s.status().preroll_frames > 0))
-        {
-            self.audio.channels = tracks::Selection::default();
-            self.audio.headphones.reset();
-            self.audio.backup = Default::default();
-            self.audio.preroll = PreRoll::Off;
-            self.audio.notice = None;
-            if let Some(s) = &mut self.audio.session {
-                let _ = s.stop();
+        } else if dismiss || (response.should_close() && !self.audio.protected_check()) {
+            self.audio.apply_change(Change::Close);
+            if self.audio.notice.is_some() {
+                self.dialog = Some(Dialog::Audio);
+            } else {
+                self.audio.backup = Default::default();
             }
         } else {
             self.dialog = Some(Dialog::Audio);
@@ -902,15 +1021,265 @@ mod tests {
     use super::*;
     use eframe::App;
 
-    fn frame(ctx: &Context, app: &mut Studio, events: Vec<Event>) {
+    fn frame(ctx: &Context, app: &mut Studio, events: Vec<Event>) -> FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(930., 580.))),
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             app.update(ctx, &mut eframe::Frame::_new_kittest())
-        });
+        })
+    }
+
+    fn click(ctx: &Context, app: &mut Studio, label: &str) {
+        // The modal first measures its content, then moves into place.
+        frame(ctx, app, vec![]);
+        frame(ctx, app, vec![]);
+        let output = frame(ctx, app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                if text.galley.text() != label {
+                    return None;
+                }
+                let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(
+                    shape.clip_rect.contains_rect(bounds) && !text.galley.elided,
+                    "{label} clipped"
+                );
+                Some(bounds.center())
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        frame(ctx, app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn simultaneous_warnings_keep_both_drives_and_channel_labels_at_minimum_width() {
+        use studio_audio::{BackupStatus, Quiet, Warning};
+        let ctx = Context::default();
+        let _style = Studio::new(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(930., 580.));
+        for expected in [
+            "WAV incomplete",
+            "behind",
+            "Low space",
+            "Both channels quiet",
+            "Audio input stalled",
+            "No sound yet",
+            "Dismiss",
+        ] {
+            let mut status = Status {
+                primary_failed: expected != "behind" && expected != "Low space",
+                backup: Some(BackupStatus {
+                    directory: PathBuf::from("A very long backup drive and show name ".repeat(80)),
+                    frames: 1234,
+                    drive: Default::default(),
+                    result: Some(Ok(1234)),
+                    clean: false,
+                    cue_error: false,
+                }),
+                audience_error: true,
+                ..Default::default()
+            };
+            status.track_status.failed = 4;
+            match expected {
+                "WAV incomplete" => status.drive.overflow = true,
+                "behind" => status.drive.pending_ms = 29_900,
+                "Low space" => status.drive.low_seconds = Some(42),
+                "Audio input stalled" => {
+                    status.last_frame = Some(Instant::now() - Duration::from_secs(2))
+                }
+                "No sound yet" => status.alerts.waiting = true,
+                _ => {
+                    status.alerts.count = 1;
+                    status.alerts.latest = Some(Warning {
+                        start_ms: 32_400_000,
+                        quiet: Quiet::Both,
+                        recovered_ms: (expected == "Dismiss").then_some(32_430_000),
+                    });
+                }
+            }
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    TopBottomPanel::bottom("strip")
+                        .exact_height(30.)
+                        .frame(Frame::NONE.inner_margin(Margin::symmetric(15, 0)))
+                        .show(ctx, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                assert!(Audio::status_line(
+                                    ui,
+                                    &mut alerts::Banner::default(),
+                                    &status,
+                                    false
+                                ));
+                            });
+                        });
+                },
+            );
+            let mut labels = Vec::new();
+            let mut strip = None;
+            for shape in out.shapes {
+                match shape.shape {
+                    Shape::Rect(r) if r.fill == GOLD => strip = Some(r.rect),
+                    Shape::Text(t) => {
+                        let bounds = t.visual_bounding_rect();
+                        assert!(
+                            !t.galley.elided
+                                && bounds.top() >= 550.
+                                && screen.intersect(shape.clip_rect).contains_rect(bounds),
+                            "Clipped {} on {expected} at {bounds:?}",
+                            t.galley.text()
+                        );
+                        labels.push((t.galley.text().to_owned(), bounds));
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                labels.iter().any(|(s, _)| s.contains(expected)),
+                "Missing {expected}: {labels:?}"
+            );
+            let main = if status.primary_failed {
+                "Main WAV failed"
+            } else {
+                "Main WAV"
+            };
+            for prefix in [
+                main,
+                "Backup",
+                "Interrupted",
+                "Dry track incomplete",
+                "Check audience mic",
+            ] {
+                let (_, bounds) = labels.iter().find(|(s, _)| s == prefix).unwrap();
+                if expected != "Dismiss" {
+                    assert!(
+                        bounds.right() < strip.unwrap().left(),
+                        "{expected} covered {prefix}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_checks_protect_pending_pre_roll_and_existing_channel_choices() {
+        use crate::accesskit_tests::{MIN_VIEWPORT, button, render_at, within};
+
+        let ctx = Context::default();
+        let mut desk = Studio::new(&ctx);
+        desk.demo_levels();
+        wait(&desk, |s| s.format.is_some());
+        assert!(!desk.audio.protected_check());
+        let mut status = desk.audio.session.as_ref().unwrap().status();
+        status.tracks.dry[0] = 1;
+        let change = Change::Route(ChannelRoute::Mono(2));
+        desk.audio.request_change(change, &status);
+        assert_eq!(desk.audio.pending, Some(change));
+        // A window close must not change the destructive action under the pointer.
+        desk.audio.guard_close();
+        assert_eq!(desk.audio.pending, Some(change));
+        click(&ctx, &mut desk, "Keep channels");
+        assert_eq!(
+            desk.audio.session.as_ref().unwrap().status().route,
+            status.route
+        );
+
+        status.tracks = Default::default();
+        assert!(!status.preroll.enabled() && status.preroll_frames == 0);
+        desk.audio
+            .request_change(Change::PreRoll(PreRoll::Seconds15), &status);
+        assert!(desk.audio.protect_check(&status) && desk.audio.protected_check());
+        desk.audio.guard_close();
+        let tree = render_at(MIN_VIEWPORT, |ctx| desk.audio_dialog(ctx));
+        for name in ["Keep pre-roll", "Discard and close check"] {
+            within(button(&tree, name, true), MIN_VIEWPORT, name);
+        }
+        click(&ctx, &mut desk, "Discard and close check");
+        assert!(desk.dialog.is_none() && !desk.audio.protected_check());
+        wait(&desk, |s| s.done);
+    }
+
+    #[test]
+    fn pre_roll_survives_cancelled_changes_until_the_operator_confirms() {
+        let ctx = Context::default();
+        let mut desk = Studio::new(&ctx);
+        desk.demo_levels();
+        let window = PreRoll::Seconds30;
+        desk.audio
+            .request_change(Change::PreRoll(window), &Status::default());
+        wait(&desk, |s| s.preroll_frames >= 4800);
+        let before = desk.audio.session.as_ref().unwrap().status();
+
+        click(&ctx, &mut desk, "Change input");
+        assert_eq!(desk.audio.pending, Some(Change::Input));
+        click(&ctx, &mut desk, "Keep pre-roll");
+        assert_eq!(desk.audio.pending, None);
+        click(&ctx, &mut desk, "Ch 2");
+        click(&ctx, &mut desk, "Off (Mono)");
+        let mono = ChannelRoute::Mono(1);
+        assert_eq!(desk.audio.pending, Some(Change::Route(mono)));
+        click(&ctx, &mut desk, "Keep pre-roll");
+        for next in [PreRoll::Off, PreRoll::Seconds15] {
+            desk.audio.request_change(Change::PreRoll(next), &before);
+            assert_eq!(desk.audio.pending, Some(Change::PreRoll(next)));
+            click(&ctx, &mut desk, "Keep pre-roll");
+        }
+        click(&ctx, &mut desk, "Close check…");
+        assert_eq!(desk.audio.pending, Some(Change::Close));
+        frame(&ctx, &mut desk, vec![]);
+        frame(
+            &ctx,
+            &mut desk,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(desk.audio.pending, None);
+        let check = desk.audio.session.as_ref().unwrap();
+        let after = check.status();
+        assert!(!check.stopping() && after.preroll_frames >= before.preroll_frames);
+        assert_eq!(after.preroll, window);
+        assert_eq!(after.route, before.route);
+
+        desk.audio.request_change(Change::Route(mono), &after);
+        click(&ctx, &mut desk, "Discard and switch channels");
+        wait(&desk, |s| s.route == Some(mono) && s.preroll_frames > 0);
+        click(&ctx, &mut desk, "Change input");
+        click(&ctx, &mut desk, "Discard and change input");
+        assert!(desk.audio.session.as_ref().unwrap().stopping());
+        assert_eq!(desk.audio.preroll, PreRoll::Off);
+        wait(&desk, |s| s.done);
+        frame(&ctx, &mut desk, vec![]);
+        assert!(desk.audio.session.is_none() && matches!(desk.dialog, Some(Dialog::Audio)));
     }
 
     fn wait(app: &Studio, ready: impl Fn(&Status) -> bool) {
@@ -931,6 +1300,18 @@ mod tests {
         let mut desk = Studio::new(&ctx);
         desk.demo_levels();
         wait(&desk, |s| s.format.is_some());
+        // Only the displayed name changes. The running input remains a test tone.
+        let host = if cfg!(target_os = "macos") {
+            "coreaudio"
+        } else if cfg!(target_os = "windows") {
+            "wasapi"
+        } else {
+            "alsa"
+        };
+        desk.audio.inputs[0] = Source::Device {
+            id: format!("{host}:fixture").parse().unwrap(),
+            name: "Very long mixer input description ".repeat(50),
+        };
         desk.audio.notice = Some(
             "A long warning on the input can put the backup controls below the fold. The primary actions must stay visible.",
         );
