@@ -1,5 +1,6 @@
 """Regression tests for exact, ordered AAC delivery through recording cuts."""
 from pathlib import Path
+import hashlib
 import runpy
 import tempfile
 import unittest
@@ -21,6 +22,14 @@ class Audit(unittest.TestCase):
             trace = Path(tmp) / "encoder.log"
             lines = ["SFPrime 2112"] + [f"SFAAC {pts} {'a'*64}" for pts in [-1088, -64, 960]]
             trace.write_text("\n".join(lines))
+            digest = hashlib.sha256(bytes.fromhex("aa"*96)).hexdigest()
+            seal = dict(units=3, channels=2, leading_frames=1088, trailing_frames=384, pcm_frames=1600,
+                        first_pcm_frame=0, sha256_of_unit_sha256=digest)
+            audit["verify_receipt"](trace, 1600, {"encoded_audio": seal})
+            for key, wrong in [("units", 2), ("leading_frames", 1087), ("trailing_frames", 383),
+                               ("first_pcm_frame", 1), ("sha256_of_unit_sha256", "b"*64)]:
+                with self.assertRaises(AssertionError):
+                    audit["verify_receipt"](trace, 1600, {"encoded_audio": {**seal, key: wrong}})
             read = audit["encoded"]
             self.assertEqual(len(list(read(trace, 1600))), 3)
             for wrong in [lines[:-1], lines[1:], [lines[0], *lines[2:]], [*lines, lines[-1]]]:

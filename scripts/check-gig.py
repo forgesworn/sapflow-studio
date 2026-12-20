@@ -361,6 +361,8 @@ def run(exe, server, duration, root, outage=False, audience=None):
             print("Primary across all faults", delivery, flush=True)
             if audit:
                 verify_packets(trace, recordings, sum(frames))
+                runpy.run_path(str(Path(__file__).with_name("check-packets.py")))["verify_receipt"](
+                    trace, sum(frames), delivery)
             assert delivery["sender_finished_normally"]
             assert delivery["expired_units"] == delivery["outside_tail_units"] == 0
             if outage == "--retained":

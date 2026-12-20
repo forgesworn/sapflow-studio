@@ -6,9 +6,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
-#ifdef SF_AUDIT_ENCODER
 #import <CommonCrypto/CommonDigest.h>
-#endif
 
 // All calls originate on one serial queue. The Rust callback copies the bytes
 // before returning and never waits for the socket.
@@ -16,6 +14,8 @@ extern uint32_t studio_offer(void *owner, bool audio, int64_t ms, const void *da
                              const void *config, size_t configSize);
 extern bool studio_request_keyframe(const void *owner);
 extern void studio_end(void *owner, bool complete);
+extern void studio_encoded_audio(void *owner, const uint8_t *digest, uint64_t packets,
+                                 int64_t first, int64_t frames, int64_t leading, int64_t trailing);
 
 typedef struct {
     uint32_t (*offer)(void *owner, bool audio, int64_t ms, const void *data, size_t size,
@@ -212,6 +212,10 @@ enum {
     BOOL _hasAudioMs;
     int64_t _lastAudioMs;
     UInt32 _testAudioBitrate;
+    CC_SHA256_CTX _packetHashes;
+    uint64_t _packetCount;
+    int64_t _leading;
+    BOOL _hashing;
     int64_t _first, _packetOrigin, _inputFrames, _outputFrames, _lastEmittedAudioEnd;
 }
 
@@ -299,6 +303,7 @@ enum {
     if (getenv("STUDIO_AUDIT_AAC") && getenv("STUDIO_STRESS_PATTERN"))
         fprintf(stderr, "SFPrime %u\n", (unsigned)prime.leadingFrames);
 #endif
+    _hashing = _sink == &SFDefaultSink && CC_SHA256_Init(&_packetHashes);
     _aac = converter;
     _first = pts;
     // The packet before the first music packet supplies its transform
@@ -345,13 +350,18 @@ enum {
                 int64_t start = _packetOrigin + _outputFrames;
                 if (start < 0)
                     break;
+                // Hash the sequence of binary access-unit digests. The
+                // receipt is constant size and independent of timestamps,
+                // retransmissions and how the receiver split its files.
+                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(packet, desc.mDataByteSize, digest);
+                if (_hashing && !CC_SHA256_Update(&_packetHashes, digest, sizeof digest))
+                    _hashing = NO;
+                if (!_packetCount++)
+                    _leading = -_outputFrames;
 #ifdef SF_AUDIT_ENCODER
-                // Only the generated fixture enables this trace. Capture the sample
-                // clock before queueing, rounding RTMP timestamps or shedding data.
                 if (getenv("STUDIO_AUDIT_AAC") && getenv("STUDIO_STRESS_PATTERN")) {
-                    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
                     char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
-                    CC_SHA256(packet, desc.mDataByteSize, digest);
                     for (size_t i = 0; i < sizeof digest; ++i)
                         snprintf(hex + i * 2, 3, "%02x", digest[i]);
                     fprintf(stderr, "SFAAC %lld %s\n", (long long)_outputFrames, hex);
@@ -730,6 +740,12 @@ enum {
     _source.finish = false;
     _audioFinished = YES;
     if (_owner) {
+        if (complete && _hashing && _packetCount) {
+            uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+            if (CC_SHA256_Final(digest, &_packetHashes))
+                studio_encoded_audio(_owner, digest, _packetCount, _first, _inputFrames, _leading,
+                                     _lastEmittedAudioEnd - _inputFrames);
+        }
         _sink->end(_owner, complete);
         _owner = NULL;
     }

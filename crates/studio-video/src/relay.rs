@@ -51,6 +51,7 @@ struct Queue {
     discarding: AtomicBool,
     keyframe: AtomicBool,
     rescue_audio: bool,
+    encoded: std::sync::OnceLock<EncodedAudio>,
     ended: AtomicBool,
     bytes: AtomicUsize,
 }
@@ -118,10 +119,11 @@ pub(crate) fn publisher(
                 Err(_) => indicator.fail("Stream worker stopped unexpectedly."),
             }
             if let Some((dir, rate)) = report
-                && (indicator.recoveries() > 0
+                && (queue.encoded.get().is_some()
+                    || indicator.recoveries() > 0
                     || indicator.delivery() != Default::default()
                     || matches!(indicator.read(), StreamStatus::Failed(_)))
-                && save_delivery(&dir, rate, &indicator).is_err()
+                && save_delivery(&dir, rate, &indicator, queue.encoded.get()).is_err()
             {
                 indicator.report_failed();
             }
@@ -133,10 +135,55 @@ pub(crate) fn publisher(
     (progress, rate, Some(owner))
 }
 
+// No PCM or per-packet trace is retained. A private editor can compare
+// ordered receiver access units with the encoder independently of RTMP.
+struct EncodedAudio {
+    digest: [u8; 32],
+    units: u64,
+    first: u64,
+    frames: u64,
+    leading: u64,
+    trailing: u64,
+}
+
+impl EncodedAudio {
+    #[cfg(any(test, target_os = "macos"))]
+    fn checked(
+        digest: [u8; 32],
+        units: u64,
+        first: i64,
+        frames: i64,
+        leading: i64,
+        trailing: i64,
+    ) -> Option<Self> {
+        if first < 0
+            || frames <= 0
+            || !(0..2048).contains(&leading)
+            || !(0..1024).contains(&trailing)
+            || units.checked_mul(1024)? != (frames as u64) + leading as u64 + trailing as u64
+        {
+            return None;
+        }
+        Some(Self {
+            digest,
+            units,
+            first: first as u64,
+            frames: frames as u64,
+            leading: leading as u64,
+            trailing: trailing as u64,
+        })
+    }
+}
+
 // Keep operational endpoints and credentials out of the take. Report
 // encoded units separately from microphone samples or measured playout.
 // This runs on the publisher thread only after its network work is over.
-fn save_delivery(dir: &std::path::Path, rate: AacRate, progress: &Progress) -> std::io::Result<()> {
+fn save_delivery(
+    dir: &std::path::Path,
+    rate: AacRate,
+    progress: &Progress,
+    encoded: Option<&EncodedAudio>,
+) -> std::io::Result<()> {
     use std::io::Write;
     let d = progress.delivery();
     let rate = match rate {
@@ -144,7 +191,7 @@ fn save_delivery(dir: &std::path::Path, rate: AacRate, progress: &Progress) -> s
         AacRate::Hz48000 => 48000,
     };
     let mut file = crate::create_file(&dir.join("Stream-check.json"))?;
-    let note = serde_json::json!({
+    let mut note = serde_json::json!({
         "version": 1,
         "scope": "primary-aac-reconnect",
         "sample_rate": rate,
@@ -159,8 +206,50 @@ fn save_delivery(dir: &std::path::Path, rate: AacRate, progress: &Progress) -> s
         "outside_tail_units": d.outside_tail,
         "sender_finished_normally": matches!(progress.read(), StreamStatus::Sent),
     });
+    if let Some(a) = encoded {
+        use std::fmt::Write as _;
+        let mut digest = String::with_capacity(64);
+        for byte in a.digest {
+            write!(digest, "{byte:02x}").unwrap();
+        }
+        note["encoded_audio"] = serde_json::json!({
+            "units": a.units, "first_pcm_frame": a.first, "pcm_frames": a.frames,
+            "leading_frames": a.leading, "trailing_frames": a.trailing, "channels": 2,
+            "sha256_of_unit_sha256": digest,
+        });
+    }
     writeln!(file, "{note}")?;
     file.sync_all()
+}
+
+#[test]
+fn encoded_receipt_accounts_for_every_pcm_frame_and_both_codec_edges() {
+    let check = |units, first, frames, leading, trailing| {
+        EncodedAudio::checked([0xa6; 32], units, first, frames, leading, trailing)
+    };
+    let encoded = check(3, 0, 1600, 1088, 384).unwrap();
+    assert!(check(3, 0, 1599, 1088, 384).is_none());
+    assert!(check(3, -1, 1600, 1088, 384).is_none());
+    assert!(check(3, 0, 1600, 448, 1024).is_none());
+    assert!(check(u64::MAX, 0, i64::MAX, 1088, 0).is_none());
+    let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
+    save_delivery(
+        &take.dir,
+        AacRate::Hz48000,
+        &Progress::default(),
+        Some(&encoded),
+    )
+    .unwrap();
+    let bytes = std::fs::read(take.dir.join("Stream-check.json")).unwrap();
+    let note: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        note["encoded_audio"]["sha256_of_unit_sha256"],
+        "a6".repeat(32)
+    );
+    assert_eq!(note["encoded_audio"]["pcm_frames"], 1600);
+    let dir = take.dir.clone();
+    drop(take);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -169,8 +258,8 @@ fn report_keeps_units_and_stream_clock_independent_of_the_wav() {
     let progress = Progress::default();
     progress.expire_audio(202);
     progress.expire_audio(178);
-    save_delivery(&take.dir, AacRate::Hz44100, &progress).unwrap();
-    assert!(save_delivery(&take.dir, AacRate::Hz48000, &progress).is_err());
+    save_delivery(&take.dir, AacRate::Hz44100, &progress, None).unwrap();
+    assert!(save_delivery(&take.dir, AacRate::Hz48000, &progress, None).is_err());
     let bytes = std::fs::read(take.dir.join("Stream-check.json")).unwrap();
     let note: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(note["expired_units"], 2);
@@ -340,6 +429,28 @@ unsafe extern "C" fn studio_offer(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_request_keyframe(owner: *const Owner) -> bool {
     unsafe { &*owner }.take_keyframe_request()
+}
+
+// SAFETY: the default SFRelay sink owns the sender until studio_end
+// on this queue. CommonCrypto supplies exactly 32 bytes, copied here.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_encoded_audio(
+    owner: *const Owner,
+    digest: *const [u8; 32],
+    units: u64,
+    first: i64,
+    frames: i64,
+    leading: i64,
+    trailing: i64,
+) {
+    let owner = unsafe { &*owner };
+    if owner.queue.rescue_audio
+        && let Some(audio) =
+            EncodedAudio::checked(unsafe { *digest }, units, first, frames, leading, trailing)
+    {
+        let _ = owner.queue.encoded.set(audio);
+    }
 }
 
 // SAFETY: SFRelay terminates the unique Box from start exactly once, after

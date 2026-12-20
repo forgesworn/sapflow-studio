@@ -1,5 +1,6 @@
 """Compare the generated, pre-transport AAC with both receiver paths."""
 from collections import deque
+import hashlib
 from itertools import islice
 import re
 import subprocess
@@ -90,3 +91,20 @@ def compare(source, parts):
 
 def verify(trace, recordings, frames):
     compare(encoded(trace, frames), (hashes(path) for path in recordings))
+
+def verify_receipt(trace, frames, delivery):
+    # Hash binary digests in original encoding order, independently of
+    # the primary and spare receiver files and their packet timestamps.
+    seal = delivery["encoded_audio"]
+    digest = hashlib.sha256()
+    count = 0
+    for start, unit in encoded(trace, frames):
+        if count == 0:
+            assert start == -seal["leading_frames"]
+        count += 1
+        digest.update(bytes.fromhex(unit))
+    assert seal["units"] == count and seal["channels"] == 2
+    assert seal["first_pcm_frame"] == 0 and seal["pcm_frames"] == frames
+    assert 0 <= seal["trailing_frames"] == count * 1024 - frames - seal["leading_frames"] < 1024
+    assert digest.hexdigest() == seal["sha256_of_unit_sha256"]
+    print(f"Verified encoder receipt for {count} access units and {frames} stereo PCM frames", flush=True)
