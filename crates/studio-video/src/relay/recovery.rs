@@ -91,6 +91,12 @@ struct Opening {
     second: (u64, Packet),
 }
 
+enum Restart {
+    Pair(Opening),
+    AudioOnly,
+    End,
+}
+
 // Same overall patience (about 40 seconds of waits), with more chances
 // to drain the 12-second AAC queue before the oldest music expires.
 // Connection setup time is additional and can consume that budget too.
@@ -233,39 +239,36 @@ impl Link<'_> {
         }
     }
 
-    fn opening(&self, held: &mut Backlog, anchor: Option<u64>) -> Result<Option<Opening>> {
-        let status = self.progress.read();
-        if self.queue.ended.load(Acquire) || status.finished() || status == StreamStatus::Stopping {
-            return Err(INTERRUPTED);
-        }
-        if held.exceeds_hold() {
-            return Ok(None);
-        }
-        self.queue.keyframe.store(true, Relaxed);
+    fn opening(&self, held: &mut Backlog, anchor: Option<u64>) -> Result<Restart> {
         let start = Instant::now();
         let mut key: Option<(u64, Packet)> = None;
+        let mut requested = false;
         loop {
             let status = self.progress.read();
-            if self.queue.ended.load(Acquire)
-                || status.finished()
-                || status == StreamStatus::Stopping
-            {
+            if status.finished() || status == StreamStatus::Stopping || self.progress.ending() {
                 return Err(INTERRUPTED);
             }
+            if self.queue.ended.load(Acquire) {
+                return Ok(Restart::End);
+            }
             if start.elapsed() >= MAX_HOLD || held.exceeds_hold() {
-                return Ok(None);
+                return Ok(Restart::AudioOnly);
+            }
+            if !requested {
+                self.queue.keyframe.store(true, Relaxed);
+                requested = true;
             }
             let (ms, size, packet) = match self.rx.recv_timeout(Duration::from_millis(15)) {
                 Ok(Message::Sample(_, ms, size, packet)) => (ms, size, packet),
+                // The ordered marker can wake this thread before Owner::end
+                // sets the atomic flag. We have consumed the only marker.
+                Ok(Message::End) => return Ok(Restart::End),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                _ => return Err(INTERRUPTED),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(INTERRUPTED),
             };
             self.queue.consumed(size, &packet);
             if matches!(packet, Packet::Sound(_)) {
                 held.push(ms, packet);
-                if held.exceeds_hold() {
-                    return Ok(None);
-                }
                 continue;
             }
             let Some((first_ms, first)) = key else {
@@ -292,9 +295,9 @@ impl Link<'_> {
                 ) if old != new
             );
             if ms <= first_ms || avcc_changed || Duration::from_millis(latest - origin) > MAX_HOLD {
-                return Ok(None);
+                return Ok(Restart::AudioOnly);
             }
-            return Ok(Some(Opening {
+            return Ok(Restart::Pair(Opening {
                 origin,
                 first_ms: first_ms - origin,
                 first,
@@ -786,28 +789,18 @@ pub(super) fn publish(
             let quick = !link.audio_only && fallback;
             if quick {
                 let opening = if ended || held.exceeds_hold() {
-                    None
+                    Restart::AudioOnly
                 } else {
                     queue.discarding.store(false, Relaxed);
-                    match link.opening(&mut held, next_audio) {
-                        // End may race the first pair of camera frames.
-                        // The producer posts it only after its last sample.
-                        Err(INTERRUPTED)
-                            if queue.ended.load(Acquire)
-                                && !progress.ending()
-                                && !progress.read().finished()
-                                && progress.read() != StreamStatus::Stopping =>
-                        {
-                            ended = true;
-                            None
-                        }
-                        result => result?,
-                    }
+                    link.opening(&mut held, next_audio)?
                 };
-                let Some(opening) = opening else {
+                let Restart::Pair(opening) = opening else {
                     // A new manual request is needed to try restoring again.
                     // Even a successful handshake can be too slow for an
                     // A/V restart. Use the next audio-only attempt instead.
+                    // Always collect the remaining queue. The flag can be
+                    // visible before we have read the final AAC and End.
+                    ended |= matches!(opening, Restart::End);
                     ended |= link.prepare_handover(&mut held);
                     budget.observe(queue);
                     if ended && held.sound.is_empty() {
@@ -1419,17 +1412,25 @@ mod tests {
                 .offer(first_audio + 43, Packet::Sound(vec![3]))
                 .unwrap();
         }
-        if end {
+        let opening = if end {
             owner.end();
-            assert!(matches!(link.opening(&mut held, None), Err(INTERRUPTED)));
-            return (None, held);
-        }
-        owner.offer(second_picture, picture(false, 3)).unwrap();
-        // A discarded earlier key or rounded-down AAC step must not
-        // move the real first held unit, even at the 750 ms limit.
-        let opening = link.opening(&mut held, Some(anchor)).unwrap();
-        assert!(owner.take_keyframe_request());
-        assert!(!owner.take_keyframe_request());
+            assert!(matches!(link.opening(&mut held, None), Ok(Restart::End)));
+            assert!(!owner.take_keyframe_request());
+            assert!(link.prepare_handover(&mut held));
+            None
+        } else {
+            owner.offer(second_picture, picture(false, 3)).unwrap();
+            // A discarded earlier key or rounded-down AAC step must not
+            // move the real first held unit, even at the 750 ms limit.
+            let result = link.opening(&mut held, Some(anchor)).unwrap();
+            assert!(owner.take_keyframe_request());
+            assert!(!owner.take_keyframe_request());
+            match result {
+                Restart::Pair(pair) => Some(pair),
+                Restart::AudioOnly => None,
+                Restart::End => panic!("encoder still open"),
+            }
+        };
         assert_eq!(queue.bytes.load(Relaxed), 0);
         if let Some(first_audio) = sound {
             assert_eq!(
@@ -1494,6 +1495,36 @@ mod tests {
         assert!(quick_opening(249, 1000, false).0.is_none());
         assert!(quick_opening(625, 967, false).0.is_none());
         quick_opening(625, 1000, true);
+    }
+
+    #[test]
+    fn opening_never_grants_a_rescue_after_cancellation_or_an_abandoned_encoder() {
+        for cancel in [false, true] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let queue = Queue {
+                rescue_audio: true,
+                ..Default::default()
+            };
+            if cancel {
+                queue.progress.end_take();
+                tx.send(Message::End).unwrap();
+            }
+            drop(tx);
+            let link = Link {
+                dest: Destination::Local(LocalServer::new(1, "test").unwrap()),
+                audio: Some(AacRate::Hz48000),
+                progress: &queue.progress,
+                queue: &queue,
+                rx: &rx,
+                audio_only: false,
+                attempts: 1,
+                healthy: None,
+            };
+            let mut held = Backlog::default();
+            held.push(21, Packet::Sound(vec![7]));
+            assert!(matches!(link.opening(&mut held, None), Err(INTERRUPTED)));
+            assert_eq!(held.sound, [(21, vec![7])]);
+        }
     }
 
     #[test]

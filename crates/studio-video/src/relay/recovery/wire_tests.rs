@@ -943,7 +943,10 @@ fn held_over_opening_hold_skips_opening_and_hands_over_cleanly() {
         held.push(0, Packet::Sound(vec![1]));
         held.push(751, Packet::Sound(vec![2]));
         let start = Instant::now();
-        assert!(link.opening(&mut held, Some(0)).unwrap().is_none());
+        assert!(matches!(
+            link.opening(&mut held, Some(0)),
+            Ok(Restart::AudioOnly)
+        ));
         assert!(start.elapsed() < Duration::from_millis(100));
         assert!(!owner.take_keyframe_request());
 
@@ -952,7 +955,10 @@ fn held_over_opening_hold_skips_opening_and_hands_over_cleanly() {
         growing.push(0, Packet::Sound(vec![1]));
         owner.offer(751, Packet::Sound(vec![2])).unwrap();
         let start = Instant::now();
-        assert!(link.opening(&mut growing, Some(0)).unwrap().is_none());
+        assert!(matches!(
+            link.opening(&mut growing, Some(0)),
+            Ok(Restart::AudioOnly)
+        ));
         assert!(start.elapsed() < Duration::from_millis(100));
         assert_eq!(growing.sound.len(), 2);
 
@@ -976,7 +982,10 @@ fn held_over_opening_hold_skips_opening_and_hands_over_cleanly() {
                 },
             )
             .unwrap();
-        assert!(link.opening(&mut empty, Some(100)).unwrap().is_none());
+        assert!(matches!(
+            link.opening(&mut empty, Some(100)),
+            Ok(Restart::AudioOnly)
+        ));
     }
 
     // End-to-end: held growing > 750 ms during restore handshake skips opening and calls handover().
@@ -1250,7 +1259,16 @@ fn a_deadline_preserves_the_unit_that_triggered_a_final_drain() {
 
 #[test]
 fn empty_or_short_audio_tail_when_a_restore_finishes_opening() {
-    for count in [0, 4] {
+    finish_restore(false);
+}
+
+#[test]
+fn end_during_opening_drains_even_before_the_producer_sets_ended() {
+    finish_restore(true);
+}
+
+fn finish_restore(end_during_opening: bool) {
+    for count in [4, 0] {
         let deadline = Instant::now() + Duration::from_secs(8);
         let (arrived_tx, arrived_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
@@ -1291,9 +1309,27 @@ fn empty_or_short_audio_tail_when_a_restore_finishes_opening() {
                 .unwrap();
             next_i += 1;
         }
-        owner.end();
-        drop(owner);
-        release_tx.send(()).unwrap();
+        if end_during_opening {
+            // Clear the earlier restore request. The next one proves the
+            // worker is waiting for the opening pair on the new socket.
+            let _ = owner.take_keyframe_request();
+            release_tx.send(()).unwrap();
+            wait_until(deadline, || owner.take_keyframe_request());
+            // Pause Owner::end immediately after posting its ordered EOF.
+            // The consumer must be able to finish with the sender still
+            // alive and before the final release store.
+            owner.queue.ended_at.set(Instant::now()).unwrap();
+            owner.queue.sealed.set(()).unwrap();
+            owner.tx.try_send(Message::End).unwrap();
+            wait_until(deadline, || progress.read().finished());
+            assert!(!owner.queue.ended.load(Acquire));
+            owner.queue.ended.store(true, Release);
+            drop(owner);
+        } else {
+            owner.end();
+            drop(owner);
+            release_tx.send(()).unwrap();
+        }
         wait_until(deadline, || {
             progress.read().finished() && !progress.report_pending()
         });
