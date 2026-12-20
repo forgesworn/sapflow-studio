@@ -26,6 +26,46 @@ an installed version to test this build.
   Mac camera switching and titles need separate visual acceptance.
   Check cues, cards, private holds and the audience signal independently.
 
+## What to do when the picture fails
+
+Keep the desk recording. Watch **Main WAV** and **Backup** separately
+while you listen through the mixer. A working preview or an animated
+meter cannot confirm that either file is safe. If a disk is behind,
+leave it connected until the copy finishes or reports an error. Check
+the other volume independently. Preserve the take directory, including
+unfinished movie parts, isolated channels and the delivery report.
+
+With audio rescue enabled, a changed encoder format or a stalled picture
+can send the programme to sound only. Wait for a healthy camera and
+request a picture restore once. The sender waits for a usable keyframe
+and a second frame on the music clock. If the picture is still too late,
+it keeps the music and abandons that attempt. Another camera request
+cannot repair a gap which has already reached listeners.
+
+Use the normal recording stop for the last note. On an established
+connection Studio drains the remaining encoded music, including audio
+held back for a late picture. If sound and picture end far apart, the
+desk reports the fault after sending the sound. **Stop sending** cancels
+delivery and may leave the recipient with a shorter copy. Neither action
+verifies the public player. Check the retained WAV, the receiver's last
+packet and a listener recording before preparing a replay.
+
+### Check the missing tail
+
+Treat master frames, encoded packets, receiver receipts and decoded
+samples as four separate counts. For each channel, subtract the recorded
+encoder lead and trailing padding from the decoded AAC length once.
+A decoder may already have removed some or all of that padding. Check
+its handling against the first pilot before doing any subtraction.
+
+The previous ten-minute test recorded 28,801,600 stereo frames. Its
+receiver decoded 28,794,880 frames. The apparent 6,720-frame difference
+(140 ms at 48 kHz) concealed eight absent 1,024-frame packets. The AAC
+stream also carried 1,088 frames of encoder lead and 384 of end padding.
+The corrected receiver kept all 28,128 packets. Use the encoder receipt
+and the ordered access units to check a new take. Do not apply those
+particular lead or padding numbers to a different take.
+
 ## Before trusting a gig
 
 Rehearse with the actual mixer, gain structure, venue headphones, cameras,
