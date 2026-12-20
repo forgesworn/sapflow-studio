@@ -183,9 +183,6 @@ impl Picture {
             scratch: Vec::new(),
         })
     }
-    pub fn has_started(&self) -> bool {
-        self.last.is_some()
-    }
     pub fn request_keyframe(&mut self) {
         self.codec.force_intra_frame();
     }
@@ -228,7 +225,9 @@ impl Picture {
             self.request_keyframe();
             self.slate = true;
         }
-        self.compress(if self.last.is_none() { 0 } else { ms }, self.rate)
+        // Even the first slate is presented at this AAC timestamp. Only
+        // the publisher moves its decode time to the start of the stream.
+        self.compress(ms, self.rate)
     }
 
     fn compress(&mut self, ms: u64, rate: u32) -> Result<Option<Packet>> {
@@ -305,6 +304,10 @@ mod tests {
             Some(Packet::Picture { avcc: Some(_), .. })
         ));
         assert!(encoder.slate);
+        // The first slate was sent at 512 ms. The next AAC packet must
+        // respect the same 180 ms hold interval as later packets.
+        assert!(encoder.hold(533).unwrap().is_none());
+        assert!(encoder.hold(691).unwrap().is_none());
         assert!(matches!(
             encoder.encode(&frame.jpeg, 720, 4_000_000).unwrap(),
             Some(Packet::Picture { avcc: Some(_), .. })
@@ -367,6 +370,7 @@ mod tests {
             .map(|i| (i as f32 * std::f32::consts::TAU * 440. / 44100.).sin() * 0.3)
             .collect();
         for ms in (0..2000).step_by(200) {
+            let ms = ms + sound.lead_ms();
             stream
                 .push(
                     ms,

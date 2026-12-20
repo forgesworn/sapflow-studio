@@ -331,13 +331,9 @@ fn encode(
         if let Some(jpeg) = block.jpeg {
             if let Some(video_encoder) = picture.as_mut() {
                 if pending.take_picture(last_refresh, block.ms) {
-                    // Hold the opening picture through AAC priming. Anchor a camera
-                    // that supplied its first JPEG slightly late to the WAV start.
-                    let ms = if last_refresh.is_none() && !video_encoder.has_started() {
-                        0
-                    } else {
-                        block.ms + lead
-                    };
+                    // The first JPEG has the same presentation clock as all
+                    // later pictures. The RTMP publisher handles early decoding.
+                    let ms = block.ms + lead;
                     if let Some(data) = video_encoder.encode(&jpeg, ms, rate)? {
                         last_refresh = Some(block.ms);
                         let target = sender.offer(ms, data)?;
@@ -697,6 +693,80 @@ mod tests {
     }
 
     #[test]
+    fn stop_sending_interrupts_both_unanswered_handshakes_without_more_input() {
+        use std::{
+            io::{ErrorKind, Read},
+            net::{Ipv4Addr, TcpListener, UdpSocket},
+            time::{Duration, Instant},
+        };
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut server =
+            crate::LocalServer::new(tcp.local_addr().unwrap().port(), "unused").unwrap();
+        server.secondary = Some(
+            studio_stream::Secondary::new(
+                &udp.local_addr().unwrap().to_string(),
+                "live/event-secondary",
+                "",
+            )
+            .unwrap(),
+        );
+        let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
+        let (monitor, feed) = Feed::start(
+            Stream::Server(server),
+            &take.dir,
+            Some(Format {
+                rate: 48000,
+                channels: 2,
+            }),
+        );
+        let mut feed = feed.unwrap();
+        let mut pattern = crate::portable::picture::Pattern::new();
+        feed.push(0, pattern.frame(0).as_ref(), &pilots(0, 4800));
+        udp.recv_from(&mut [0; 2048]).expect("SRT induction");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut peer = loop {
+            match tcp.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no RTMP connection");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.read_exact(&mut [0; 1537]).expect("RTMP C0 and C1");
+        let progress = &monitor.progress;
+        assert_eq!(progress.read(), StreamStatus::Starting);
+        assert!(progress.secondary_active());
+        let start = Instant::now();
+        progress.stop_sending();
+        while !progress.read().finished() || progress.secondary_active() {
+            assert!(start.elapsed() < Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(progress.read(), StreamStatus::Stopped);
+        assert_eq!(progress.secondary(), Some(StreamStatus::Stopped));
+        eprintln!(
+            "Both unanswered handshakes stopped in {:?}",
+            start.elapsed()
+        );
+        feed.finish();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while progress.report_pending() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let dir = take.dir.clone();
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn primary_failure_preserves_secondary_backup_and_skips_video_promptly() {
         use std::{
             net::{Ipv4Addr, TcpListener, UdpSocket},
@@ -759,8 +829,14 @@ mod tests {
                 owner,
             )
         });
-        udp.recv_from(&mut [0; 2048])
-            .expect("secondary backup receives encoded audio");
+        let first = udp
+            .recv_from(&mut [0; 2048])
+            .expect("queued sound starts the secondary handshake");
+        // Keep the take open through a real unanswered retry. The worker
+        // owns a two-second handshake, so ending on the first datagram
+        // would race its full deadline against the two-second close check.
+        assert_eq!(udp.recv_from(&mut [0; 2048]).unwrap(), first);
+        assert!(progress.secondary_active());
         feed.finish();
         worker.join().unwrap().unwrap();
         assert_eq!(pending.pictures.load(Relaxed), 0);
@@ -835,8 +911,9 @@ mod tests {
         });
         // Start with a valid frame so OpenH264 is initialised and running.
         feed.push(0, pattern.frame(0).as_ref(), &pilots(0, 4800));
-        udp.recv_from(&mut [0; 2048])
-            .expect("initial audio reaches secondary");
+        let first = udp
+            .recv_from(&mut [0; 2048])
+            .expect("initial audio starts the secondary handshake");
         let wait = Instant::now();
         while pending.blocks.load(Relaxed) > 0 {
             assert!(wait.elapsed() < Duration::from_secs(2));
@@ -851,6 +928,9 @@ mod tests {
         for step in 1..7u64 {
             feed.push(step * 100_000, Some(&invalid), &pilots(step * 4800, 4800));
         }
+        // The same SRT socket must keep trying after the primary fails.
+        assert_eq!(udp.recv_from(&mut [0; 2048]).unwrap(), first);
+        assert!(progress.secondary_active());
         assert_eq!(pending.pictures.load(Relaxed), 0);
         feed.finish();
         worker.join().unwrap().unwrap();

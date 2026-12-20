@@ -53,7 +53,7 @@ def received(path, label, *, samples=None, silent=False, stopped=False, minimum=
     video, = [s for s in streams if s["codec_name"] == "h264"]
     assert (video["width"], video["height"]) == (1280, 720)
     pictures = probe(path, "-select_streams", "v", "-show_packets",
-                     "-show_entries", "packet=pts_time,duration_time")["packets"]
+                     "-show_entries", "packet=dts_time,pts_time,duration_time")["packets"]
     times = [float(p["pts_time"]) for p in pictures]
     assert times[-1] - times[0] >= minimum and all(0 < b-a < 1 for a, b in zip(times, times[1:]))
     pixels = decode(path, "-map", "0:v", "-vf", "scale=1:1,format=gray",
@@ -72,7 +72,11 @@ def received(path, label, *, samples=None, silent=False, stopped=False, minimum=
     video_end = times[-1] + float(pictures[-1].get("duration_time", 0))
     audio_end = at[-1] + 1024 / 48000
     print(f"First picture/sound {times[0]:.3f}/{at[0]:.3f} s · last starts {times[-1]:.3f}/{at[-1]:.3f} s · ends {video_end:.3f}/{audio_end:.3f} s", flush=True)
-    assert abs(times[0] - at[0]) < .0011 and abs(video_end - audio_end) < .25
+    # Decode from the very first AAC packet. Present the first generated
+    # picture with the attack of the first note, after the overlap.
+    assert abs(float(pictures[0]["dts_time"]) - at[0]) < .0011
+    assert abs(times[0] - at[0] - 1024 / 48000) < .0011
+    assert abs(video_end - audio_end) < .25
     data = array.array("f", decode(path, "-map", "0:a", "-f", "f32le"))
     assert len(data) == len(at) * 2048
     # The first AAC unit supplies the decoder overlap. The first complete
@@ -137,6 +141,12 @@ def mono(path):
     audio, = probe(path, "-select_streams", "a", "-show_streams")["streams"]
     assert (audio["profile"], audio["sample_rate"], audio["channels"]) == ("LC", "44100", 2)
     assert int(audio["bit_rate"]) >= 290000
+    pictures = probe(path, "-select_streams", "v", "-show_packets",
+                     "-show_entries", "packet=dts_time,pts_time")["packets"]
+    # Ten generated frames at 200 ms intervals, offset by one AAC unit.
+    # RTMP timestamps use integer milliseconds, so 1024 at 44.1 kHz is 23 ms.
+    assert float(pictures[0]["dts_time"]) == 0
+    assert [float(p["pts_time"]) for p in pictures] == [(23 + i * 200) / 1000 for i in range(10)]
     data = array.array("f", decode(path, "-map", "0:a", "-f", "f32le"))[2048:]
     assert 88200 <= len(data) // 2 < 88200 + 1024
     delta = math.sqrt(sum((a-b)**2 for a, b in zip(data[::2], data[1::2])) * 2 / len(data))
