@@ -555,6 +555,51 @@ fn duplicate_or_oversize_picture_after_restore_keeps_every_aac_unit() {
     restore_after_pair(PairTail::Oversize);
 }
 
+#[test]
+fn shed_reference_before_the_first_restored_aac_never_releases_the_pair() {
+    restore_after_pair(PairTail::ShedBeforeAudio);
+}
+
+#[test]
+fn shed_opening_idr_starts_with_one_audio_only_connection() {
+    let mock = MockRtmp::start(None);
+    let dir = TestDir::new("opening-idr-oversize");
+    let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+    let mut owner = owner.unwrap();
+    owner
+        .offer(
+            23,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3; MAX_PACKET_BYTES + 1],
+            },
+        )
+        .unwrap();
+    // One AAC access unit alone must be enough. No later picture or
+    // prolonged run of audio should be needed to reveal a known loss.
+    owner.offer(0, Packet::Sound(vec![0])).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_until(deadline, || progress.read() == StreamStatus::AudioOnly);
+    for i in 1u64..16 {
+        owner
+            .offer(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    owner.end();
+    drop(owner);
+    wait_until(deadline, || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    let conns = mock.finish();
+    assert_eq!(conns.len(), 1);
+    assert!(conns[0].finished && conns[0].video.is_empty());
+    assert_eq!(
+        conns[0].audio.iter().map(|(_, b)| b[0]).collect::<Vec<_>>(),
+        (0..16).collect::<Vec<_>>()
+    );
+}
+
 #[derive(PartialEq)]
 enum PairTail {
     End,
@@ -564,6 +609,7 @@ enum PairTail {
     Burst,
     Duplicate,
     Oversize,
+    ShedBeforeAudio,
 }
 
 fn restore_after_pair(tail: PairTail) {
@@ -652,7 +698,7 @@ fn restore_after_pair(tail: PairTail) {
             PairTail::Full => (MAX_OPENING_PICTURES - 1, 1),
             PairTail::Stall => (1, 1000),
             PairTail::Burst => (38, 1),
-            PairTail::Duplicate | PairTail::Oversize => (0, 1),
+            PairTail::Duplicate | PairTail::Oversize | PairTail::ShedBeforeAudio => (0, 1),
             _ => (1, 33),
         };
         for n in 1..=count {
@@ -662,6 +708,19 @@ fn restore_after_pair(tail: PairTail) {
                     Packet::Picture {
                         avcc: None,
                         data: vec![4],
+                    },
+                )
+                .unwrap();
+        }
+        if tail == PairTail::ShedBeforeAudio {
+            // Both opening pictures are buffered and the worker is waiting
+            // for AAC. Lose their next reference before that sound arrives.
+            owner
+                .offer(
+                    open2_ms + 33,
+                    Packet::Picture {
+                        avcc: None,
+                        data: vec![5; MAX_PACKET_BYTES + 1],
                     },
                 )
                 .unwrap();
@@ -726,7 +785,12 @@ fn restore_after_pair(tail: PairTail) {
     assert_eq!(progress.read(), StreamStatus::Sent);
     assert_eq!(
         conns.len(),
-        if after_audio || matches!(tail, PairTail::Stall | PairTail::Full) {
+        if after_audio
+            || matches!(
+                tail,
+                PairTail::Stall | PairTail::Full | PairTail::ShedBeforeAudio
+            )
+        {
             4
         } else {
             3
@@ -745,6 +809,10 @@ fn restore_after_pair(tail: PairTail) {
         );
     } else {
         assert!(conns[2].video.is_empty() && conns[2].audio.is_empty());
+        if tail == PairTail::ShedBeforeAudio {
+            assert!(conns[3].video.is_empty());
+            assert_eq!(conns[3].audio.len(), 15);
+        }
     }
     let heard: Vec<u8> = conns
         .iter()

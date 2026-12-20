@@ -254,7 +254,9 @@ impl Link<'_> {
             if self.queue.ended.load(Acquire) {
                 return Ok(Restart::End);
             }
-            if start.elapsed() >= MAX_HOLD || held.exceeds_hold() {
+            // A dropped reference never enters rx. Abandon the GOP now,
+            // including while waiting for an IDR or the first sound.
+            if self.queue.shed.load(Acquire) || start.elapsed() >= MAX_HOLD || held.exceeds_hold() {
                 return Ok(Restart::AudioOnly);
             }
             if !requested {
@@ -312,6 +314,11 @@ impl Link<'_> {
                 return Ok(Restart::AudioOnly);
             }
             if !held.sound.is_empty() {
+                // The AAC waking recv_timeout can follow a rejected picture.
+                // Keep that sound in held, never release the broken pair.
+                if self.queue.shed.load(Acquire) {
+                    return Ok(Restart::AudioOnly);
+                }
                 return Ok(Restart::Pair(Opening { origin, pictures }));
             }
         }
@@ -563,7 +570,11 @@ pub(super) fn publish(
         return Err("No media to send. Check your inputs.");
     };
     let fallback = queue.rescue_audio;
-    let mut stream = Broadcast::open(dest.clone(), audio, progress.clone())?;
+    // An oversized first IDR can be rejected before even one AAC unit
+    // reaches this thread. Open the requested audio fallback directly,
+    // leaving pictures gated until an explicit restore.
+    let audio_only = fallback && queue.shed.swap(false, Acquire);
+    let mut stream = Broadcast::open_tracks(dest.clone(), audio, audio_only, progress.clone())?;
     let opened = Instant::now();
     let mut link = Link {
         dest,
@@ -571,7 +582,7 @@ pub(super) fn publish(
         progress,
         queue,
         rx: &rx,
-        audio_only: false,
+        audio_only,
         attempts: 0,
         healthy: None,
     };
@@ -1083,6 +1094,29 @@ mod tests {
                     .unwrap();
             }
             assert!(owner.queue.shed.load(Relaxed));
+            // Even before the first AAC, opening must see the shed flag
+            // without reading through the stale pictures or asking for an IDR.
+            let queue = owner.queue.clone();
+            let link = Link {
+                dest: Destination::Local(LocalServer::new(1, "test").unwrap()),
+                audio: Some(if rate == 44_100 {
+                    AacRate::Hz44100
+                } else {
+                    AacRate::Hz48000
+                }),
+                progress: &queue.progress,
+                queue: &queue,
+                rx: &rx,
+                audio_only: false,
+                attempts: 1,
+                healthy: None,
+            };
+            assert!(matches!(
+                link.opening(&mut Backlog::default(), None),
+                Ok(Restart::AudioOnly)
+            ));
+            assert!(!owner.take_keyframe_request());
+            assert_eq!(owner.queue.pictures.load(Relaxed), PICTURE_LIMIT);
             let elapsed = now.duration_since(offered).as_millis() as u64;
             let mut units = 0;
             while units * 1_024_000 / rate <= elapsed {

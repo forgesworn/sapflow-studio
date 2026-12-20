@@ -434,7 +434,13 @@ enum {
         return NO;
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     size_t length = block ? CMBlockBufferGetDataLength(block) : 0;
-    if (!length || length > (audio ? SFMaxAudioBlockBytes : SFMaxVideoPacketBytes))
+    if (!audio && length > SFMaxVideoPacketBytes) {
+        // Report only lengths. The publisher can shed this GOP before the
+        // next AAC, without mapping or copying a rejected video buffer.
+        _sink->offer(_owner, false, 0, NULL, length, NULL, 0);
+        return NO;
+    }
+    if (!length || (audio && length > SFMaxAudioBlockBytes))
         return NO;
     char *bytes = NULL;
     size_t contiguous = 0;
@@ -475,9 +481,12 @@ enum {
         if (![atoms isKindOfClass:NSDictionary.class])
             return NO;
         config = atoms[@"avcC"];
-        if (![config isKindOfClass:NSData.class] || !config.length ||
-            config.length > SFMaxConfigBytes)
+        if (![config isKindOfClass:NSData.class] || !config.length)
             return NO;
+        if (config.length > SFMaxConfigBytes) {
+            _sink->offer(_owner, false, 0, NULL, length, NULL, config.length);
+            return NO;
+        }
     }
     if (!_sentVideo && !config)
         return NO;
@@ -1022,6 +1031,7 @@ enum {
 @property(nonatomic) BOOL failNextVideoOffer;
 @property(nonatomic) BOOL requestKeyframeNext;
 @property(nonatomic) NSUInteger videoCount;
+@property(nonatomic) NSUInteger oversizedPictures;
 @property(nonatomic) NSUInteger audioCount;
 @property(nonatomic) NSUInteger endCount;
 @property(nonatomic) BOOL endComplete;
@@ -1059,6 +1069,11 @@ enum {
 static uint32_t testSinkOffer(void *owner, bool audio, int64_t ms, const void *data, size_t size,
                               const void *config, size_t configSize) {
     SFTestSinkState *state = (__bridge SFTestSinkState *)owner;
+    if (!audio && !data && !config &&
+        (size > SFMaxVideoPacketBytes || configSize > SFMaxConfigBytes)) {
+        state.oversizedPictures++;
+        return 0;
+    }
     if (!state || !data || !size || ms < 0)
         return 0;
     if (state.endCount > 0) {
@@ -2300,10 +2315,24 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             [relay2 offer:huge audio:NO origin:kCMTimeZero];
             CFRelease(huge);
             [relay2 drainQueueForTest];
-            if (sink2.videoCount != 0 || !relay2.videoInterruptedForTest)
+            if (sink2.videoCount != 0 || !relay2.videoInterruptedForTest ||
+                sink2.oversizedPictures != 1)
                 return 13;
+            // The broken picture must not suppress the independent AAC
+            // encoder, even when it was the first callback of the take.
+            for (int i = 0; i < 6; i++) {
+                CMSampleBufferRef pulse = SFPulse(i);
+                if (!pulse)
+                    return 42;
+                [relay2 offer:pulse audio:YES origin:kCMTimeZero];
+                CFRelease(pulse);
+            }
             [relay2 finish:YES];
             [relay2 drainQueueForTest];
+            if (sink2.endCount != 1 || !sink2.endComplete || sink2.firstAudioMs != 0 ||
+                !sink2.audioStepsValid || relay2.acceptedAudioFramesForTest != 9600 ||
+                relay2.lastEmittedAudioEndForTest < 9600 || sink2.audioCount < 10)
+                return 43;
 
             // Negative elapsed and invalid CMTime must be rejected without forwarding.
             SFTestSinkState *sink3 = [[SFTestSinkState alloc] init];

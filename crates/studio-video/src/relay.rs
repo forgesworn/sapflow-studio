@@ -340,11 +340,7 @@ impl Owner {
                         .as_ref()
                         .is_some_and(|v| v.is_empty() || v.len() > MAX_CONFIG_BYTES)
                 {
-                    if self.queue.rescue_audio {
-                        return Ok(self.shed_picture());
-                    }
-                    self.queue.progress.fail(INVALID_PICTURE);
-                    return Err(INVALID_PICTURE);
+                    return self.invalid_picture();
                 }
                 // Measure only work already offered to the publisher. Counting
                 // this picture too would mistake a slow camera, skipped frame
@@ -401,12 +397,25 @@ impl Owner {
         Ok(self.video.target())
     }
 
+    fn invalid_picture(&self) -> Result<u32, &'static str> {
+        if !self.queue.rescue_audio {
+            self.queue.progress.fail(INVALID_PICTURE);
+            return Err(INVALID_PICTURE);
+        }
+        // The native encoder can reject pictures even while its output
+        // is gated. Do not poison a future, explicitly requested restore.
+        if self.queue.discarding.load(Relaxed) {
+            return Ok(self.video.target());
+        }
+        Ok(self.shed_picture())
+    }
+
     fn shed_picture(&self) -> u32 {
         // Dropping one reference picture invalidates further inter
         // frames. Do not let another through until the network worker
         // has switched to audio and asked for a fresh keyframe.
         self.queue.discarding.store(true, Relaxed);
-        self.queue.shed.store(true, Relaxed);
+        self.queue.shed.store(true, Release);
         self.video.target()
     }
 
@@ -448,7 +457,8 @@ pub(crate) fn start(
 }
 
 // SAFETY: the only caller is SFRelay on its serial queue. It retains each
-// sample and configuration until this function returns. All slices are copied.
+// sample and configuration until this function returns. Oversize pictures
+// may report lengths alone. Never access either buffer in that case.
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_offer(
@@ -460,14 +470,18 @@ unsafe extern "C" fn studio_offer(
     config: *const u8,
     config_size: usize,
 ) -> u32 {
-    if owner.is_null()
-        || data.is_null()
-        || ms < 0
-        || size == 0
-        || size > MAX_PACKET_BYTES
-        || config_size > MAX_CONFIG_BYTES
-        || (config_size > 0 && config.is_null())
-    {
+    if owner.is_null() {
+        return 0;
+    }
+    if size > MAX_PACKET_BYTES || config_size > MAX_CONFIG_BYTES {
+        // Reject the reference in the native encoder too. Its AAC path
+        // stays alive for fallback or the independent secondary sender.
+        if !audio {
+            let _ = unsafe { &*owner }.invalid_picture();
+        }
+        return 0;
+    }
+    if data.is_null() || ms < 0 || size == 0 || (config_size > 0 && config.is_null()) {
         return 0;
     }
     let sender = unsafe { &mut *owner };
@@ -672,6 +686,56 @@ fn picture_limit_reserves_the_flv_header_without_charging_the_config_twice() {
             ));
         }
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn oversized_native_picture_signals_the_owner_without_reading_any_bytes() {
+    for rescue_audio in [true, false] {
+        for (size, config_size) in [(MAX_PACKET_BYTES + 1, 0), (8, MAX_CONFIG_BYTES + 1)] {
+            let (tx, rx) = mpsc::sync_channel(2);
+            let mut owner = Owner {
+                secondary: None,
+                tx,
+                queue: Arc::new(Queue {
+                    rescue_audio,
+                    ..Queue::default()
+                }),
+                video: VideoBudget::default(),
+                newest: 0,
+                rate: Arc::default(),
+            };
+            // SAFETY: the live owner is exclusive. Both payloads are
+            // explicitly absent on these rejected lengths.
+            let accepted = unsafe {
+                studio_offer(
+                    &mut owner,
+                    false,
+                    23,
+                    std::ptr::null(),
+                    size,
+                    std::ptr::null(),
+                    config_size,
+                )
+            };
+            assert_eq!(accepted, 0);
+            assert!(rx.try_recv().is_err());
+            if rescue_audio {
+                assert!(owner.queue.shed.load(Acquire));
+                assert!(owner.queue.discarding.load(Relaxed));
+                owner.offer(0, Packet::Sound(vec![1])).unwrap();
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Message::Sample(_, 0, _, Packet::Sound(_)))
+                ));
+            } else {
+                assert_eq!(
+                    owner.queue.progress.read(),
+                    StreamStatus::Failed(INVALID_PICTURE)
+                );
+            }
+        }
     }
 }
 
