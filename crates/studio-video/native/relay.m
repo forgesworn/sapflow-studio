@@ -426,7 +426,8 @@ enum {
     return ok;
 }
 
-- (BOOL)forward:(CMSampleBufferRef)sample audio:(BOOL)audio origin:(CMTime)origin {
+- (BOOL)forward:(CMSampleBufferRef)sample audio:(BOOL)audio origin:(CMTime)origin
+        reported:(BOOL *)reported {
     if (!_owner)
         return NO;
     CMTime elapsed = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sample), origin);
@@ -437,11 +438,43 @@ enum {
     if (!audio && length > SFMaxVideoPacketBytes) {
         // Report only lengths. The publisher can shed this GOP before the
         // next AAC, without mapping or copying a rejected video buffer.
+        *reported = YES;
         _sink->offer(_owner, false, 0, NULL, length, NULL, 0);
         return NO;
     }
     if (!length || (audio && length > SFMaxAudioBlockBytes))
         return NO;
+    // Some CMBlockBuffers are fragmented. Reject unusable keyframes before
+    // mapping or copying any of the compressed picture.
+    NSData *config = nil;
+    if (!audio) {
+        NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
+        if (![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue]) {
+            CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+            if (!format)
+                return NO;
+            NSDictionary *atoms = (__bridge NSDictionary *)CMFormatDescriptionGetExtension(
+                format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+            if (![atoms isKindOfClass:NSDictionary.class])
+                return NO;
+            config = atoms[@"avcC"];
+            if (![config isKindOfClass:NSData.class] || !config.length)
+                return NO;
+            if (config.length > SFMaxConfigBytes) {
+                *reported = YES;
+                _sink->offer(_owner, false, 0, NULL, length, NULL, config.length);
+                return NO;
+            }
+            // Ask CoreMedia for the encoder's parameter sets only after
+            // bounding the avcC. An IDR without its SPS and PPS cannot open.
+            size_t count = 0;
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL,
+                                                                    &count, NULL) || count < 2)
+                return NO;
+        }
+        if (!_sentVideo && !config)
+            return NO;
+    }
     char *bytes = NULL;
     size_t contiguous = 0;
     __attribute__((objc_precise_lifetime)) NSMutableData *copy = nil;
@@ -470,26 +503,6 @@ enum {
             return NO;
         return [self encode:bytes frames:(UInt32)(length / 8) time:scaled.value];
     }
-    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
-    NSData *config = nil;
-    if (![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue]) {
-        CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
-        if (!format)
-            return NO;
-        NSDictionary *atoms = (__bridge NSDictionary *)CMFormatDescriptionGetExtension(
-            format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
-        if (![atoms isKindOfClass:NSDictionary.class])
-            return NO;
-        config = atoms[@"avcC"];
-        if (![config isKindOfClass:NSData.class] || !config.length)
-            return NO;
-        if (config.length > SFMaxConfigBytes) {
-            _sink->offer(_owner, false, 0, NULL, length, NULL, config.length);
-            return NO;
-        }
-    }
-    if (!_sentVideo && !config)
-        return NO;
     CMTime scaled = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default);
     if (!CMTIME_IS_NUMERIC(scaled) || scaled.value < 0)
         return NO;
@@ -534,39 +547,40 @@ enum {
         atomic_store(&_protectTail, true);
 }
 
-- (void)failVideoForState:(uint64_t)expected {
+// Return true once per interrupted live encoder generation. Only the
+// serial relay queue may use the Rust owner, including for loss reports.
+- (BOOL)interruptVideoForState:(uint64_t)expected {
     if (atomic_load(&_protectTail)) {
         // Preserve every preceding reference already queued, and stop
         // accepting pictures dependent on a broken one. Keep all AAC.
         if (expected == atomic_load(&_videoState))
             atomic_store(&_brokenTail, true);
-        return;
+        return NO;
     }
-    if (_adaptive && _hasAudio) {
-        // The independent SRT sender lives on the same owner. Keep feeding AAC.
-        // The primary interleaver can shed the picture or report a stalled track.
-        if ((expected & 1) == 0)
-            atomic_compare_exchange_strong(&_videoState, &expected, expected + 1);
-        return;
-    }
+    if (_adaptive && _hasAudio)
+        return !(expected & 1) &&
+               atomic_compare_exchange_strong(&_videoState, &expected, expected + 1);
     if (!atomic_exchange(&_failed, true))
         dispatch_async(_queue, ^{
             [self close:NO];
+        });
+    return NO;
+}
+
+- (void)reportVideoLoss:(uint64_t)expected {
+    if (_owner && !atomic_load(&_failed) && atomic_load(&_videoState) == expected + 1)
+        _sink->offer(_owner, false, 0, NULL, 0, NULL, 0);
+}
+
+- (void)failVideoForState:(uint64_t)expected {
+    if ([self interruptVideoForState:expected])
+        dispatch_async(_queue, ^{
+            [self reportVideoLoss:expected];
         });
 }
 
 - (void)failVideo {
-    if (_adaptive && _hasAudio) {
-        uint64_t state = atomic_load(&_videoState);
-        while ((state & 1) == 0 &&
-               !atomic_compare_exchange_weak(&_videoState, &state, state + 1)) {
-        }
-        return;
-    }
-    if (!atomic_exchange(&_failed, true))
-        dispatch_async(_queue, ^{
-            [self close:NO];
-        });
+    [self failVideoForState:atomic_load(&_videoState)];
 }
 
 - (BOOL)adoptOpeningEncoder:(VTCompressionSessionRef)encoder {
@@ -860,11 +874,15 @@ enum {
     }
     CFRetain(sample);
     dispatch_async(_queue, ^{
+        BOOL reported = NO;
         if (self->_owner && !atomic_load(&self->_failed) &&
             (audio || (!self->_discardTail && videoState == atomic_load(&self->_videoState))) &&
-            ![self forward:sample audio:audio origin:origin]) {
+            ![self forward:sample audio:audio origin:origin reported:&reported]) {
             if (!audio) {
-                [self failVideoForState:videoState];
+                // Already on the owner queue. Tell the publisher before the
+                // next AAC, unless the rejected lengths have done so.
+                if ([self interruptVideoForState:videoState] && !reported)
+                    [self reportVideoLoss:videoState];
                 // A rejected reference invalidates even followers already
                 // admitted to this serial queue. Audio is independent.
                 self->_discardTail = atomic_load(&self->_brokenTail);
@@ -1032,6 +1050,7 @@ enum {
 @property(nonatomic) BOOL requestKeyframeNext;
 @property(nonatomic) NSUInteger videoCount;
 @property(nonatomic) NSUInteger oversizedPictures;
+@property(nonatomic) NSUInteger pictureLosses;
 @property(nonatomic) NSUInteger audioCount;
 @property(nonatomic) NSUInteger endCount;
 @property(nonatomic) BOOL endComplete;
@@ -1069,6 +1088,12 @@ enum {
 static uint32_t testSinkOffer(void *owner, bool audio, int64_t ms, const void *data, size_t size,
                               const void *config, size_t configSize) {
     SFTestSinkState *state = (__bridge SFTestSinkState *)owner;
+    if (!audio && !data && !config && !size && !configSize) {
+        if (state.endCount)
+            state.sawOfferAfterEnd = YES;
+        state.pictureLosses++;
+        return 0;
+    }
     if (!audio && !data && !config &&
         (size > SFMaxVideoPacketBytes || configSize > SFMaxConfigBytes)) {
         state.oversizedPictures++;
@@ -1137,15 +1162,15 @@ static const SFRelaySink SFTestSink = {
     .end = testSinkEnd,
 };
 
-static CMSampleBufferRef makeTestH264Sample(CMTime pts, BOOL sync,
-                                            size_t payloadSize) CF_RETURNS_RETAINED {
+static CMSampleBufferRef makeTestVideo(CMTime pts, BOOL sync, size_t payloadSize,
+                                        NSData *config) CF_RETURNS_RETAINED {
     static const uint8_t kTestAvcC[] = {
         0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1f,
         0x01, 0x00, 0x02, 0x68, 0xee
     };
     NSDictionary *ext = @{
         (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms : @{
-            @"avcC" : [NSData dataWithBytes:kTestAvcC length:sizeof(kTestAvcC)]
+            @"avcC" : config ?: [NSData dataWithBytes:kTestAvcC length:sizeof(kTestAvcC)]
         }
     };
     CMVideoFormatDescriptionRef format = NULL;
@@ -1193,6 +1218,11 @@ static CMSampleBufferRef makeTestH264Sample(CMTime pts, BOOL sync,
         CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
     }
     return sample;
+}
+
+static CMSampleBufferRef makeTestH264Sample(CMTime pts, BOOL sync,
+                                            size_t payloadSize) CF_RETURNS_RETAINED {
+    return makeTestVideo(pts, sync, payloadSize, nil);
 }
 
 static CMSampleBufferRef makeTestAudioSample(double sampleRate, UInt32 channels, UInt32 frames,
@@ -1403,7 +1433,8 @@ static BOOL testBlockedOpeningRetry(CVPixelBufferRef pixel, BOOL adaptive) {
         [relay video:pixel time:CMTimeMake(i + 61, 30) duration:duration origin:kCMTimeZero];
     }
     [relay drainQueueForTest];
-    ok = ok && relay.videoInterruptedForTest == adaptive && sink.audioCount && !sink.videoCount;
+    ok = ok && relay.videoInterruptedForTest == adaptive && sink.audioCount && !sink.videoCount &&
+         sink.pictureLosses == (adaptive ? 1 : 0);
     [relay finish:YES];
     [relay drainQueueForTest];
     dispatch_semaphore_signal(video.allowCreate);
@@ -1413,6 +1444,65 @@ static BOOL testBlockedOpeningRetry(CVPixelBufferRef pixel, BOOL adaptive) {
            sink.endComplete && sink.endCount == 1 && sink.audioStepsValid && !sink.sawOfferAfterEnd;
 }
 
+static BOOL testOpeningPictureLoss(CVPixelBufferRef pixel) {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        SFTestSinkState *sink = [SFTestSinkState new];
+        SFFakeVideoState *video = [SFFakeVideoState new];
+        SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                                   sink:&SFTestSink videoOps:&SFFakeVideoOps
+                                               videoCtx:(__bridge void *)video];
+        relay.adaptive = YES;
+        relay.hasAudio = YES;
+        if (scenario == 0) {
+            video.mode = SFFakeEncodeHoldHandler;
+            testVideoAtFrame(relay, pixel, 0);
+            if (video.heldHandlers.count != 1)
+                return NO;
+            video.heldHandlers[0](noErr, kVTEncodeInfo_FrameDropped, NULL);
+            video.heldHandlers[0](kVTVideoEncoderMalfunctionErr, 0, NULL);
+            [video.heldHandlers removeAllObjects];
+        } else {
+            NSData *config = nil;
+            if (scenario == 2)
+                config = [NSData data];
+            else if (scenario == 3)
+                config = [NSMutableData dataWithLength:SFMaxConfigBytes + 1];
+            else if (scenario == 4)
+                config = [NSData dataWithBytes:"bad" length:3];
+            CMSampleBufferRef idr = makeTestVideo(kCMTimeZero, YES, 64, config);
+            if (!idr)
+                return NO;
+            if (scenario == 1) {
+                [relay pauseQueueForTest:YES];
+                for (int i = 0; i < 17; ++i)
+                    [relay offer:idr audio:NO origin:kCMTimeZero];
+                [relay pauseQueueForTest:NO];
+            } else {
+                [relay offer:idr audio:NO origin:kCMTimeZero];
+            }
+            CFRelease(idr);
+        }
+        [relay drainQueueForTest];
+        if (!relay.videoInterruptedForTest || sink.videoCount || sink.endCount ||
+            sink.oversizedPictures != (scenario == 3) || sink.pictureLosses != (scenario != 3))
+            return NO;
+        for (int i = 0; i < 6; ++i) {
+            CMSampleBufferRef audio = SFPulse(i);
+            if (!audio)
+                return NO;
+            [relay offer:audio audio:YES origin:kCMTimeZero];
+            CFRelease(audio);
+        }
+        [relay finish:YES];
+        [relay drainQueueForTest];
+        if (!sink.endComplete || sink.endCount != 1 || sink.sawOfferAfterEnd ||
+            !sink.audioStepsValid || sink.firstAudioMs != 0 || sink.audioCount < 10 ||
+            relay.acceptedAudioFramesForTest != 9600 || relay.lastEmittedAudioEndForTest < 9600)
+            return NO;
+    }
+    return YES;
+}
+
 int sf_relay_sync_vt_error_recovery_selftest(void) {
     @autoreleasepool {
         if (!sf_movie_flight_selftest())
@@ -1420,6 +1510,10 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
         CVPixelBufferRef pixel = SFPattern(0);
         if (!pixel)
             return 1;
+        if (!testOpeningPictureLoss(pixel)) {
+            CVPixelBufferRelease(pixel);
+            return 24;
+        }
         if (!testBlockedOpeningRetry(pixel, YES) || !testBlockedOpeningRetry(pixel, NO)) {
             CVPixelBufferRelease(pixel);
             return 23;
@@ -1501,7 +1595,9 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
                     time:CMTimeMake(0, 30)
                 duration:CMTimeMake(1, 30)
                   origin:kCMTimeZero];
-            if (relay.inFlightForTest != 0 || !relay.videoInterruptedForTest) {
+            [relay drainQueueForTest];
+            if (relay.inFlightForTest != 0 || !relay.videoInterruptedForTest ||
+                sink.pictureLosses != 1) {
                 CVPixelBufferRelease(pixel);
                 return 7;
             }
@@ -1514,6 +1610,7 @@ int sf_relay_sync_vt_error_recovery_selftest(void) {
             [relay finish:YES];
             [relay drainQueueForTest];
             if (sink.videoCount != 1 || relay.inFlightForTest != 0 || sink.endCount != 1 ||
+                sink.pictureLosses != 1 ||
                 !sink.endComplete) {
                 CVPixelBufferRelease(pixel);
                 return 8;
@@ -2242,7 +2339,7 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             [relay finish:YES];
             [relay drainQueueForTest];
             CVPixelBufferRelease(pixel);
-            if (video.encodeCount != 3 || relay.skipped != 1 || sink.videoCount != 3 ||
+            if (video.encodeCount != 3 || relay.skipped != 1 || sink.videoCount != 3 || sink.pictureLosses ||
                 !sink.videoMonotonic || !sink.endComplete)
                 return 6;
 
@@ -2273,7 +2370,8 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             CFRelease(d1);
             CFRelease(d2);
             [relay2 drainQueueForTest];
-            if (sink2.videoCount != 2 || !relay2.videoInterruptedForTest || sink2.endCount != 0)
+            if (sink2.videoCount != 2 || !relay2.videoInterruptedForTest || sink2.endCount != 0 ||
+                sink2.pictureLosses != 1)
                 return 8;
             [relay2 finish:YES];
             [relay2 drainQueueForTest];
@@ -2296,7 +2394,7 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             [relay offer:pFirst audio:NO origin:kCMTimeZero];
             CFRelease(pFirst);
             [relay drainQueueForTest];
-            if (sink.videoCount != 0 || !relay.videoInterruptedForTest)
+            if (sink.videoCount != 0 || !relay.videoInterruptedForTest || sink.pictureLosses != 1)
                 return 11;
             [relay finish:YES];
             [relay drainQueueForTest];
@@ -2316,7 +2414,7 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             CFRelease(huge);
             [relay2 drainQueueForTest];
             if (sink2.videoCount != 0 || !relay2.videoInterruptedForTest ||
-                sink2.oversizedPictures != 1)
+                sink2.oversizedPictures != 1 || sink2.pictureLosses)
                 return 13;
             // The broken picture must not suppress the independent AAC
             // encoder, even when it was the first callback of the take.
@@ -2348,7 +2446,7 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             [relay3 offer:early audio:NO origin:CMTimeMake(100, 1000)];
             CFRelease(early);
             [relay3 drainQueueForTest];
-            if (sink3.videoCount != 0 || !relay3.videoInterruptedForTest)
+            if (sink3.videoCount != 0 || !relay3.videoInterruptedForTest || sink3.pictureLosses != 1)
                 return 19;
             [relay3 finish:YES];
             [relay3 drainQueueForTest];

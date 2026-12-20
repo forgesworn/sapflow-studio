@@ -512,8 +512,8 @@ pub(crate) fn start(
 }
 
 // SAFETY: the only caller is SFRelay on its serial queue. It retains each
-// sample and configuration until this function returns. Oversize pictures
-// may report lengths alone. Never access either buffer in that case.
+// sample and configuration until this function returns. Lost pictures use
+// an empty offer, oversize pictures only lengths. Never access those buffers.
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_offer(
@@ -526,6 +526,16 @@ unsafe extern "C" fn studio_offer(
     config_size: usize,
 ) -> u32 {
     if owner.is_null() {
+        return 0;
+    }
+    if !audio && size == 0 && data.is_null() && config_size == 0 && config.is_null() {
+        // A native encoder interruption, including a lost callback. Keep
+        // the independent secondary alive and respect the operator's opt-in.
+        let sender = unsafe { &*owner };
+        if sender.queue.rescue_audio {
+            let gate = &sender.queue.gate;
+            gate.shed(gate.ticket());
+        }
         return 0;
     }
     if size > MAX_PACKET_BYTES || config_size > MAX_CONFIG_BYTES {
@@ -741,6 +751,46 @@ fn picture_limit_reserves_the_flv_header_without_charging_the_config_twice() {
                 Ok(Message::Sample(_, 70, _, Packet::Sound(_)))
             ));
         }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_encoder_loss_gates_only_the_opted_in_picture_track() {
+    for rescue_audio in [true, false] {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut owner = Owner {
+            secondary: None,
+            tx,
+            queue: Arc::new(Queue {
+                rescue_audio,
+                ..Queue::default()
+            }),
+            video: VideoBudget::default(),
+            newest: 0,
+            rate: Arc::default(),
+        };
+        // SAFETY: the exclusive owner receives the native no-payload marker.
+        let result = unsafe {
+            studio_offer(
+                &mut owner,
+                false,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(owner.queue.gate.lost(), rescue_audio);
+        assert_eq!(owner.queue.gate.ticket().is_none(), rescue_audio);
+        assert_eq!(owner.queue.progress.read(), StreamStatus::Starting);
+        owner.offer(0, Packet::Sound(vec![7])).unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(Message::Sample(_, 0, _, Packet::Sound(data))) if data == [7])
+        );
         assert!(rx.try_recv().is_err());
     }
 }
