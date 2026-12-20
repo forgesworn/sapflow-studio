@@ -59,6 +59,7 @@ struct Queue {
     encoded: std::sync::OnceLock<EncodedAudio>,
     sealed: std::sync::OnceLock<()>,
     ended: AtomicBool,
+    ended_at: std::sync::OnceLock<Instant>,
     abandoned: AtomicBool,
     bytes: AtomicUsize,
 }
@@ -368,6 +369,7 @@ impl Owner {
         if let Some(sender) = &self.secondary {
             sender.end();
         }
+        let _ = self.queue.ended_at.set(Instant::now());
         self.queue.ended.store(true, Relaxed);
         let _ = self.queue.sealed.set(());
         let _ = self.tx.try_send(Message::End);

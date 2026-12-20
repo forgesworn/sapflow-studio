@@ -1539,3 +1539,96 @@ fn legacy_sf1_does_not_promise_a_reply_to_a_normal_stop() {
     assert_eq!(progress.read(), StreamStatus::Sent);
     assert!(mock.finish()[0].finished);
 }
+
+#[test]
+fn closing_without_fallback_drains_a_full_opening_and_its_trigger() {
+    let mock = MockRtmp::start(None);
+    let progress = Progress::default();
+    let mut stream =
+        Broadcast::open(mock.server(false), Some(AacRate::Hz48000), progress.clone()).unwrap();
+    for i in 0..112u64 {
+        stream
+            .push(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    for i in 0..2u64 {
+        stream
+            .push(
+                i * 33,
+                Packet::Picture {
+                    avcc: (i == 0).then_some(vec![1, 2]),
+                    data: vec![3],
+                },
+            )
+            .unwrap();
+    }
+    for i in 112..114u64 {
+        stream
+            .push(i * 1024 / 48, Packet::Sound(vec![i as u8]))
+            .unwrap();
+    }
+    progress.end_take();
+    stream
+        .push_closing(
+            114 * 1024 / 48,
+            Packet::Sound(vec![114]),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+    assert!(stream.finish().is_err());
+    let conns = mock.finish();
+    assert!(conns[0].finished);
+    assert_eq!(
+        conns[0].audio.iter().map(|(_, d)| d[0]).collect::<Vec<_>>(),
+        (0..115u8).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_late_picture_without_any_audio_cannot_confirm_an_empty_take() {
+    let (arrived, rx) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::sync_channel(1);
+    let mock = MockRtmp::start(Some(PublishGate {
+        conn_index: 1,
+        arrived,
+        release: gate,
+    }));
+    let dir = TestDir::new("no-sound");
+    let (progress, _, owner) = publisher(mock.server(true), &dir.0, Some(AacRate::Hz48000));
+    let mut owner = owner.unwrap();
+    owner
+        .offer(
+            751,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    owner.end();
+    drop(owner);
+    release.send(()).unwrap();
+    wait_until(Instant::now() + Duration::from_secs(4), || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    assert!(matches!(progress.read(), StreamStatus::Failed(_)));
+    let conns = mock.finish();
+    assert_eq!(conns.len(), 2);
+    assert!(
+        conns
+            .iter()
+            .all(|c| c.finished && c.audio.is_empty() && c.video.is_empty())
+    );
+}
+
+#[test]
+fn handshake_time_counts_against_the_non_renewable_tail_budget() {
+    let queue = Queue::default();
+    let now = Instant::now();
+    let mut budget = StopBudget::default();
+    budget.limit(true, now);
+    queue.ended_at.set(now - Duration::from_secs(5)).unwrap();
+    budget.observe(&queue);
+    assert_eq!(budget.limit(true, now), Some(now + Duration::from_secs(10)));
+}

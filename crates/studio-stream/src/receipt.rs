@@ -199,7 +199,7 @@ pub struct Tail {
     confirm_close: bool,
     bytes: usize,
     units: VecDeque<(u64, Vec<u8>)>,
-    attempted: bool,
+    pub(super) attempted: bool,
 }
 
 impl Tail {

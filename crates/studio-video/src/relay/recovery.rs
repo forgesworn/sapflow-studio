@@ -346,6 +346,7 @@ impl Link<'_> {
             }
             let due = Instant::now() + Duration::from_millis(wait);
             loop {
+                budget.observe(self.queue);
                 if budget
                     .limit(*ended, Instant::now())
                     .is_some_and(|until| Instant::now() >= until)
@@ -380,6 +381,7 @@ impl Link<'_> {
                 budget.limit(*ended, Instant::now()),
             ) {
                 Ok(stream) => {
+                    budget.observe(self.queue);
                     // On a successful rescue the drain owns End as well as
                     // the final queued samples. Do not consume it as a
                     // cancelled retry after the peer has accepted us.
@@ -495,6 +497,14 @@ fn congested_since_open(at: Instant, opened: Instant, now: Instant) -> bool {
 struct StopBudget(Option<Instant>);
 
 impl StopBudget {
+    // A handshake already in progress can outlive the encoder. Charge
+    // its remaining time to the same budget as all subsequent retries.
+    fn observe(&mut self, queue: &Queue) {
+        if let Some(at) = queue.ended_at.get() {
+            let deadline = *at + Duration::from_secs(12) + studio_stream::DRAIN_TIMEOUT;
+            self.0 = Some(self.0.unwrap_or(deadline).min(deadline));
+        }
+    }
     fn limit(&mut self, ending: bool, now: Instant) -> Option<Instant> {
         if ending {
             self.0
@@ -555,12 +565,14 @@ pub(super) fn publish(
     };
     let mut restoring: Option<Instant> = None;
     let mut first = Some(first);
+    let mut empty_rescue = None;
     let mut budget = StopBudget::default();
     loop {
         let message = match first.take() {
             Some(message) => message,
             None => next()?,
         };
+        budget.observe(queue);
         let status = progress.read();
         if status == StreamStatus::Stopping {
             return stream.stop_sending();
@@ -569,6 +581,9 @@ pub(super) fn publish(
             return Err(INTERRUPTED);
         }
         let Message::Sample(at, ms, size, packet) = message else {
+            if let Some(confirmed) = empty_rescue {
+                return stream.finish_unused_restore(confirmed, budget.limit(true, Instant::now()));
+            }
             if fallback && !progress.ending() {
                 return link.finish_music(stream, epoch.origin.unwrap_or(0), &mut budget);
             }
@@ -608,6 +623,8 @@ pub(super) fn publish(
             queue.sent.fetch_max(ms, Relaxed);
             continue;
         };
+        // Discarded pictures do not start a new sound-only publication.
+        empty_rescue = None;
         let restore = candidate
             // Reserve the recorder roll before closing a healthy audio
             // connection. A simultaneous stop or refusal must leave it open.
@@ -812,6 +829,7 @@ pub(super) fn publish(
 
                 let opening_deadline = Instant::now() + studio_stream::DRAIN_TIMEOUT;
                 while let Some((time, packet)) = held.pop() {
+                    budget.observe(queue);
                     let origin = *epoch.origin.get_or_insert(time);
                     let ms = time
                         .checked_sub(origin)
@@ -878,6 +896,9 @@ pub(super) fn publish(
                 epoch.after = Some(Instant::now());
             }
             if !failed {
+                if link.audio_only && stream.latest_sound().is_none() {
+                    empty_rescue = Some(confirmed);
+                }
                 break;
             }
             if quick || link.audio_only {

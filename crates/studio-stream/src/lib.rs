@@ -572,6 +572,7 @@ impl Wire {
 
     fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
         let mut buf = [0; 16384];
+        let closing = self.publisher.state() == PublisherState::Finishing;
         let mut bytes = Vec::new();
         let mut offset = 0;
         loop {
@@ -584,6 +585,18 @@ impl Wire {
                     let _ = self.drain_reads(&mut buf, deadline);
                 }
                 return Err(err);
+            }
+            // Once closeStream has left the socket, only the terminal
+            // reader may consume the reply. A concurrent pong or an
+            // extra TLS flush must not turn the expected FIN into loss.
+            if closing
+                && offset > 0
+                && offset == bytes.len()
+                && self.socket.flushed()
+                && self.publisher.queued_output_bytes() == 0
+            {
+                self.publisher.recycle_output(bytes);
+                return Ok(());
             }
             self.publisher.tick(self.now()).map_err(protocol)?;
             let drained_read = self.drain_reads(&mut buf, deadline)?;
@@ -609,7 +622,7 @@ impl Wire {
                     }
                     Ok(n) => {
                         offset += n;
-                        if !more_read
+                        if (closing || !more_read)
                             && offset == bytes.len()
                             && self.socket.flushed()
                             && !opening
@@ -747,7 +760,9 @@ impl Ordered {
         // The extra slots are for the native encoder's bounded AAC
         // packets only. Leave eight slots between handover and refusal.
         let limit = if track == 1 && size <= 8192 && (self.opening_audio() || flushing) {
-            112
+            // With fallback disabled the full allowance can still be
+            // occupied at Stop. Reserve exactly one final drain trigger.
+            112 + usize::from(flushing)
         } else {
             48
         };
@@ -1075,9 +1090,10 @@ impl Broadcast {
     /// A clean release from a legacy peer remains valid unless a
     /// receiver receipt explicitly contradicts it.
     pub fn previous_delivered(&self, previous: &Tail, released: bool) -> bool {
-        previous
-            .missing(&self.wire.tail)
-            .map_or_else(|| previous.terminal().unwrap_or(released), |n| n == 0)
+        previous.attempted
+            && previous
+                .missing(&self.wire.tail)
+                .map_or_else(|| previous.terminal().unwrap_or(released), |n| n == 0)
     }
 
     pub fn missing_sound(&self, previous: Tail) -> VecDeque<(u64, Packet)> {
