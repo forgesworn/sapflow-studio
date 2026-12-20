@@ -28,6 +28,47 @@ fn playback_priority() -> Result<(), &'static str> {
     }
 }
 
+// Use the same sort of periodic deadline as an output device. The
+// generated worker has no HAL callback to schedule it. One preemptible
+// half millisecond of computation every ten milliseconds, with a 1 ms
+// constraint. Do not raise the priority of the app, test driver, or I/O.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // One Mach timebase query via the existing locked libc ABI.
+fn playback_deadline() -> Result<(), &'static str> {
+    let error = "Could not schedule the silent monitor on its 10 ms deadline.";
+    let mut scale = libc::mach_timebase_info { numer: 0, denom: 0 };
+    // SAFETY: the Mach call initialises the supplied, correctly sized
+    // structure. Use the existing Darwin ABI binding for this audit.
+    let status = unsafe { libc::mach_timebase_info(&mut scale) };
+    if status != 0 || scale.numer == 0 || scale.denom == 0 {
+        return Err(error);
+    }
+    let ticks = |ns: u64| {
+        u32::try_from(ns * u64::from(scale.denom) / u64::from(scale.numer))
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or(error)
+    };
+    let mut policy = libc::thread_time_constraint_policy {
+        period: ticks(PERIOD.as_nanos() as u64)?,
+        computation: ticks(500_000)?,
+        constraint: ticks(1_000_000)?,
+        preemptible: 1,
+    };
+    // SAFETY: the thread port is borrowed from the live calling thread.
+    // The policy and word count are the matching Darwin ABI pair and
+    // thread_policy_set copies the fields synchronously.
+    let result = unsafe {
+        libc::thread_policy_set(
+            libc::pthread_mach_thread_np(libc::pthread_self()),
+            libc::THREAD_TIME_CONSTRAINT_POLICY as libc::thread_policy_flavor_t,
+            std::ptr::from_mut(&mut policy).cast(),
+            libc::THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+        )
+    };
+    if result == 0 { Ok(()) } else { Err(error) }
+}
+
 #[derive(Clone, Copy)]
 struct Timing {
     at_ms: u64,
@@ -205,6 +246,11 @@ impl MonitorAudit {
                 // Keep logging off the playback clock, including on failure.
                 let mut rebuffer = [None; 12];
                 let mut worst = None;
+                #[cfg(target_os = "macos")]
+                if let Err(error) = playback_deadline() {
+                    output.control.stop();
+                    return Err(error);
+                }
                 output.control.enable();
                 let mut next = Instant::now();
                 let mut previous = next;
@@ -303,6 +349,42 @@ mod tests {
             assert_eq!(result, 0);
             assert!(matches!(class, QOS_CLASS_USER_INTERACTIVE));
             assert_eq!(priority, 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dedicated_worker_has_a_bounded_periodic_budget() {
+        thread::spawn(|| {
+            playback_priority().unwrap();
+            playback_deadline().unwrap();
+            let mut policy = libc::thread_time_constraint_policy {
+                period: 0,
+                computation: 0,
+                constraint: 0,
+                preemptible: 0,
+            };
+            let mut count = libc::THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+            let mut default = 0;
+            // SAFETY: all pointers refer to independent writable values;
+            // the requested type and size match this policy.
+            let status = unsafe {
+                libc::thread_policy_get(
+                    libc::pthread_mach_thread_np(libc::pthread_self()),
+                    libc::THREAD_TIME_CONSTRAINT_POLICY as libc::thread_policy_flavor_t,
+                    std::ptr::from_mut(&mut policy).cast(),
+                    &mut count,
+                    &mut default,
+                )
+            };
+            assert_eq!(status, 0);
+            assert_eq!(default, 0);
+            assert_eq!(count, libc::THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+            assert!(policy.computation > 0);
+            assert_eq!(policy.period, policy.constraint * 10);
+            assert_eq!(policy.constraint, policy.computation * 2);
         })
         .join()
         .unwrap();
