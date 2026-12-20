@@ -3,8 +3,12 @@
 Studio can send the same stereo AAC audio to a separate SRT receiver while
 the main RTMP or RTMPS stream runs. Each connection has its own queue. If
 the main connection fails, the second feed can continue while Studio is
-still encoding sound. **The public player does not switch automatically.**
-Agree with the operator in advance how to monitor and select the other feed.
+still encoding sound. A standalone receiver needs an operator to select the second
+feed. V4V can switch automatically when the organiser has armed a matching
+backup for the live act and its readiness checks pass. Check that the
+**public player** stays audible in a private rehearsal with the primary
+disconnected. A transport acknowledgement cannot verify this. Rehearse a
+manual switch, a private hold and the return to air too.
 
 ## Try it on this computer
 
@@ -45,7 +49,7 @@ Agree with the operator in advance how to monitor and select the other feed.
 - The secondary indicator confirms an acknowledgement of initial audio
   by the transport. Monitor the receiver to check playback. If its queue
   fills, Studio stops that feed and reports the failure. A normal end of
-  take allows up to three seconds to drain it.
+  take allows up to five seconds to drain it.
 - Both streams share the mixer, encoder and computer, and can share an
   uplink. Rehearse with both running and keep an independent recorder for
   the performance.
