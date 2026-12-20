@@ -79,16 +79,15 @@ impl Backlog {
     }
 }
 
-// A first reconnect can keep both tracks. Queue the opening pair until
-// the publisher knows the earliest sound and picture to present. Leave
-// headroom under Ordered's one-second limit and its 48-packet audio queue.
+// A first reconnect can keep both tracks. Wait for two pictures and one
+// actual AAC unit. An EOF between them must leave the new socket unused.
+// Bound the entire GOP under Ordered's one-second and 48-picture limits.
 const MAX_HOLD: Duration = studio_stream::OPENING_HOLD;
+const MAX_OPENING_PICTURES: usize = 48;
 
 struct Opening {
     origin: u64,
-    first_ms: u64,
-    first: Packet,
-    second: (u64, Packet),
+    pictures: Vec<(u64, Packet)>,
 }
 
 enum Restart {
@@ -241,7 +240,8 @@ impl Link<'_> {
 
     fn opening(&self, held: &mut Backlog, anchor: Option<u64>) -> Result<Restart> {
         let start = Instant::now();
-        let mut key: Option<(u64, Packet)> = None;
+        let mut pictures = Vec::new();
+        let mut bytes = 0usize;
         let mut requested = false;
         loop {
             let status = self.progress.read();
@@ -269,40 +269,48 @@ impl Link<'_> {
             self.queue.consumed(size, &packet);
             if matches!(packet, Packet::Sound(_)) {
                 held.push(ms, packet);
+            } else {
+                if pictures.is_empty() && !matches!(packet, Packet::Picture { avcc: Some(_), .. }) {
+                    continue;
+                }
+                bytes = bytes.saturating_add(size);
+                let avcc_changed = matches!(
+                    (pictures.first(), &packet),
+                    (
+                        Some((_, Packet::Picture { avcc: Some(old), .. })),
+                        Packet::Picture { avcc: Some(new), .. }
+                    ) if old != new
+                );
+                if pictures.len() >= MAX_OPENING_PICTURES
+                    || bytes > PICTURE_BYTES
+                    || pictures.last().is_some_and(|(at, _)| ms <= *at)
+                    || avcc_changed
+                {
+                    return Ok(Restart::AudioOnly);
+                }
+                pictures.push((ms, packet));
+            }
+            if pictures.len() < 2 {
                 continue;
             }
-            let Some((first_ms, first)) = key else {
-                if matches!(packet, Packet::Picture { avcc: Some(_), .. }) {
-                    key = Some((ms, packet));
-                }
-                continue;
-            };
             // A discarded candidate keyframe is not part of the new clock.
             // Use the actual first AAC timestamp if known. Its 21/22 or
             // 23/24 ms step need not equal the lower bound in the anchor.
+            let first_ms = pictures[0].0;
             let origin = held
                 .sound
                 .front()
                 .map(|(t, _)| *t)
                 .or(anchor)
                 .map_or(first_ms, |lead| first_ms.min(lead));
-            let latest = held.sound.back().map_or(ms, |(t, _)| ms.max(*t));
-            let avcc_changed = matches!(
-                (&first, &packet),
-                (
-                    Packet::Picture { avcc: Some(old), .. },
-                    Packet::Picture { avcc: Some(new), .. }
-                ) if old != new
-            );
-            if ms <= first_ms || avcc_changed || Duration::from_millis(latest - origin) > MAX_HOLD {
+            let last_ms = pictures.last().unwrap().0;
+            let latest = held.sound.back().map_or(last_ms, |(t, _)| last_ms.max(*t));
+            if Duration::from_millis(latest - origin) > MAX_HOLD {
                 return Ok(Restart::AudioOnly);
             }
-            return Ok(Restart::Pair(Opening {
-                origin,
-                first_ms: first_ms - origin,
-                first,
-                second: (ms - origin, packet),
-            }));
+            if !held.sound.is_empty() {
+                return Ok(Restart::Pair(Opening { origin, pictures }));
+            }
         }
     }
 
@@ -791,6 +799,11 @@ pub(super) fn publish(
                 let opening = if ended || held.exceeds_hold() {
                     Restart::AudioOnly
                 } else {
+                    // The restore candidate itself has been discarded. Only
+                    // the fresh keyframe requested by opening() can be used.
+                    if restore {
+                        queue.sent.fetch_max(ms, Relaxed);
+                    }
                     queue.discarding.store(false, Relaxed);
                     link.opening(&mut held, next_audio)?
                 };
@@ -817,8 +830,9 @@ pub(super) fn publish(
                     continue;
                 };
                 epoch.origin = Some(opening.origin);
-                stream.push(opening.first_ms, opening.first)?;
-                stream.push(opening.second.0, opening.second.1)?;
+                for (at, picture) in opening.pictures {
+                    stream.push(at - opening.origin, picture)?;
+                }
             }
             if link.audio_only || quick {
                 // Keep the original spacing. Drain at network speed without
@@ -1420,6 +1434,9 @@ mod tests {
             None
         } else {
             owner.offer(second_picture, picture(false, 3)).unwrap();
+            if sound.is_none() {
+                owner.offer(anchor, Packet::Sound(vec![4])).unwrap();
+            }
             // A discarded earlier key or rounded-down AAC step must not
             // move the real first held unit, even at the 750 ms limit.
             let result = link.opening(&mut held, Some(anchor)).unwrap();
@@ -1427,7 +1444,12 @@ mod tests {
             assert!(!owner.take_keyframe_request());
             match result {
                 Restart::Pair(pair) => Some(pair),
-                Restart::AudioOnly => None,
+                Restart::AudioOnly => {
+                    // A late picture can reject the pair before the first
+                    // AAC arrives. The handover still owns that unit.
+                    assert!(!link.prepare_handover(&mut held));
+                    None
+                }
                 Restart::End => panic!("encoder still open"),
             }
         };
@@ -1442,7 +1464,7 @@ mod tests {
                 ]
             );
         } else {
-            assert!(held.sound.is_empty());
+            assert_eq!(held.sound, [(anchor, vec![4])]);
         }
         (opening, held)
     }
@@ -1455,7 +1477,7 @@ mod tests {
         };
         let next = clock.next_sound(Some(500), Some(AacRate::Hz48000)).unwrap();
         let new = opening_with_audio(None, 1000, false, next).0.unwrap();
-        assert_eq!((new.origin, new.first_ms), (921, 46));
+        assert_eq!((new.origin, new.pictures[0].0 - new.origin), (921, 46));
         let mut clock = Epoch {
             origin: Some(new.origin),
             after: None,
@@ -1478,15 +1500,22 @@ mod tests {
         let (opening, _) = quick_opening(625, 1000, false);
         let opening = opening.unwrap();
         assert_eq!(opening.origin, 625);
-        assert_eq!(opening.first_ms, 342);
-        assert!(matches!(opening.first, Packet::Picture { avcc: Some(_), data } if data == [2]));
+        assert_eq!(opening.pictures.len(), 2);
+        assert_eq!(opening.pictures[0].0 - opening.origin, 342);
         assert!(
-            matches!(opening.second, (375, Packet::Picture { avcc: None, data }) if data == [3])
+            matches!(&opening.pictures[0].1, Packet::Picture { avcc: Some(_), data } if data == &[2])
+        );
+        assert_eq!(opening.pictures[1].0 - opening.origin, 375);
+        assert!(
+            matches!(&opening.pictures[1].1, Packet::Picture { avcc: None, data } if data == &[3])
         );
         // If audio starts after the keyframe it must not move video later.
         let (opening, _) = quick_opening(978, 1034, false);
         let opening = opening.unwrap();
-        assert_eq!((opening.origin, opening.first_ms), (967, 0));
+        assert_eq!(
+            (opening.origin, opening.pictures[0].0 - opening.origin),
+            (967, 0)
+        );
     }
 
     #[test]

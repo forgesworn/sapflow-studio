@@ -530,6 +530,29 @@ fn prepare_handover_returns_true_after_collecting_audio_up_to_end() {
 
 #[test]
 fn empty_backlog_restore_switches_to_audio_only_on_stalled_frame_three() {
+    restore_after_pair(PairTail::Stall);
+}
+
+#[test]
+fn final_restore_pair_after_the_last_aac_leaves_the_unused_socket_empty() {
+    restore_after_pair(PairTail::End);
+}
+
+#[test]
+fn delayed_aac_releases_all_dependent_pictures_or_rescues_on_the_picture_limit() {
+    restore_after_pair(PairTail::LateAudio);
+    restore_after_pair(PairTail::Full);
+}
+
+#[derive(PartialEq)]
+enum PairTail {
+    End,
+    Stall,
+    LateAudio,
+    Full,
+}
+
+fn restore_after_pair(tail: PairTail) {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mock = MockRtmp::start(None);
     let dir = TestDir::new("empty-restore-switch");
@@ -604,28 +627,43 @@ fn empty_backlog_restore_switches_to_audio_only_on_stalled_frame_three() {
         }
     ));
 
-    // Frame 3 at +1000 ms plus subsequent AAC must switch cleanly to AudioOnly.
-    owner
-        .offer(
-            open2_ms + 1000,
-            Packet::Picture {
-                avcc: None,
-                data: vec![3],
-            },
-        )
-        .unwrap();
-    for _ in 0..10 {
-        owner
-            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
-            .unwrap();
-        next_i += 1;
-    }
-    wait_until(deadline, || progress.read() == StreamStatus::AudioOnly);
-    for _ in 0..5 {
-        owner
-            .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
-            .unwrap();
-        next_i += 1;
+    // A stalled third frame or a full opening must fall back without
+    // sending an incomplete dependency chain. Otherwise keep every frame.
+    if tail != PairTail::End {
+        let (count, step) = match tail {
+            PairTail::Full => (MAX_OPENING_PICTURES - 1, 1),
+            PairTail::Stall => (1, 1000),
+            _ => (1, 33),
+        };
+        for n in 1..=count {
+            owner
+                .offer(
+                    open2_ms + n as u64 * step,
+                    Packet::Picture {
+                        avcc: None,
+                        data: vec![4],
+                    },
+                )
+                .unwrap();
+        }
+        for _ in 0..10 {
+            owner
+                .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+                .unwrap();
+            next_i += 1;
+        }
+        let status = if tail == PairTail::LateAudio {
+            StreamStatus::Sending
+        } else {
+            StreamStatus::AudioOnly
+        };
+        wait_until(deadline, || progress.read() == status);
+        for _ in 0..5 {
+            owner
+                .offer(next_i * 1024 / 48, Packet::Sound(vec![next_i as u8]))
+                .unwrap();
+            next_i += 1;
+        }
     }
     owner.end();
     drop(owner);
@@ -634,13 +672,26 @@ fn empty_backlog_restore_switches_to_audio_only_on_stalled_frame_three() {
     });
     let conns = mock.finish();
     assert_eq!(progress.read(), StreamStatus::Sent);
-    assert_eq!(conns.len(), 4);
-    assert!(conns[2].finished);
-    let heard: Vec<u8> = conns[1]
-        .audio
+    assert_eq!(
+        conns.len(),
+        if matches!(tail, PairTail::Stall | PairTail::Full) {
+            4
+        } else {
+            3
+        }
+    );
+    assert!(conns.iter().all(|c| c.finished));
+    if tail == PairTail::LateAudio {
+        assert_eq!(
+            conns[2].video.iter().map(|(_, d)| d[0]).collect::<Vec<_>>(),
+            [3, 3, 4]
+        );
+    } else {
+        assert!(conns[2].video.is_empty() && conns[2].audio.is_empty());
+    }
+    let heard: Vec<u8> = conns
         .iter()
-        .chain(&conns[3].audio)
-        .map(|(_, b)| b[0])
+        .flat_map(|c| c.audio.iter().map(|(_, b)| b[0]))
         .collect();
     assert_eq!(heard, (0..next_i as u8).collect::<Vec<_>>());
 }
