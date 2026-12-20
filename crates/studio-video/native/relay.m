@@ -60,29 +60,23 @@ static OSStatus SFDefaultVideoEncode(void *ctx, VTCompressionSessionRef session,
                                                             NULL, handler);
 }
 
-static OSStatus SFDefaultVideoComplete(void *ctx, VTCompressionSessionRef session) {
-    (void)ctx;
-    return VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
-}
-
-static void SFDefaultVideoInvalidate(void *ctx, VTCompressionSessionRef session) {
-    (void)ctx;
-    VTCompressionSessionInvalidate(session);
-}
-
-static void SFDefaultVideoRelease(void *ctx, VTCompressionSessionRef session) {
-    (void)ctx;
-    CFRelease(session);
-}
-
 static const SFVideoOps SFDefaultVideoOps = {
     .create = SFDefaultVideoCreate,
     .setProperties = SFDefaultVideoSetProperties,
     .encode = SFDefaultVideoEncode,
-    .complete = SFDefaultVideoComplete,
-    .invalidate = SFDefaultVideoInvalidate,
-    .release = SFDefaultVideoRelease,
 };
+
+static void retireVideo(const SFVideoOps *ops, void *ctx, VTCompressionSessionRef session, BOOL drained) {
+    if (ops == &SFDefaultVideoOps) {
+        SFRetireEncoder(session, drained);
+        return;
+    }
+    // Test drivers record teardown calls synchronously, after the sender ended.
+    if (drained)
+        ops->complete(ctx, session);
+    ops->invalidate(ctx, session);
+    ops->release(ctx, session);
+}
 
 @interface SFFlightToken : NSObject {
 @public
@@ -104,7 +98,7 @@ static const SFVideoOps SFDefaultVideoOps = {
 @interface SFFlightGroup : NSObject {
 @public
     atomic_uint _pending;
-    atomic_bool _retiring, _broken;
+    atomic_bool _retiring;
 }
 @end
 
@@ -113,7 +107,6 @@ static const SFVideoOps SFDefaultVideoOps = {
     if ((self = [super init])) {
         atomic_init(&_pending, 0);
         atomic_init(&_retiring, false);
-        atomic_init(&_broken, false);
     }
     return self;
 }
@@ -179,10 +172,8 @@ enum {
 
 @implementation SFRelayRetry
 - (void)dealloc {
-    if (encoder) {
-        ops->invalidate((__bridge void *)context, encoder);
-        ops->release((__bridge void *)context, encoder);
-    }
+    if (encoder)
+        retireVideo(ops, (__bridge void *)context, encoder, NO);
 }
 @end
 
@@ -196,7 +187,7 @@ enum {
        origin:(CMTime)origin
    videoState:(uint64_t)videoState;
 - (void)failVideoForState:(uint64_t)expected;
-- (void)sealLowSpace;
+- (void)seal;
 - (void)drainQueueForTest;
 - (void)pauseQueueForTest:(BOOL)paused;
 - (unsigned int)queuedAudioFramesForTest;
@@ -230,6 +221,9 @@ enum {
     atomic_bool _failed;
     atomic_bool _finishing;
     atomic_bool _finished;
+    atomic_bool _protectTail, _brokenTail;
+    BOOL _discardTail, _flushDrained;
+    dispatch_group_t _testDrain;
     VTCompressionSessionRef _video;
     atomic_uint _requested;
     atomic_bool _keyframe;
@@ -276,6 +270,10 @@ enum {
     atomic_init(&_failed, false);
     atomic_init(&_finishing, false);
     atomic_init(&_finished, false);
+    atomic_init(&_protectTail, false);
+    atomic_init(&_brokenTail, false);
+    if (sink)
+        _testDrain = dispatch_group_create();
     atomic_init(&_requested, SFVideoRate);
     atomic_init(&_keyframe, false);
     _retryVideo = kCMTimeInvalid;
@@ -515,17 +513,26 @@ enum {
     if (_video) {
         // Never wait for missing callbacks from a retired generation
         // on the queue that also carries the live PCM.
-        if (flush && _videoOps->complete(_videoCtx, _video) && !(_adaptive && _hasAudio))
-            atomic_store(&_failed, true);
-        _videoOps->invalidate(_videoCtx, _video);
-        _videoOps->release(_videoCtx, _video);
+        retireVideo(_videoOps, _videoCtx, _video, flush);
         _video = NULL;
     }
     _applied = 0;
     _flights = nil;
 }
 
+- (void)beginPictureTail {
+    if (_hasAudio)
+        atomic_store(&_protectTail, true);
+}
+
 - (void)failVideoForState:(uint64_t)expected {
+    if (atomic_load(&_protectTail)) {
+        // Preserve every preceding reference already queued, and stop
+        // accepting pictures dependent on a broken one. Keep all AAC.
+        if (expected == atomic_load(&_videoState))
+            atomic_store(&_brokenTail, true);
+        return;
+    }
     if (_adaptive && _hasAudio) {
         // The independent SRT sender lives on the same owner. Keep feeding AAC.
         // The primary interleaver can shed the picture or report a stalled track.
@@ -760,29 +767,26 @@ enum {
                                 ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES}
                                 : nil;
     SFFlightGroup *group = _flights;
+    __weak SFRelay *owner = self;
     atomic_fetch_add(&group->_pending, 1);
     OSStatus result = _videoOps->encode(
         _videoCtx, _video, source, pts, duration, (__bridge CFDictionaryRef)options,
         ^(OSStatus code, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
             if (atomic_exchange(&flight->_done, true))
                 return;
-            if (state == atomic_load(&self->_videoState) && !atomic_load(&self->_finished) &&
-                !atomic_load(&group->_broken)) {
+            SFRelay *self = owner;
+            if (self && state == atomic_load(&self->_videoState) && !atomic_load(&self->_finished) &&
+                !atomic_load(&self->_brokenTail)) {
                 if (code || !sample || (flags & kVTEncodeInfo_FrameDropped)) {
-                    // A damaged final picture cannot invalidate the earlier
-                    // GOP or discard authorised AAC at a low-space cut.
-                    if (atomic_load(&group->_retiring))
-                        atomic_store(&group->_broken, true);
-                    else
-                        [self failVideoForState:state];
+                    [self failVideoForState:state];
                 } else {
                     [self offer:sample audio:NO origin:origin videoState:state];
                 }
             }
             // Count the callback until its offer has joined the serial
             // relay queue. Only this generation can trigger its own seal.
-            if (atomic_fetch_sub(&group->_pending, 1) == 1 && atomic_load(&group->_retiring))
-                dispatch_async(self->_queue, ^{ [self sealLowSpace]; });
+            if (atomic_fetch_sub(&group->_pending, 1) == 1 && self && atomic_load(&group->_retiring))
+                dispatch_async(self->_queue, ^{ [self seal]; });
         });
     CVPixelBufferRelease(source);
     if (result) {
@@ -829,7 +833,8 @@ enum {
    videoState:(uint64_t)videoState {
     if (!sample || atomic_load(&_failed) || atomic_load(&_finished))
         return;
-    if (!audio && ((videoState & 1) || videoState != atomic_load(&_videoState)))
+    if (!audio && ((videoState & 1) || videoState != atomic_load(&_videoState) ||
+                   atomic_load(&_brokenTail)))
         return;
     dispatch_semaphore_t slots = audio ? _audioSlots : _videoSlots;
     unsigned int reserved = audio ? [self reserveAudio:sample] : 0;
@@ -847,11 +852,14 @@ enum {
     CFRetain(sample);
     dispatch_async(_queue, ^{
         if (self->_owner && !atomic_load(&self->_failed) &&
-            (audio || videoState == atomic_load(&self->_videoState)) &&
+            (audio || (!self->_discardTail && videoState == atomic_load(&self->_videoState))) &&
             ![self forward:sample audio:audio origin:origin]) {
-            if (!audio)
+            if (!audio) {
                 [self failVideoForState:videoState];
-            else {
+                // A rejected reference invalidates even followers already
+                // admitted to this serial queue. Audio is independent.
+                self->_discardTail = atomic_load(&self->_brokenTail);
+            } else {
                 atomic_store(&self->_failed, true);
                 [self close:NO];
             }
@@ -896,47 +904,57 @@ enum {
 
 // Serial relay queue only. Seal the sound before encoder teardown, which
 // can itself block inside VideoToolbox. The watchdog and callback can race.
-- (void)sealLowSpace {
+- (void)seal {
     if (atomic_exchange(&_finished, true))
         return;
-    [self finishAudio:YES];
+    BOOL pending = _flights && atomic_load(&_flights->_pending);
+    BOOL healthy = !pending && !(atomic_load(&_videoState) & 1) && !atomic_load(&_brokenTail);
+    [self finishAudio:_hasAudio || healthy];
     _retryJob = nil;
-    [self endVideo:NO];
+    [self endVideo:_flushDrained && healthy && !atomic_load(&_failed)];
+    if (_testDrain)
+        dispatch_group_leave(_testDrain);
 }
 
-// Stop admitting new input immediately. A replacement rehearsal encoder
-// may still have pictures awaiting callbacks. Give them one bounded grace
-// period without calling CompleteFrames from the live microphone queue.
-- (void)finishForLowSpace {
+// At Stop even a single missing callback can stall CompleteFrames. Allow
+// bounded delivery of already submitted pictures, then seal the sender
+// before touching VideoToolbox. No new input can join the queue.
+- (void)finish:(BOOL)clean lowSpace:(BOOL)lowSpace {
     if (atomic_exchange(&_finishing, true))
         return;
+    if (_testDrain)
+        dispatch_group_enter(_testDrain);
+    if (clean)
+        [self beginPictureTail];
+    else
+        atomic_store(&_failed, true);
+    _flushDrained = clean && !lowSpace;
     SFFlightGroup *group = _flights;
-    if (group) {
+    if (group && !atomic_load(&_failed) && !(atomic_load(&_videoState) & 1)) {
         atomic_store(&group->_retiring, true);
         if (atomic_load(&group->_pending)) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SFRehearsalGrace), _queue, ^{
-                [self sealLowSpace];
+                [self seal];
             });
             return;
         }
     }
-    dispatch_async(_queue, ^{ [self sealLowSpace]; });
+    dispatch_async(_queue, ^{ [self seal]; });
+}
+
+- (void)finishForLowSpace {
+    [self finish:YES lowSpace:YES];
 }
 
 - (void)finish:(BOOL)clean {
-    if (atomic_exchange(&_finishing, true))
-        return;
-    _retryJob = nil;
-    if (!clean)
-        atomic_store(&_failed, true);
-    [self endVideo:clean && !atomic_load(&_failed) && !(atomic_load(&_videoState) & 1)];
-    atomic_store(&_finished, true);
-    dispatch_async(_queue, ^{
-        [self finishAudio:clean];
-    });
+    [self finish:clean lowSpace:NO];
 }
 
 - (void)drainQueueForTest {
+    if (_testDrain) {
+        long pending = dispatch_group_wait(_testDrain, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        NSCAssert(!pending, @"Timed out waiting for the relay to seal");
+    }
     dispatch_sync(_queue, ^{});
 }
 
@@ -1001,6 +1019,7 @@ enum {
 @interface SFTestSinkState : NSObject
 @property(nonatomic) uint32_t nextTarget;
 @property(nonatomic) BOOL failNextAudioOffer;
+@property(nonatomic) BOOL failNextVideoOffer;
 @property(nonatomic) BOOL requestKeyframeNext;
 @property(nonatomic) NSUInteger videoCount;
 @property(nonatomic) NSUInteger audioCount;
@@ -1064,6 +1083,10 @@ static uint32_t testSinkOffer(void *owner, bool audio, int64_t ms, const void *d
         state.audioCount++;
         [state.audioTimestamps addObject:@(ms)];
     } else {
+        if (state.failNextVideoOffer) {
+            state.failNextVideoOffer = NO;
+            return 0;
+        }
         if (state.videoCount == 0)
             state.firstVideoHadConfig = (config != NULL && configSize > 0);
         else if (ms <= state.lastVideoMs)
@@ -1870,7 +1893,7 @@ int sf_relay_aac_and_ownership_selftest(void) {
 
 // One pending picture here is 333 ms newer than the confirmed one. A
 // premature close exceeds the private receiver's 250 ms sync allowance.
-static BOOL testLowSpaceTail(BOOL missing, BOOL broken) {
+static BOOL testPictureTail(BOOL missing, BOOL broken, BOOL normalStop) {
     SFTestSinkState *sink = [SFTestSinkState new];
     SFFakeVideoState *video = [SFFakeVideoState new];
     video.released = dispatch_semaphore_create(0);
@@ -1878,6 +1901,7 @@ static BOOL testLowSpaceTail(BOOL missing, BOOL broken) {
                                                sink:&SFTestSink videoOps:&SFFakeVideoOps
                                            videoCtx:(__bridge void *)video];
     relay.hasAudio = YES;
+    relay.adaptive = normalStop;
     if (![relay adoptOpeningEncoder:fakeVideoCreate((__bridge void *)video)])
         return NO;
     CVPixelBufferRef pixel = SFPattern(0);
@@ -1899,7 +1923,10 @@ static BOOL testLowSpaceTail(BOOL missing, BOOL broken) {
     [relay drainQueueForTest];
     if (video.heldHandlers.count != (broken ? 2 : 1) || sink.videoCount != 1)
         return NO;
-    [relay finishForLowSpace];
+    if (normalStop)
+        [relay finish:YES];
+    else
+        [relay finishForLowSpace];
     [relay finish:YES];
     CMSampleBufferRef after = SFPulse(11);
     [relay offer:after audio:YES origin:kCMTimeZero];
@@ -1922,18 +1949,108 @@ static BOOL testLowSpaceTail(BOOL missing, BOOL broken) {
            relay.lastEmittedAudioEndForTest >= 17600 && sink.audioCount && sink.endComplete &&
            sink.videoCount == (missing || broken ? 1 : 2) &&
            (missing || broken || llabs(sink.lastAudioMs - sink.lastVideoMs) <= 42) &&
-           sink.endCount == 1 && !sink.sawOfferAfterEnd && !video.completeCount &&
+           sink.endCount == 1 && !sink.sawOfferAfterEnd &&
+           video.completeCount == (normalStop && !missing && !broken ? 1 : 0) &&
            video.releaseCount == 1 && video.invalidateCount == 1;
+}
+
+// Both a shared movie callback and a replacement encoder can lose the
+// last picture to slot pressure or rejection by the downstream sink.
+// A rejected reference must also suppress a follower already queued.
+static BOOL testRetiringOffer(BOOL full, BOOL replacement) {
+    SFTestSinkState *sink = [SFTestSinkState new];
+    SFFakeVideoState *video = [SFFakeVideoState new];
+    SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                               sink:&SFTestSink videoOps:&SFFakeVideoOps
+                                           videoCtx:(__bridge void *)video];
+    relay.hasAudio = YES;
+    CMSampleBufferRef idr = makeTestH264Sample(kCMTimeZero, YES, 64);
+    if (!idr)
+        return NO;
+    [relay offer:idr audio:NO origin:kCMTimeZero];
+    CFRelease(idr);
+    [relay drainQueueForTest];
+    if (sink.videoCount != 1)
+        return NO;
+    const int first = full ? 17 : 1;
+    if (replacement) {
+        if (![relay adoptOpeningEncoder:fakeVideoCreate((__bridge void *)video)])
+            return NO;
+        video.mode = SFFakeEncodeHoldHandler;
+        CVPixelBufferRef pixel = SFPattern(0);
+        if (!pixel)
+            return NO;
+        testVideoAtFrame(relay, pixel, first);
+        testVideoAtFrame(relay, pixel, first + 1);
+        CVPixelBufferRelease(pixel);
+        if (video.heldHandlers.count != 2)
+            return NO;
+    }
+    BOOL ok = YES;
+    [relay pauseQueueForTest:YES];
+    sink.failNextVideoOffer = !full;
+    for (int i = 0; i < first + 2; ++i) {
+        CMSampleBufferRef audio = SFPulse(i);
+        if (audio) {
+            [relay offer:audio audio:YES origin:kCMTimeZero];
+            CFRelease(audio);
+        } else {
+            ok = NO;
+        }
+        if (i && i < first) {
+            CMSampleBufferRef frame = makeTestH264Sample(CMTimeMake(i, 30), NO, 64);
+            if (frame) {
+                [relay offer:frame audio:NO origin:kCMTimeZero];
+                CFRelease(frame);
+            } else {
+                ok = NO;
+            }
+        }
+    }
+    if (replacement)
+        [relay finishForLowSpace];
+    else
+        [relay beginPictureTail];
+    for (int i = 0; i < 2; ++i) {
+        CMSampleBufferRef frame = makeTestH264Sample(CMTimeMake(first + i, 30), NO, 64);
+        if (frame) {
+            if (replacement)
+                video.heldHandlers[i](noErr, 0, frame);
+            else
+                [relay offer:frame audio:NO origin:kCMTimeZero];
+            CFRelease(frame);
+        } else {
+            ok = NO;
+        }
+    }
+    [relay finishForLowSpace];
+    [relay pauseQueueForTest:NO];
+    [relay drainQueueForTest];
+    const int64_t samples = (first + 2) * 1600;
+    return ok && sink.endCount == 1 && sink.endComplete && !sink.sawOfferAfterEnd &&
+           !sink.failNextVideoOffer && sink.videoCount == (NSUInteger)first &&
+           sink.videoMonotonic && sink.audioStepsValid && sink.audioCount &&
+           relay.acceptedAudioFramesForTest == samples &&
+           relay.lastEmittedAudioEndForTest >= samples &&
+           relay.lastEmittedAudioEndForTest < samples + 1024 && !video.completeCount &&
+           video.releaseCount == (NSUInteger)replacement && video.invalidateCount == (NSUInteger)replacement;
 }
 
 int sf_relay_video_timestamps_and_scaling_selftest(void) {
     @autoreleasepool {
-        if (!testLowSpaceTail(NO, NO))
+        if (!testPictureTail(NO, NO, NO))
             return 22;
-        if (!testLowSpaceTail(YES, NO))
+        if (!testPictureTail(YES, NO, NO))
             return 23;
-        if (!testLowSpaceTail(NO, YES))
+        if (!testPictureTail(NO, YES, NO))
             return 24;
+        if (!testPictureTail(NO, NO, YES) || !testPictureTail(YES, NO, YES) ||
+            !testPictureTail(NO, YES, YES))
+            return 25;
+        if (!testRetiringOffer(NO, NO) || !testRetiringOffer(YES, NO))
+            return 26;
+        if (!testRetiringOffer(NO, YES) || !testRetiringOffer(YES, YES))
+            return 27;
         // Retire a rehearsal with an active replacement encoder before
         // the first movie callback. Opening PCM, including the low-space
         // block, reaches AAC before teardown without a synchronous flush.

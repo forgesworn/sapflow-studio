@@ -51,6 +51,8 @@ extern void studio_mix_end(void *bus);
 extern SFPCMResult studio_pcm(void *input, int64_t pts, const void *data, size_t bytes);
 extern void studio_pcm_end(void *input, bool clean);
 VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
+// Take sole ownership after the last submission. Never call on a borrowed session.
+void SFRetireEncoder(VTCompressionSessionRef encoder, BOOL drained);
 
 // Round on the unshifted programme clock both before and after encoding.
 // The first three distinct pictures may land on 0, 0 and 1 ms. Preserve
@@ -73,6 +75,7 @@ static inline int64_t SFRelayPictureSlot(int64_t elapsed, BOOL audio, BOOL newer
 - (void)skipOpeningPictures:(NSUInteger)count;
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration origin:(CMTime)origin;
 - (void)offer:(CMSampleBufferRef)sample audio:(BOOL)audio origin:(CMTime)origin;
+- (void)beginPictureTail;
 - (void)finish:(BOOL)clean;
 - (void)finishForLowSpace;
 @end

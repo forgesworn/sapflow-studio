@@ -19,14 +19,8 @@
     return self;
 }
 - (void)dealloc {
-    if (local) {
-        VTCompressionSessionInvalidate(local);
-        CFRelease(local);
-    }
-    if (feed) {
-        VTCompressionSessionInvalidate(feed);
-        CFRelease(feed);
-    }
+    SFRetireEncoder(local, NO);
+    SFRetireEncoder(feed, NO);
 }
 @end
 
@@ -40,10 +34,31 @@ enum { SFOpeningPictures = 4 };
 + (BOOL)verifyOpeningCancellation;
 + (BOOL)verifyLowSpace:(SFRelay *)relay;
 + (BOOL)verifyRetiringStop;
++ (BOOL)verifyBoundedStop;
 + (BOOL)verifyWriterPressure;
 @end
 
+// A driver fault can wedge invalidation as well as CompleteFrames. Never
+// hold a camera, PCM or relay queue here. Refuse further opens if repeated
+// takes leave two whole pairs of encoders stuck in the system service.
+static atomic_uint retiringEncoders;
+
+void SFRetireEncoder(VTCompressionSessionRef encoder, BOOL drained) {
+    if (!encoder)
+        return;
+    atomic_fetch_add(&retiringEncoders, 1);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (drained)
+            VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid);
+        VTCompressionSessionInvalidate(encoder);
+        CFRelease(encoder);
+        atomic_fetch_sub(&retiringEncoders, 1);
+    });
+}
+
 VTCompressionSessionRef SFEncoder(void) {
+    if (atomic_load(&retiringEncoders) >= 4)
+        return NULL;
     VTCompressionSessionRef encoder = NULL;
     NSDictionary *spec = @{
         (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES
@@ -112,6 +127,7 @@ bool sf_movie_flight_selftest(void) {
     uint64_t submitted = NSEC_PER_SEC, deadline = submitted + 400 * NSEC_PER_MSEC;
     return [SFMovieFile verifyClosing] && [SFMovie verifyOpeningCancellation] &&
            [SFMovie verifyWriterPressure] && [SFMovie verifyRetiringStop] &&
+           [SFMovie verifyBoundedStop] &&
            !movieEncoderStalled(16, submitted, deadline - 1) &&
            !movieEncoderStalled(0, submitted, deadline) &&
            movieEncoderStalled(12, submitted, deadline) &&
@@ -126,7 +142,7 @@ bool sf_movie_flight_selftest(void) {
     NSURL *_url;
     SFMovieFile *_file;
     SFRelay *_retiringRehearsal;
-    dispatch_block_t _stopAfterRehearsal;
+    dispatch_block_t _stopAfterPictures;
     NSUInteger _fileAudio, _fileSamples, _fileVideo, _fileBytes;
     double _fileDeadline;
     BOOL _watchingFile;
@@ -426,10 +442,7 @@ bool sf_movie_flight_selftest(void) {
     [_file abandon];
     if (_opening)
         atomic_store(&_opening->cancelled, true);
-    if (_encoder) {
-        VTCompressionSessionInvalidate(_encoder);
-        CFRelease(_encoder);
-    }
+    SFRetireEncoder(_encoder, NO);
     [self finishMaster:NO];
     [self endTitle];
     [_lowerThird invalidate];
@@ -482,11 +495,13 @@ bool sf_movie_flight_selftest(void) {
     }
 }
 
-- (void)finishRetiringRehearsal {
-    [_retiringRehearsal finishForLowSpace];
-    _retiringRehearsal = nil;
-    dispatch_block_t stop = _stopAfterRehearsal;
-    _stopAfterRehearsal = nil;
+- (void)finishPictureTail {
+    if (_retiringRehearsal) {
+        [_retiringRehearsal finishForLowSpace];
+        _retiringRehearsal = nil;
+    }
+    dispatch_block_t stop = _stopAfterPictures;
+    _stopAfterPictures = nil;
     if (stop)
         stop();
 }
@@ -497,13 +512,15 @@ bool sf_movie_flight_selftest(void) {
     _retiringRehearsal = _relay;
     _relay = nil;
     if (!_inFlight || _encoderFailed) {
-        [self finishRetiringRehearsal];
+        [self finishPictureTail];
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SFRehearsalGrace), _queue, ^{
-        if (self->_retiringRehearsal && self->_inFlight)
-            [self encoderFailed:SFHardware];
-        [self finishRetiringRehearsal];
+        if (self->_retiringRehearsal) {
+            if (self->_inFlight)
+                [self encoderFailed:SFHardware];
+            [self finishPictureTail];
+        }
     });
 }
 
@@ -538,6 +555,10 @@ bool sf_movie_flight_selftest(void) {
     [self savePCM:sample sourceTime:sourcePts];
     if (_simulateLowSpace && _milliseconds >= 2600)
         _movieIssue = SFPCMLow;
+    // Arm before releasing any queued opening sound. A pending compressed
+    // picture may fail to join or leave the relay queue during this handoff.
+    if (_movieIssue == SFPCMLow && _relay && !_relay.adaptive)
+        [_relay beginPictureTail];
     // The public encoder and optional SRT copy must never wait for the
     // first local video callback. Ordered delivery is handled downstream.
     if (_relay.adaptive)
@@ -686,31 +707,59 @@ bool sf_movie_flight_selftest(void) {
     // outstanding at the cut while sound continues at its normal cadence.
     BOOL late = _simulateLowSpace && _milliseconds >= 2300;
     __block BOOL settled = NO;
+    __weak SFMovie *owner = self;
+    dispatch_queue_t queue = _queue;
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
         _encoder, programme, pts, duration, NULL, NULL,
         ^(OSStatus code, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
             if (sample)
                 CFRetain(sample);
             dispatch_block_t deliver = ^{
-                if (settleMovieFrame(&self->_inFlight, &settled)) {
+                SFMovie *self = owner;
+                if (self && settleMovieFrame(&self->_inFlight, &settled) && !self->_encoderFailed) {
                     self->_progress = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     if (code || !sample || (flags & kVTEncodeInfo_FrameDropped))
                         [self encoderFailed:SFOverrun];
                     else if (!self->_problem && !self->_encoderFailed)
                         [self encoded:sample];
-                    if (self->_retiringRehearsal && (!self->_inFlight || self->_encoderFailed))
-                        [self finishRetiringRehearsal];
+                    if ((self->_retiringRehearsal || self->_stopAfterPictures) &&
+                        (!self->_inFlight || self->_encoderFailed))
+                        [self finishPictureTail];
                 }
                 if (sample)
                     CFRelease(sample);
             };
             if (late)
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 330 * NSEC_PER_MSEC), self->_queue, deliver);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 330 * NSEC_PER_MSEC), queue, deliver);
             else
-                dispatch_async(self->_queue, deliver);
+                dispatch_async(queue, deliver);
         });
     if (result && settleMovieFrame(&_inFlight, &settled))
         [self encoderFailed:SFHardware];
+}
+
+- (void)sealMovie:(BOOL)clean completion:(void (^)(void))done {
+    // The timer and the last callback race only on this queue. A callback
+    // after timeout may settle its token but cannot reach any output again.
+    if (_inFlight) {
+        if (!_problem)
+            [self encoderFailed:SFHardware];
+        _encoderFailed = YES;
+    }
+    VTCompressionSessionRef encoder = _encoder;
+    _encoder = NULL;
+    SFRetireEncoder(encoder, !_encoderFailed && !_movieIssue && !_problem && clean);
+    if (_movieIssue)
+        [self drainPendingAudio];
+    if (!_problem && !_movieIssue &&
+        ((!_frames && !_fileVideo) || (_withAudio && !_audioBuffers && !_fileAudio)))
+        _problem = SFNoMedia;
+    if (!_withAudio || !_relay.adaptive)
+        [_relay finish:clean && !_problem];
+    [self endTitle];
+    [_lowerThird invalidate];
+    _lowerThird = nil;
+    [self finishFile:done];
 }
 
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done {
@@ -719,36 +768,28 @@ bool sf_movie_flight_selftest(void) {
         // discard the final pictures nor wait in CompleteFrames for a
         // callback that might never come. Reuse the existing deadline.
         __weak SFMovie *movie = self;
-        _stopAfterRehearsal = ^{ [movie finishClean:clean completion:done]; };
+        _stopAfterPictures = ^{ [movie finishClean:clean completion:done]; };
         return;
     }
     [self cancelOpening];
-    if (_encoder) {
-        // A failed generation may have stopped returning callbacks.
-        // Its movie is already marked incomplete. Never wait for its
-        // missing pictures before flushing the independent AAC relay.
-        if (!_encoderFailed && VTCompressionSessionCompleteFrames(_encoder, kCMTimeInvalid) && !_problem)
-            [self encoderFailed:SFHardware];
-        VTCompressionSessionInvalidate(_encoder);
-        CFRelease(_encoder);
-        _encoder = NULL;
+    // A public feed already has all of its PCM and its own video encoder.
+    // It must not wait behind even one missing local picture at Stop.
+    if (_withAudio && _relay.adaptive)
+        [_relay finish:clean && !_problem];
+    else if (clean && !_problem)
+        [_relay beginPictureTail];
+    BOOL needsPicture = !_movieIssue || (_relay && !_relay.adaptive);
+    if (needsPicture && _inFlight && !_encoderFailed && !_problem &&
+        !movieEncoderStalled(_inFlight, _progress, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) {
+        __weak SFMovie *movie = self;
+        _stopAfterPictures = ^{ [movie sealMovie:clean completion:done]; };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SFRehearsalGrace), _queue, ^{
+            if (self->_stopAfterPictures)
+                [self finishPictureTail];
+        });
+        return;
     }
-    // Output callbacks have queued all remaining samples ahead of this block.
-    dispatch_async(_queue, ^{
-        if (self->_inFlight && !self->_problem)
-            [self encoderFailed:SFHardware];
-        if (self->_movieIssue)
-            [self drainPendingAudio];
-        if (!self->_problem && !self->_movieIssue &&
-            ((!self->_frames && !self->_fileVideo) ||
-             (self->_withAudio && !self->_audioBuffers && !self->_fileAudio)))
-            self->_problem = SFNoMedia;
-        [self->_relay finish:clean && !self->_problem];
-        [self endTitle];
-        [self->_lowerThird invalidate];
-        self->_lowerThird = nil;
-        [self finishFile:done];
-    });
+    [self sealMovie:clean completion:done];
 }
 
 + (BOOL)verifyWriterPressure {
@@ -782,12 +823,38 @@ bool sf_movie_flight_selftest(void) {
         movie->_inFlight = 1; // No callback will arrive for this frame.
         [movie retireRehearsal];
         [movie finishClean:YES completion:^{ dispatch_semaphore_signal(finished); }];
-        deferred = movie->_stopAfterRehearsal && !movie->_encoderFailed;
+        deferred = movie->_stopAfterPictures && !movie->_encoderFailed;
     });
     if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
         return NO;
     return deferred && movie->_encoderFailed && !movie->_retiringRehearsal &&
-           !movie->_stopAfterRehearsal && movie.movieIssue == SFPCMLow && !movie.problem;
+           !movie->_stopAfterPictures && movie.movieIssue == SFPCMLow && !movie.problem;
+}
+
++ (BOOL)verifyBoundedStop {
+    dispatch_queue_t queue = dispatch_queue_create("studio.test.stop", DISPATCH_QUEUE_SERIAL);
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+        SFRelay *relay = [[SFRelay alloc] initWithOwner:NULL];
+        relay.adaptive = YES;
+        relay.hasAudio = YES;
+        SFMovie *movie = [[SFMovie alloc] initAudio:YES queue:queue relay:relay];
+        __block BOOL deferred = NO;
+        dispatch_sync(queue, ^{
+            // Retired writer, already stalled, and one newly lost callback.
+            movie->_movieIssue = scenario == 0 ? SFPCMSlow : 0;
+            movie->_inFlight = 1;
+            movie->_progress = scenario == 1 ? 0 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            [movie finishClean:YES completion:^{ dispatch_semaphore_signal(finished); }];
+            deferred = movie->_stopAfterPictures != nil;
+        });
+        if (deferred != (scenario == 2) ||
+            dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) ||
+            !movie->_encoderFailed || movie->_stopAfterPictures || movie.problem ||
+            movie.movieIssue != (scenario == 0 ? SFPCMSlow : 4) || movie.videoPending)
+            return NO;
+    }
+    return YES;
 }
 
 + (BOOL)verifyLowSpace:(SFRelay *)relay {
