@@ -772,7 +772,14 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(progress.read(), StreamStatus::Failed("primary unavailable"));
-        assert_eq!(progress.secondary(), Some(StreamStatus::Stopped));
+        // The UDP probe never answers the handshake. Finishing a feed with
+        // queued music must report the undelivered backup, unlike Stop sending.
+        assert_eq!(
+            progress.secondary(),
+            Some(StreamStatus::Failed(
+                "Secondary SRT connection failed. Check the receiver and passphrase."
+            ))
+        );
         let dir = take.dir.clone();
         drop(take);
         std::fs::remove_dir_all(dir).unwrap();
@@ -855,7 +862,13 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(progress.read(), StreamStatus::Failed(_)));
-        assert_eq!(progress.secondary(), Some(StreamStatus::Stopped));
+        // Receiving an initial datagram does not establish an SRT session.
+        assert_eq!(
+            progress.secondary(),
+            Some(StreamStatus::Failed(
+                "Secondary SRT connection failed. Check the receiver and passphrase."
+            ))
+        );
         let dir = take.dir.clone();
         drop(take);
         std::fs::remove_dir_all(dir).unwrap();

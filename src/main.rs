@@ -1023,6 +1023,21 @@ impl eframe::App for Studio {
 }
 
 impl Studio {
+    // Only the completed automated screenshot owns this disposable
+    // preview. Never approve a close on behalf of a recording or a user.
+    fn finish_demo_preview(&mut self) {
+        if !self.dirty
+            && !self.log_dirty
+            && self.dialog.is_none()
+            && self
+                .camera
+                .as_ref()
+                .is_some_and(|c| c.demo_ready() && !c.busy())
+        {
+            self.camera = None;
+        }
+    }
+
     // Capture only the generated demonstration, never the desktop or OBS.
     fn demo_image(&mut self, ctx: &Context) {
         if self.capture.is_some() && self.opened.elapsed() < Duration::from_millis(750) {
@@ -1049,6 +1064,7 @@ impl Studio {
                         image::ExtendedColorType::Rgba8,
                     )
                     .unwrap();
+                self.finish_demo_preview();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
                 self.capture = Some(path);
@@ -1159,6 +1175,34 @@ mod tests {
         assert!(app.fade.is_none());
         app.cut(false);
         assert_eq!(app.local.programme, 0);
+    }
+
+    #[test]
+    fn capture_can_release_its_generated_preview_only_on_an_untouched_desk() {
+        use eframe::App;
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx);
+        app.camera = Some(camera::Camera::new(true));
+        app.camera.as_mut().unwrap().demo_cards();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .camera
+            .as_ref()
+            .is_some_and(|c| c.demo_ready() && c.has_prepared_cards())
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                app.update(ctx, &mut eframe::Frame::_new_kittest());
+            });
+        }
+        app.log_dirty = true;
+        app.finish_demo_preview();
+        assert!(app.camera.as_ref().unwrap().has_preview_work());
+        app.log_dirty = false;
+        app.finish_demo_preview();
+        assert!(app.camera.is_none());
+        assert!(!app.closing);
     }
 
     #[test]
