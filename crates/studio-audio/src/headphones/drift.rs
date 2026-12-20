@@ -18,7 +18,7 @@ struct Clock {
 }
 
 impl Clock {
-    fn advance(&mut self, rate: usize, frames: usize, available: usize) -> u64 {
+    fn advance(&mut self, rate: usize, frames: usize, available: usize, packet: usize) -> u64 {
         let dt = frames as f64 / rate as f64;
         // Estimate the depth at the middle of the output block. Average
         // the startup cadence so a synchronous pair can stay at unity.
@@ -26,7 +26,20 @@ impl Clock {
         if self.elapsed < 2. {
             self.elapsed += dt;
             self.level += (depth - self.level) * dt / self.elapsed;
-            self.target = self.level.clamp(0.020, 0.090);
+            // A camera packet can span the entire normal startup buffer.
+            // Learning just the mean depth then spends the headroom for
+            // a second late packet. Retain up to one 10 ms period within
+            // the same 90 ms ceiling. Weight this like the observed depth
+            // so one oversized callback cannot set the whole show's delay.
+            let reserve = if packet >= rate.div_ceil(32) {
+                0.010
+            } else {
+                0.
+            };
+            self.target += (depth + reserve - self.target) * dt / self.elapsed;
+            if self.elapsed >= 2. {
+                self.target = self.target.clamp(0.020, 0.090);
+            }
             return SCALE;
         }
         // Filter out callback jitter and leave a half-millisecond dead
@@ -113,8 +126,8 @@ impl Playback {
     /// Check the exact input needed for a complete callback before taking
     /// any samples. An underrun restarts the clock at unity, but must not
     /// skip the 48 fresh frames already dequeued ahead of the centre tap.
-    pub fn ready(&mut self, rate: usize, frames: usize, available: usize) -> bool {
-        self.step = self.clock.advance(rate, frames, available);
+    pub fn ready(&mut self, rate: usize, frames: usize, available: usize, packet: usize) -> bool {
+        self.step = self.clock.advance(rate, frames, available, packet);
         let need = (self.phase + frames.min(rate) as u64 * self.step) / SCALE;
         if frames > rate || need > available as u64 {
             self.clock = Clock::default();

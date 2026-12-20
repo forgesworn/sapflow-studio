@@ -18,7 +18,7 @@ fn unity_is_exact_and_a_stale_filter_cannot_replay_or_survive_a_rebuffer() {
         })
         .unwrap();
     }
-    assert!(playback.ready(48000, 1024, rx.slots()));
+    assert!(playback.ready(48000, 1024, rx.slots(), 2048));
     for i in 0..1024 {
         assert_eq!(playback.next(&mut rx, 0), Some([sample(i), -sample(i)]));
     }
@@ -32,8 +32,8 @@ fn unity_is_exact_and_a_stale_filter_cannot_replay_or_survive_a_rebuffer() {
         .unwrap();
     }
     assert_eq!(playback.next(&mut rx, 300), None);
-    assert!(!playback.ready(48000, 512, rx.slots()));
-    assert!(playback.ready(48000, 256, rx.slots()));
+    assert!(!playback.ready(48000, 512, rx.slots(), 512));
+    assert!(playback.ready(48000, 256, rx.slots(), 512));
     assert_eq!(playback.next(&mut rx, 300), Some([-0.5, 0.5]));
 }
 
@@ -41,16 +41,41 @@ fn unity_is_exact_and_a_stale_filter_cannot_replay_or_survive_a_rebuffer() {
 fn matched_clocks_stay_at_unity_and_a_sustained_error_is_bounded() {
     let mut clock = Clock::default();
     for _ in 0..2000 {
-        assert_eq!(clock.advance(48000, 512, 1536), SCALE);
+        assert_eq!(clock.advance(48000, 512, 1536, 512), SCALE);
     }
     for (depth, bound) in [(7200, 500.), (512, -500.)] {
         for _ in 0..5000 {
             let old = clock.ppm;
-            clock.advance(48000, 512, depth);
+            clock.advance(48000, 512, depth, 512);
             assert!((clock.ppm - old).abs() <= 25. * 512. / 48000. + 1e-10);
             assert!(clock.ppm.abs() <= 500.);
         }
         assert_eq!(clock.ppm, bound);
+    }
+}
+
+#[test]
+fn small_mixer_keeps_its_startup_latency_and_unity_clock() {
+    let format = Format {
+        rate: 48_000,
+        channels: 2,
+    };
+    let route = ChannelRoute::Pair { left: 1, right: 2 };
+    let (mut feed, mut output) = pair(format, route);
+    feed.control.enable();
+    let input = [0.5, -0.25].repeat(256);
+    let mut block = [0_f32; 512];
+    for tick in 1..=2000 {
+        let now = feed.control.clock();
+        feed.control.checked.store(now, Ordering::Relaxed);
+        feed.push(format, route, &input);
+        output.render(&mut block, now);
+        assert!(!feed.control.stopped());
+        assert_eq!(output.buffering, tick < 6);
+        if tick >= 6 {
+            assert_eq!(output.playback.step, SCALE);
+            assert_eq!(output.rx.slots(), 5 * 256 - TAPS / 2);
+        }
     }
 }
 
@@ -198,6 +223,64 @@ fn ten_minute_headphone_drift() {
         simulate(48000, 1536, 1024, 600, ppm);
         simulate(48000, 1600, 480, 600, ppm);
         simulate(48000, 2048, 480, 600, ppm);
+    }
+}
+
+#[test]
+fn camera_catches_up_after_adjacent_late_blocks_without_a_monitor_refill() {
+    let format = Format {
+        rate: 48_000,
+        channels: 2,
+    };
+    let route = ChannelRoute::Pair { left: 1, right: 2 };
+    for ppm in [-250, 0, 250] {
+        let (mut feed, mut output) = pair(format, route);
+        feed.control.enable();
+        let input = [0.5, -0.25].repeat(1600);
+        let mut block = [0_f32; 960];
+        // Independent clocks in microseconds. One late camera block at
+        // startup, then two adjacent late blocks 90 s into the show. The
+        // camera catches up in order, without losing any input samples.
+        let at = |i: i64| 1000 + i * 1600 * 1_000_000_000_000 / (48_000 * (1_000_000 + ppm));
+        let delivered = |i| match i {
+            28 => at(27) + 65_000,
+            2701 => at(2700) + 64_000,
+            2702 => at(2700) + 129_000,
+            _ => at(i),
+        };
+        let (mut sent, mut last, mut started) = (0, 0, false);
+        let mut least = usize::MAX;
+        let mut peak = 0;
+        for tick in 0..=9200 {
+            let time = tick * 10_000;
+            let now = feed.control.clock();
+            feed.control.checked.store(now, Ordering::Relaxed);
+            while delivered(sent) <= time {
+                feed.push(format, route, &input);
+                last = last.max(delivered(sent));
+                sent += 1;
+            }
+            let available = output.rx.slots();
+            peak = peak.max(available);
+            output.render(&mut block, now);
+            assert!(!feed.control.stopped());
+            if !started {
+                assert_eq!(output.buffering, sent < 3);
+                if output.buffering {
+                    continue;
+                }
+                started = true;
+            }
+            assert!(
+                !output.buffering,
+                "{ppm} ppm, {time} us, {available} frames, input age {} us",
+                time - last
+            );
+            least = least.min(available);
+            assert!(block.chunks_exact(2).all(|p| p[0] > 0. && p[1] < 0.));
+        }
+        assert!(started && peak <= 120 * 48);
+        println!("camera {ppm:+} ppm, before callback {least}..{peak} frames");
     }
 }
 

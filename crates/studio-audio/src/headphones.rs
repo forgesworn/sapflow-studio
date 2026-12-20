@@ -315,6 +315,7 @@ impl Output {
         }
         let available = self.rx.slots();
         let frames = out.len() / 2;
+        let packet = self.control.input_frames.load(Ordering::Relaxed);
         if self.buffering {
             if self.playback.stale(now) || self.rx.peek().is_ok_and(|frame| frame.stale(now)) {
                 self.control.stop();
@@ -324,14 +325,13 @@ impl Output {
             // when a frame is late. Leave room for a full missed tick,
             // one output callback and jitter. Small mixer callbacks keep
             // their normal 31 ms startup.
-            let packet = self.control.input_frames.load(Ordering::Relaxed);
             let start = (2 * packet + frames + self.rate * 8 / 1000)
                 .clamp(self.rate / 32, self.rate * 80 / 1000);
             if available < start {
                 return;
             }
         }
-        if !self.playback.ready(self.rate, frames, available) {
+        if !self.playback.ready(self.rate, frames, available, packet) {
             self.buffering = true;
             self.gain = 0.;
             return;
