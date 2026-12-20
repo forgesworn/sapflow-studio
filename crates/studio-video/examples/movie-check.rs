@@ -62,6 +62,52 @@ fn local_movies() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn gig_complete(state: &studio_video::Status, seconds: i64) -> bool {
+    // Reset at Record and advanced synchronously for each stereo block.
+    // Writer acknowledgements can lag and a holding picture can replace
+    // an omitted input on the very same tick.
+    state.soundcheck.frames >= seconds as u64 * 48_000
+}
+
+#[cfg(target_os = "macos")]
+fn expected_audio_buffers(state: &studio_video::Status, gig: bool) -> i64 {
+    let replacements = if gig { state.holding_frames } else { 0 };
+    let unfilled = state
+        .movie_skipped
+        .checked_sub(replacements)
+        .expect("More holding pictures than omitted inputs");
+    state.frames + unfilled as i64
+}
+
+#[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+#[derive(Default)]
+struct MonitorEvidence {
+    result: Option<Result<studio_audio::headphones::MonitorReport, &'static str>>,
+}
+
+#[cfg(all(target_os = "macos", feature = "audit-encoder"))]
+impl MonitorEvidence {
+    // Record the immediate outcome even if a later, independent check fails.
+    // Never return an error to the stop path while the drives are draining.
+    fn record(&mut self, result: Result<studio_audio::headphones::MonitorReport, &'static str>) {
+        match &result {
+            Ok(report) => println!("Silent monitor {report:?}"),
+            Err(reason) => println!("Silent monitor failed: {reason} Checking the recordings."),
+        }
+        self.result = Some(result);
+    }
+
+    fn verify(self, requested: u64, saved: u64) -> Result<(), &'static str> {
+        let report = self.result.ok_or("No silent monitor evidence")??;
+        assert!(
+            report.verified(requested, saved),
+            "Silent monitor failed verification: {report:?}"
+        );
+        Ok(())
+    }
+}
+
 fn main() -> Result<(), &'static str> {
     use std::{
         path::PathBuf,
@@ -222,7 +268,7 @@ fn main() -> Result<(), &'static str> {
     #[cfg(target_os = "macos")]
     let mut title_state = 0;
     #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
-    let mut monitor_result: Option<studio_audio::headphones::MonitorReport> = None;
+    let mut monitor_result = MonitorEvidence::default();
     let card = if desk {
         Some(studio_video::SceneCard::from_rgb(&vec![
             240;
@@ -277,18 +323,6 @@ fn main() -> Result<(), &'static str> {
             );
             assert!(second.as_deref() != Some("slow") || second_backlog >= 5000);
             assert!(second.as_deref() != Some("low") || b.drive.low_seconds.is_some());
-            assert!(session.wav_frames() >= drive_seconds.unwrap() as u64 * 48000);
-            assert!(session.wav_frames().abs_diff(state.soundcheck.frames) < 1601);
-            if desk {
-                assert_eq!(cuts, 2);
-                #[cfg(target_os = "macos")]
-                assert_eq!(title_state, 2);
-            }
-            if local || desk {
-                assert_eq!(session.stream_status(), Some(StreamStatus::Sent));
-            } else {
-                assert!(matches!(session.stream_status(),Some(StreamStatus::Saved(n)) if n>0));
-            }
             compare(
                 main,
                 &b.directory,
@@ -303,6 +337,18 @@ fn main() -> Result<(), &'static str> {
                 session.wav_frames(),
                 second_backlog
             );
+            assert!(session.wav_frames() >= drive_seconds.unwrap() as u64 * 48000);
+            assert!(session.wav_frames().abs_diff(state.soundcheck.frames) < 1601);
+            if desk {
+                assert_eq!(cuts, 2);
+                #[cfg(target_os = "macos")]
+                assert_eq!(title_state, 2);
+            }
+            if local || desk {
+                assert_eq!(session.stream_status(), Some(StreamStatus::Sent));
+            } else {
+                assert!(matches!(session.stream_status(),Some(StreamStatus::Saved(n)) if n>0));
+            }
         }
         if alerts.latest != previous_alerts.latest {
             let change = alerts.latest.unwrap();
@@ -451,9 +497,7 @@ fn main() -> Result<(), &'static str> {
                 session.master_status(),
                 session.stream_status()
             );
-            return Ok(());
-        }
-        if state.finished() {
+        } else if state.finished() {
             #[cfg(not(target_os = "macos"))]
             if tone {
                 let Some(MasterStatus::Saved(n)) = session.master_status() else {
@@ -481,7 +525,10 @@ fn main() -> Result<(), &'static str> {
                 assert_eq!(
                     session.master_status(),
                     tone.then(|| {
-                        let frames = (state.frames as u64 + state.movie_skipped) * 1600;
+                        let frames = state.audio_buffers as u64 * 1600;
+                        if gig {
+                            assert_eq!(state.soundcheck.frames, frames, "{state:?}");
+                        }
                         if std::env::var_os("STUDIO_TEST_CLOCK_FAULT").is_some() {
                             MasterStatus::CheckTiming(frames)
                         } else {
@@ -630,7 +677,7 @@ fn main() -> Result<(), &'static str> {
                 || !camera_loss
                     && state.audio_buffers
                         != if tone {
-                            state.frames + state.movie_skipped as i64
+                            expected_audio_buffers(&state, gig)
                         } else {
                             0
                         }
@@ -665,15 +712,18 @@ fn main() -> Result<(), &'static str> {
                 }
                 println!("Hardware H.264 confirmed, {state:?}");
             }
+        }
+        if state.finished() {
             // A monitor failure must still fail the rehearsal. Report it
             // after checking both recording drives and the encoded outputs.
             #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
             if desk {
-                let report = monitor_result.as_ref().unwrap();
-                assert!(
-                    report.verified(duration.unwrap() as u64 * 48000, session.wav_frames()),
-                    "Silent monitor failed verification: {report:?}"
-                );
+                monitor_result.verify(duration.unwrap() as u64 * 48_000, session.wav_frames())?;
+            }
+            #[cfg(target_os = "macos")]
+            if gig && !camera_loss {
+                // Correcting the duration must not excuse a camera stall.
+                assert_eq!(state.holding_frames, 0, "Unexpected holding pictures");
             }
             return Ok(());
         }
@@ -798,20 +848,26 @@ fn main() -> Result<(), &'static str> {
                 5500
             };
         #[cfg(target_os = "macos")]
-        let complete = (if camera_loss {
-            state.audio_buffers
+        let complete = if let Some(seconds) = duration.filter(|_| gig) {
+            state.active() && gig_complete(&state, seconds)
         } else {
-            state.frames
-        }) >= if let Some(seconds) = duration {
-            seconds * 30 - if gig { state.movie_skipped as i64 } else { 0 }
-        } else if flag("--pressure") {
-            450
-        } else if flag("--long") {
-            360
-        } else {
-            165
+            let ticks = if camera_loss {
+                state.audio_buffers
+            } else {
+                state.frames
+            };
+            let requested = if let Some(seconds) = duration {
+                seconds * 30
+            } else if flag("--pressure") {
+                450
+            } else if flag("--long") {
+                360
+            } else {
+                165
+            };
+            ticks >= requested
         };
-        let complete = if drive.is_some() {
+        let complete = if drive.is_some() && !desk {
             state.milliseconds >= drive_seconds.unwrap() * 1000
         } else {
             complete
@@ -822,9 +878,19 @@ fn main() -> Result<(), &'static str> {
             session.stop();
             #[cfg(all(target_os = "macos", feature = "audit-encoder"))]
             if desk {
-                let report = monitoring.take().unwrap().finish()?;
-                println!("Silent monitor {report:?}");
-                monitor_result = Some(report);
+                monitor_result.record(
+                    monitoring
+                        .take()
+                        .ok_or("Missing silent monitor")
+                        .and_then(studio_audio::headphones::MonitorAudit::finish),
+                );
+                println!(
+                    "Desk stop requested at {} stereo frames, {} pictures written, {} skipped, {} holds",
+                    state.soundcheck.frames,
+                    state.frames,
+                    state.movie_skipped,
+                    state.holding_frames
+                );
             }
             assert!(session.mark("Late cue").is_err());
         }
@@ -962,4 +1028,55 @@ fn test_secondary() -> Result<Option<studio_video::Secondary>, &'static str> {
         .map_err(|_| "Missing test SRT passphrase")?;
     studio_video::Secondary::new(&format!("127.0.0.1:{port}"), "live/event-backup", &secret)
         .map(Some)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_picture_cannot_advance_the_generated_audio_clock_twice() {
+        let mut state = studio_video::Status::default();
+        // One pending writer acknowledgement, 367 omitted inputs replaced
+        // by holds and six injected encoder stalls on a two-hour clock.
+        state.soundcheck.frames = 215_634 * 1600;
+        state.frames = 215_634 - 6 - 1;
+        state.movie_skipped = 367 + 6;
+        state.holding_frames = 367;
+        assert_eq!(state.frames + state.movie_skipped as i64, 7200 * 30);
+        assert_eq!(7200 * 48_000 - state.soundcheck.frames, 585_600);
+        assert!(!gig_complete(&state, 7200));
+        state.frames += 1;
+        assert_eq!(expected_audio_buffers(&state, true), 215_634);
+        state.holding_frames = 0;
+        state.frames -= 367;
+        assert_eq!(expected_audio_buffers(&state, true), 215_634);
+        state.soundcheck.frames = 7200 * 48_000 - 1;
+        assert!(!gig_complete(&state, 7200));
+        state.soundcheck.frames += 1;
+        assert!(gig_complete(&state, 7200));
+    }
+
+    #[cfg(feature = "audit-encoder")]
+    #[test]
+    fn a_stopped_monitor_keeps_its_failure_until_the_recordings_are_checked() {
+        let mut evidence = MonitorEvidence::default();
+        evidence.record(Err("Monitoring stopped"));
+        assert_eq!(evidence.verify(48_000, 48_000), Err("Monitoring stopped"));
+        assert!(MonitorEvidence::default().verify(48_000, 48_000).is_err());
+    }
+
+    #[cfg(feature = "audit-encoder")]
+    #[test]
+    #[should_panic(expected = "Silent monitor failed verification")]
+    fn a_complete_recording_cannot_hide_a_bad_monitor_window() {
+        let mut evidence = MonitorEvidence::default();
+        evidence.record(Ok(studio_audio::headphones::MonitorReport {
+            source_frames: 48_000,
+            checked_windows: 20,
+            bad_windows: 1,
+            ..Default::default()
+        }));
+        evidence.verify(48_000, 48_000).unwrap();
+    }
 }

@@ -243,6 +243,23 @@ def verify_stems(wav, frames):
     print(f"Verified both dry inputs against all {sum(frames)} programme frames", flush=True)
 
 
+def verify_master(take, verify, client, duration):
+    wav = sorted(take.glob("Audio-*.wav"))
+    frames = [(p.stat().st_size - 60) // 6 for p in wav]
+    print("WAV frames per file", frames, flush=True)
+    assert wav, "No generated programme WAV"
+    # A failed run may still have a clean prefix. Check every saved sample
+    # against the generator before the temporary files are removed.
+    subprocess.run([verify, *wav], check=True, timeout=120, env=client)
+    verify_clock(take, sum(frames), "STUDIO_TEST_CLOCK_FAULT" in client)
+    if "STUDIO_TEST_DESK" in client:
+        verify_stems(wav, frames)
+    required = duration * 48000
+    assert sum(frames) >= required, f"Short WAV by {required - sum(frames)} stereo frames"
+    assert all(n == 86400000 for n in frames[:-1]), frames
+    return wav, frames
+
+
 def run(exe, server, duration, root, outage=False, audience=None):
     assert (55 if outage else 40) <= duration <= 43200
     assert shutil.disk_usage(root).free > (duration * 3_000_000 + (2 << 30))
@@ -373,17 +390,11 @@ def run(exe, server, duration, root, outage=False, audience=None):
                     audience.finish()
             time.sleep(grace + 1)
             [take] = root.glob("Video test *")
-            wav = sorted(take.glob("Audio-*.wav"))
-            frames = [(p.stat().st_size-60)//6 for p in wav]
-            print("WAV frames per file", frames, flush=True)
-            assert sum(frames) >= duration * 48000 and all(n == 86400000 for n in frames[:-1])
-            verify_clock(take, sum(frames), "STUDIO_TEST_CLOCK_FAULT" in client)
-            subprocess.run([verify, *wav], check=True, timeout=120, env=client)
+            wav, frames = verify_master(take, verify, client, duration)
             print("Local movie", report(take/"Video.mp4"), flush=True)
             if audit:
                 verify_movie(root, take/"Video.mp4", wav)
             if "STUDIO_TEST_DESK" in client:
-                verify_stems(wav, frames)
                 # Decode the actual programme on both sides of the card.
                 levels = []
                 for at in [23, 25, 28]:

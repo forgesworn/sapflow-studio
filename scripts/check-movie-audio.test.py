@@ -2,12 +2,14 @@
 import array
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import random
 import runpy
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 here = Path(__file__).parent
 gig = runpy.run_path(str(here / "check-gig.py"))
@@ -71,6 +73,29 @@ class MovieTest(unittest.TestCase):
         path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
         with self.assertRaises(AssertionError):
             verify_stems(self.wav, [1600, 1600])
+
+    def test_short_master_still_checks_samples_clock_and_dry_inputs(self):
+        for directory in [self.base, *self.tracks]:
+            (directory / self.wav[1].name).unlink()
+        header = dict(scope="mac-master-pcm-clock", sample_rate=48000)
+        finish = dict(kind="finish", clean_close=True, actual_frames=1600, total_frames=1600,
+                      events_logged=0, events_dropped=0, quality="clean")
+        (self.base / "Clock-check.jsonl").write_text(json.dumps(header) + "\n" + json.dumps(finish))
+        client = {"STUDIO_TEST_DESK": "1"}
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(subprocess, "run") as samples:
+            with self.assertRaisesRegex(AssertionError, "Short WAV by 46400 stereo frames"):
+                gig["verify_master"](self.base, "verifier", client, 1)
+            samples.assert_called_once_with(["verifier", self.wav[0]], check=True, timeout=120, env=client)
+        self.assertIn("Clock clean, 1600 actual frames", output.getvalue())
+        self.assertIn("Verified both dry inputs against all 1600 programme frames", output.getvalue())
+
+        # A corrupt sample in a short prefix must still be reported first.
+        failure = subprocess.CalledProcessError(4, "verifier")
+        with redirect_stdout(output), patch.object(subprocess, "run", side_effect=failure):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                gig["verify_master"](self.base, "verifier", client, 1)
+        self.assertIs(error.exception, failure)
 
 
 if __name__ == "__main__":
