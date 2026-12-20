@@ -132,7 +132,13 @@ impl Secondary {
                 return Ok(());
             }
             if state.load(Relaxed) != ACTIVE {
-                return ending(state);
+                ending(state)?;
+                // The capture thread may queue a whole short take and
+                // close before this worker has had its first time slice.
+                match rx.try_recv() {
+                    Ok(frame) => break frame,
+                    Err(_) => return Ok(()),
+                }
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(frame) => break frame,
@@ -475,9 +481,8 @@ fn pump(
         let now = Instant::now();
         if state.load(Relaxed) != ACTIVE {
             ending(state)?;
-            if !publisher.is_connected() && !publisher.is_closed() {
-                return Ok(());
-            }
+            // An accepted first frame owns its bounded handshake even
+            // after normal close. Cancellation above still wins at once.
             if now.duration_since(*stopping.get_or_insert(now)) >= DRAIN {
                 return Err(SLOW);
             }
@@ -720,6 +725,32 @@ mod tests {
 
     #[test]
     fn encrypted_loopback_delivers_only_the_supplied_audio_then_drains() {
+        encrypted_drain(false, false);
+    }
+
+    #[test]
+    fn accepted_music_drains_if_end_precedes_the_handshake() {
+        encrypted_drain(true, false);
+    }
+
+    #[test]
+    fn lost_final_encrypted_packet_needs_no_later_music_for_retransmission() {
+        encrypted_drain(false, true);
+    }
+
+    #[test]
+    fn accepted_music_cannot_report_a_normal_stop_after_a_failed_handshake() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target =
+            Secondary::new(&socket.local_addr().unwrap().to_string(), PATH, PASSPHRASE).unwrap();
+        let progress = Progress::default();
+        let sender = target.start(AacRate::Hz48000, progress.clone()).unwrap();
+        sender.offer(0, &Packet::Sound(SILENCE.to_vec()));
+        sender.stop();
+        assert_eq!(progress.secondary(), Some(Status::Failed(CONNECTION)));
+    }
+
+    fn encrypted_drain(early: bool, lose_tail: bool) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(5)))
@@ -742,11 +773,30 @@ mod tests {
         let mut received = Vec::new();
         let mut datagram = [0; 2048];
         let mut connected = false;
-        let mut ended = false;
+        let mut ended = early;
+        if early {
+            sender.end();
+        }
+        let mut lost = None;
+        let mut retransmitted = false;
         while sender.state.load(Relaxed) != CLOSED {
             assert!(Instant::now() < deadline, "SRT loopback timeout");
             match socket.recv_from(&mut datagram) {
-                Ok((n, peer)) => listener.handle_datagram(Instant::now(), peer, &datagram[..n]),
+                Ok((n, peer)) => {
+                    // The fourth AAC access unit is offered only after
+                    // the first three are already on the wire. Drop its
+                    // original data datagram but keep every control packet.
+                    if lose_tail && ended && n >= 16 && datagram[0] & 0x80 == 0 {
+                        let sequence = u32::from_be_bytes(datagram[..4].try_into().unwrap());
+                        if lost.is_none() {
+                            lost = Some(sequence);
+                            continue;
+                        }
+                        assert_eq!(lost, Some(sequence));
+                        retransmitted = true;
+                    }
+                    listener.handle_datagram(Instant::now(), peer, &datagram[..n])
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(e) => panic!("listener: {e}"),
             }
@@ -777,6 +827,7 @@ mod tests {
         }
         sender.stop();
         assert!(connected && ended);
+        assert_eq!(retransmitted, lose_tail);
         assert_eq!(received.len() % 188, 0);
         assert!(received.chunks_exact(188).all(|packet| packet[0] == 0x47));
         let mut frame = vec![0xff, 0xf1, 0x4c, 0x80, 1, 0xbf, 0xfc];
@@ -786,7 +837,7 @@ mod tests {
                 .windows(frame.len())
                 .filter(|&bytes| bytes == frame)
                 .count(),
-            4
+            if early { 3 } else { 4 }
         );
         // Exercise Sapflow's actual TS reader as well as the UDP transport.
         let mut ingest = sapflow_hls::TsIngest::new(sapflow_hls::MuxerConfig::default());
