@@ -509,6 +509,21 @@ enum {
         });
 }
 
+- (BOOL)adoptOpeningEncoder:(VTCompressionSessionRef)encoder {
+    if (_video || atomic_load(&_finishing) || atomic_load(&_failed))
+        return NO;
+    if (!encoder || !(_flights = [SFFlightGroup new])) {
+        [self failVideo];
+        return NO;
+    }
+    _video = encoder;
+    return YES;
+}
+
+- (void)skipOpeningPictures:(NSUInteger)count {
+    _skipped += count;
+}
+
 // Noisy footage can overshoot even the hardware rate limits. Reduce the
 // spatial detail of only the uplink picture. Preserve the coded dimensions,
 // cadence, SPS/PPS and timestamps throughout the same live connection.

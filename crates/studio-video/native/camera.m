@@ -567,7 +567,11 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 
 - (void)record:(NSURL *)url relay:(SFRelay *)relay master:(void *)master {
     dispatch_async(_queue, ^{
-        if (self->_closing || self->_movie) {
+        BOOL stopped;
+        @synchronized(self) {
+            stopped = self->_stopRequested;
+        }
+        if (stopped || self->_closing || self->_movie) {
             studio_pcm_end(master, false);
             return;
         }
@@ -583,10 +587,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             fault = SFHardware;
         if (test && !strcmp(test, "writer-open"))
             fault = SFWrite;
-        self->_movie = [[SFMovie alloc] initAt:url audio:self->_state.audio queue:self->_queue
-                                 openingFault:fault];
         relay.hasAudio = self->_state.audio;
-        self->_movie.relay = relay;
+        self->_movie = [[SFMovie alloc] initAt:url audio:self->_state.audio queue:self->_queue
+                                 openingFault:fault relay:relay];
         self->_movie.master = master;
         self->_movie.simulateMovieFailure = test && !strcmp(test, "movie");
         self->_movie.simulateEncoderFailure = test && !strcmp(test, "encoder");

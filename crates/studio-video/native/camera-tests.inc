@@ -458,6 +458,10 @@ static BOOL sfTestSetupCancellation(void) {
         });
     });
     BOOL active = [fixture isActiveGeneration:0];
+    // Record was queued, but Stop arrived before its first instruction.
+    // No writer, encoder or late media may be started after cancellation.
+    fixture->_state.preview = 1;
+    [fixture record:nil relay:nil master:NULL];
     [fixture close];
     BOOL cancelled = ![fixture isActiveGeneration:0];
     dispatch_resume(owner);
@@ -471,7 +475,8 @@ static BOOL sfTestSetupCancellation(void) {
     if (dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
         return NO;
     SFStatus finished = [fixture read:NULL after:0];
-    return active && cancelled && !pending.done && !crossed && handedBack && finished.done;
+    return active && cancelled && !pending.done && !crossed && handedBack && finished.done &&
+           !fixture->_movie && !finished.problem;
 }
 
 static BOOL sfTestSwitchFirstFrameCut(void) {
@@ -1550,7 +1555,7 @@ bool sf_capture_clock_selftest(void *bus, void *master, int64_t jumpNs, bool sha
             desk->_bus = bus;
             desk->_audioOutput = (AVCaptureAudioDataOutput *)(id)[SFTestVideoOutput new];
             desk->_movie = [[SFMovie alloc] initAt:nil audio:YES queue:desk->_queue
-                                      openingFault:SFHardware];
+                                      openingFault:SFHardware relay:nil];
             desk->_movie.master = master;
             const float samples[512 * 2] = {0.25f, -0.25f};
             for (int i = 0; ok && i < 120; i++) {

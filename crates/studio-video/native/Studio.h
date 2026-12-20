@@ -58,6 +58,9 @@ VTCompressionSessionRef SFEncoder(void) CF_RETURNS_RETAINED;
 @property(nonatomic) BOOL simulateBusy;
 @property(readonly) uint64_t skipped;
 - (instancetype)initWithOwner:(void *)owner;
+// Camera queue only. Take ownership of the prepared encoder on success.
+- (BOOL)adoptOpeningEncoder:(VTCompressionSessionRef)encoder;
+- (void)skipOpeningPictures:(NSUInteger)count;
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration origin:(CMTime)origin;
 - (void)offer:(CMSampleBufferRef)sample audio:(BOOL)audio origin:(CMTime)origin;
 - (void)finish:(BOOL)clean;
@@ -106,7 +109,7 @@ int sf_lower_third_selftest(void);
 @property(readonly) CMTime origin;
 @property(readonly) BOOL hardware;
 - (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue
-         openingFault:(SFProblem)fault;
+         openingFault:(SFProblem)fault relay:(SFRelay *)relay;
 - (void)setTitle:(NSString *)title detail:(NSString *)detail fade:(BOOL)fade
            tally:(SFTitleTally *)tally;
 - (void)video:(CVPixelBufferRef)pixel time:(CMTime)pts duration:(CMTime)duration;

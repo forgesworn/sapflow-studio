@@ -1,4 +1,43 @@
 #import "Studio.h"
+#import <stdatomic.h>
+
+// Only the worker accesses these resources until it hands them to the
+// camera queue. Cancellation never waits for a hardware service to return.
+@interface SFMovieOpening : NSObject {
+@public
+    atomic_bool cancelled;
+    VTCompressionSessionRef local, feed;
+    AVAssetWriter *writer;
+}
+@end
+
+@implementation SFMovieOpening
+- (instancetype)init {
+    if ((self = [super init]))
+        atomic_init(&cancelled, false);
+    return self;
+}
+- (void)dealloc {
+    if (local) {
+        VTCompressionSessionInvalidate(local);
+        CFRelease(local);
+    }
+    if (feed) {
+        VTCompressionSessionInvalidate(feed);
+        CFRelease(feed);
+    }
+}
+@end
+
+// Four 720p BGRA surfaces, at most 14.1 MiB. Preserve the opening picture
+// even if hardware startup is unusually slow. Audio has its own queue.
+enum { SFOpeningPictures = 4 };
+@interface SFMovie ()
+- (instancetype)initAudio:(BOOL)audio queue:(dispatch_queue_t)queue relay:(SFRelay *)relay;
+- (void)prepare:(void (^)(SFMovieOpening *))block;
+- (void)submitPicture:(CVPixelBufferRef)image time:(CMTime)pts duration:(CMTime)duration;
++ (BOOL)verifyOpeningCancellation;
+@end
 
 VTCompressionSessionRef SFEncoder(void) {
     VTCompressionSessionRef encoder = NULL;
@@ -61,7 +100,8 @@ bool sf_movie_flight_selftest(void) {
         pending != 1 || !settleMovieFrame(&pending, &successful) || pending != 0)
         return false;
     CMTime submitted = CMTimeMake(15, 30);
-    return !movieEncoderStalled(16, submitted, CMTimeMake(44, 30)) &&
+    return [SFMovie verifyOpeningCancellation] &&
+           !movieEncoderStalled(16, submitted, CMTimeMake(44, 30)) &&
            !movieEncoderStalled(15, submitted, CMTimeMake(45, 30)) &&
            movieEncoderStalled(16, submitted, CMTimeMake(45, 30));
 }
@@ -79,33 +119,113 @@ bool sf_movie_flight_selftest(void) {
     NSMutableArray *_pendingAudio;
     int64_t _pendingAudioSamples;
     CMTime _sourceOrigin, _lastVideo, _lastAudio, _lastSubmission;
+    SFMovieOpening *_opening;
+    id _openingImages[SFOpeningPictures];
+    CMTime _openingTimes[SFOpeningPictures], _openingDurations[SFOpeningPictures];
+    NSUInteger _openingCount;
     NSInteger _inFlight;
     BOOL _withAudio, _encoded, _encoderFailed;
 }
 
-- (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue
-         openingFault:(SFProblem)fault {
+- (instancetype)initAudio:(BOOL)audio queue:(dispatch_queue_t)queue relay:(SFRelay *)relay {
     if (!(self = [super init]))
         return nil;
     _queue = queue;
+    _relay = relay;
     _withAudio = audio;
     _pendingAudio = [NSMutableArray array];
     _origin = _sourceOrigin = _lastVideo = _lastAudio = _lastSubmission = kCMTimeInvalid;
-    _encoder = fault == SFHardware ? NULL : SFEncoder();
-    if (!_encoder) {
+    return self;
+}
+
+- (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue
+         openingFault:(SFProblem)fault relay:(SFRelay *)relay {
+    if (!(self = [self initAudio:audio queue:queue relay:relay]))
+        return nil;
+    if (fault == SFHardware && !relay) {
         [self encoderFailed:SFHardware];
         return self;
     }
-    _hardware = YES;
-    if (fault != SFWrite)
-        _writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
-    if (!_writer) {
-        [self movieFailed:SFWrite];
-        return self;
-    }
-    _writer.movieFragmentInterval = CMTimeMake(2, 1);
-    _problem = SFOK;
+    BOOL stream = relay != nil, adaptive = relay.adaptive;
+    [self prepare:^(SFMovieOpening *job) {
+        if (fault != SFHardware)
+            job->local = SFEncoder();
+        if (stream && (adaptive || !job->local) && !atomic_load(&job->cancelled))
+            job->feed = SFEncoder();
+        if (job->local && fault != SFWrite && !atomic_load(&job->cancelled)) {
+            job->writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
+            job->writer.movieFragmentInterval = CMTimeMake(2, 1);
+        }
+    }];
     return self;
+}
+
+- (void)cancelOpening {
+    if (!_opening)
+        return;
+    atomic_store(&_opening->cancelled, true);
+    _opening = nil;
+    for (NSUInteger i = 0; i < _openingCount; ++i)
+        _openingImages[i] = nil;
+    _skipped += _openingCount;
+    if (_relay.adaptive)
+        [_relay skipOpeningPictures:_openingCount];
+    // Do not attempt a synchronous cold start on the camera queue when
+    // the hardware service is already unavailable.
+    [_relay adoptOpeningEncoder:NULL];
+    _openingCount = 0;
+    [self encoderFailed:SFHardware];
+}
+
+- (BOOL)adopt:(SFMovieOpening *)job {
+    if (!_opening || _opening != job)
+        return NO;
+    _opening = nil;
+    _encoder = job->local;
+    job->local = NULL;
+    _hardware = _encoder != NULL;
+    _writer = job->writer;
+    if (!_encoder)
+        [self encoderFailed:SFHardware];
+    else if (!_writer)
+        [self movieFailed:SFWrite];
+    if ((_relay.adaptive || !_encoder) && [_relay adoptOpeningEncoder:job->feed])
+        job->feed = NULL;
+    for (NSUInteger i = 0; i < _openingCount; ++i) {
+        if (!_problem)
+            [self submitPicture:(__bridge CVPixelBufferRef)_openingImages[i]
+                           time:_openingTimes[i] duration:_openingDurations[i]];
+        _openingImages[i] = nil;
+    }
+    _openingCount = 0;
+    return YES;
+}
+
+- (void)prepare:(void (^)(SFMovieOpening *))block {
+    // Repeated start/stop during a system service outage must not create
+    // unbounded workers. Never enqueue audio or capture objects on them.
+    static dispatch_semaphore_t slots;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ slots = dispatch_semaphore_create(2); });
+    SFMovieOpening *job = _opening = [SFMovieOpening new];
+    if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
+        [self cancelOpening];
+        return;
+    }
+    __weak SFMovie *movie = self;
+    dispatch_queue_t queue = _queue;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            if (!atomic_load(&job->cancelled))
+                block(job);
+            if (!atomic_load(&job->cancelled))
+                dispatch_async(queue, ^{ [movie adopt:job]; });
+            dispatch_semaphore_signal(slots);
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), queue, ^{
+        [movie cancelOpening];
+    });
 }
 
 // A local file fault must not end a healthy WAV or server broadcast.
@@ -198,6 +318,12 @@ bool sf_movie_flight_selftest(void) {
 }
 
 - (void)dealloc {
+    if (_opening)
+        atomic_store(&_opening->cancelled, true);
+    if (_encoder) {
+        VTCompressionSessionInvalidate(_encoder);
+        CFRelease(_encoder);
+    }
     [self finishMaster:NO];
     [self endTitle];
     [_lowerThird invalidate];
@@ -265,7 +391,7 @@ bool sf_movie_flight_selftest(void) {
 }
 
 - (int64_t)videoPending {
-    return _inFlight;
+    return _inFlight + _openingCount;
 }
 
 - (void)audio:(CMSampleBufferRef)sample sourceTime:(CMTime)sourcePts {
@@ -370,11 +496,30 @@ bool sf_movie_flight_selftest(void) {
     }
     CVPixelBufferRef programme = _programmeCard ? (__bridge CVPixelBufferRef)_programmeCard
                                                : (composited ? composited : pixel);
+    if (!_opening)
+        [self submitPicture:programme time:pts duration:duration];
+    else if (_openingCount == SFOpeningPictures) {
+        _skipped++;
+        if (_relay.adaptive)
+            [_relay skipOpeningPictures:1];
+    } else {
+        // Freeze the actual programme selection at capture time. A cut or
+        // title change during startup must never reveal another picture.
+        _openingImages[_openingCount] = (__bridge id)programme;
+        _openingTimes[_openingCount] = pts;
+        _openingDurations[_openingCount++] = duration;
+    }
+    if (composited)
+        CVPixelBufferRelease(composited);
+}
+
+- (void)submitPicture:(CVPixelBufferRef)programme time:(CMTime)pts duration:(CMTime)duration {
+    BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive));
+    BOOL localEncode = !localPaused && _inFlight < 16 && !_simulateBusy;
+    BOOL relayEncode = _relay && (_relay.adaptive || _encoderFailed);
     if (relayEncode)
         [_relay video:programme time:pts duration:duration origin:_origin];
     if (localPaused) {
-        if (composited)
-            CVPixelBufferRelease(composited);
         CMTime elapsed = CMTimeSubtract(pts, _origin);
         if (!_withAudio)
             _milliseconds = CMTimeConvertScale(elapsed, 1000, kCMTimeRoundingMethod_Default).value;
@@ -383,8 +528,6 @@ bool sf_movie_flight_selftest(void) {
     // An occupied local encoder need not end the WAV or interfere with
     // the independent server encoder. Keep the original media clock.
     if (!localEncode) {
-        if (composited)
-            CVPixelBufferRelease(composited);
         _skipped++;
         return;
     }
@@ -407,13 +550,12 @@ bool sf_movie_flight_selftest(void) {
                     CFRelease(sample);
             });
         });
-    if (composited)
-        CVPixelBufferRelease(composited);
     if (result && settleMovieFrame(&_inFlight, &settled))
         [self encoderFailed:SFHardware];
 }
 
 - (void)finishClean:(BOOL)clean completion:(void (^)(void))done {
+    [self cancelOpening];
     if (_encoder) {
         if (VTCompressionSessionCompleteFrames(_encoder, kCMTimeInvalid) && !_problem)
             [self encoderFailed:SFHardware];
@@ -451,5 +593,57 @@ bool sf_movie_flight_selftest(void) {
             });
         }];
     });
+}
+
++ (BOOL)verifyOpeningCancellation {
+    dispatch_queue_t queue = dispatch_queue_create("studio.test.movie", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    SFMovie *movie = [[SFMovie alloc] initAudio:YES queue:queue relay:nil];
+    __block SFMovieOpening *job;
+    __block BOOL cancelled = NO;
+    dispatch_sync(queue, ^{
+        [movie prepare:^(SFMovieOpening *task) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            cancelled = atomic_load(&task->cancelled);
+            dispatch_semaphore_signal(returned);
+        }];
+        job = movie->_opening;
+    });
+    BOOL ok = job && !dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    __block BOOL buffered = NO;
+    dispatch_sync(queue, ^{
+        CVPixelBufferRef pixel = SFPattern(0);
+        if (pixel) {
+            for (int i = 0; i < SFOpeningPictures + 2; ++i) {
+                CMSampleBufferRef audio = SFPulse(i);
+                if (!audio)
+                    break;
+                [movie audio:audio sourceTime:CMTimeMake(i, 30)];
+                CFRelease(audio);
+                [movie video:pixel time:CMTimeMake(i, 30) duration:CMTimeMake(1, 30)];
+            }
+            CVPixelBufferRelease(pixel);
+        }
+        buffered = movie.videoPending == SFOpeningPictures && movie.skipped == 2 &&
+                   movie.masterFrame == (SFOpeningPictures + 1) * 1600 &&
+                   movie->_pendingAudio.count == SFOpeningPictures + 2;
+        [movie finishClean:YES completion:^{ dispatch_semaphore_signal(finished); }];
+    });
+    long pending = dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    dispatch_semaphore_signal(release);
+    if (dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)))
+        return NO;
+    __block BOOL closed = NO;
+    dispatch_sync(queue, ^{
+        // A completion already in flight at stop must not install anything.
+        closed = ![movie adopt:job] && !movie->_opening && !movie.videoPending &&
+                 !movie->_pendingAudio.count &&
+                 !movie->_openingImages[0] && movie.movieIssue == 4 && !movie.hardware;
+    });
+    return ok && buffered && !pending && closed && cancelled;
 }
 @end
