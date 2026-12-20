@@ -195,6 +195,41 @@ def verify_clock(take, frames, faults):
     print(f'Clock {summary["quality"]}, {frames} actual frames and {len(events)} events', flush=True)
 
 
+def verify_movie(root, recording, wav):
+    verifier = root / "movie-alignment"
+    subprocess.run(["cc", "-O2", "-Wall", "-Werror", Path(__file__).with_name("check-movie-audio.c"),
+                    "-lm", "-o", verifier], check=True, timeout=30)
+    with subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", recording,
+                           "-vn", "-f", "f32le", "-"], stdout=subprocess.PIPE) as decoder:
+        try:
+            subprocess.run([verifier, *wav], stdin=decoder.stdout, check=True, timeout=600)
+            assert decoder.wait(timeout=10) == 0
+        finally:
+            stop(decoder)
+
+
+def verify_stems(wav, frames):
+    # This fixture routes each unmodified input to the corresponding
+    # programme channel. Verify all three bytes even across file rolls.
+    for side in range(2):
+        parts = sorted((wav[0].parent / f"Dry channel {side + 1:02}").glob("Audio-*.wav"))
+        assert [p.name for p in parts] == [p.name for p in wav]
+        for dry, mixed, length in zip(parts, wav, frames, strict=True):
+            with dry.open("rb") as stem, mixed.open("rb") as master:
+                header = stem.read(60)
+                assert header[:4] == b"RIFF" and header[22] == 1 and header[34] == 24
+                assert int.from_bytes(header[56:60], "little") == length * 3
+                master.seek(60)
+                for start in range(0, length, 48000):
+                    n = min(length - start, 48000)
+                    raw, pcm = stem.read(3 * n), master.read(6 * n)
+                    assert len(raw) == 3 * n and len(pcm) == 6 * n
+                    for byte in range(3):
+                        assert raw[byte::3] == pcm[3 * side + byte::6], (side, dry.name, start, byte)
+                assert not (stem.read(1) or master.read(1))
+    print(f"Verified both dry inputs against all {sum(frames)} programme frames", flush=True)
+
+
 def run(exe, server, duration, root, outage=False, audience=None):
     assert (55 if outage else 40) <= duration <= 43200
     assert shutil.disk_usage(root).free > (duration * 3_000_000 + (2 << 30))
@@ -265,7 +300,7 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 try:
                     extra = []
                     if "STUDIO_TEST_DESK" in client:
-                        assert audit and "STUDIO_CHECK_BACKUP" in client and 75 <= duration <= 600
+                        assert audit and "STUDIO_CHECK_BACKUP" in client and 75 <= duration <= 7200
                         client["STUDIO_TEST_TITLE"] = "1"
                         extra = ["--desk-check", "--stems"]
                     publisher = subprocess.Popen([exe, root, "--secure", "--gig", f"--seconds={duration}", *extra], env=client,
@@ -328,7 +363,10 @@ def run(exe, server, duration, root, outage=False, audience=None):
             verify_clock(take, sum(frames), "STUDIO_TEST_CLOCK_FAULT" in client)
             subprocess.run([verify, *wav], check=True, timeout=120, env=client)
             print("Local movie", report(take/"Video.mp4"), flush=True)
+            if audit:
+                verify_movie(root, take/"Video.mp4", wav)
             if "STUDIO_TEST_DESK" in client:
+                verify_stems(wav, frames)
                 # Decode the actual programme on both sides of the card.
                 levels = []
                 for at in [23, 25, 28]:
@@ -357,7 +395,7 @@ def run(exe, server, duration, root, outage=False, audience=None):
                     timeout=120)
                 received += int(count) * 1024
                 check_pilots(verify, path)
-            print(f"Received {received} AAC samples per channel, {(sum(frames)-received)/48000:.3f}s shorter than WAV including codec padding", flush=True)
+            print(f"Received {received} AAC frames per channel, raw length minus WAV {received-sum(frames):+d} frames including priming and padding", flush=True)
             delivery = json.loads((take / "Stream-check.json").read_bytes())
             print("Primary across all faults", delivery, flush=True)
             if audit:

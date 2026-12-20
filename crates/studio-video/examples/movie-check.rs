@@ -176,7 +176,7 @@ fn main() -> Result<(), &'static str> {
             && gig
             && flag("--stems")
             && backup.is_some()
-            && duration.is_some_and(|s| (75..=600).contains(&s)))
+            && duration.is_some_and(|s| (75..=7200).contains(&s)))
     {
         return Err("Use an audit build with --secure --gig --stems and a private backup volume.");
     }
@@ -816,23 +816,62 @@ fn main() -> Result<(), &'static str> {
 
 fn compare(a: &std::path::Path, b: &std::path::Path, frames: u64, failed_a: bool, failed_b: bool) {
     let read = |dir: &std::path::Path, name: &str| std::fs::read(dir.join(name)).unwrap();
-    let primary = read(a, "Audio-001.wav");
-    let backup = read(b, "Audio-001.wav");
-    for (bytes, failed) in [(&primary, failed_a), (&backup, failed_b)] {
-        if failed {
-            assert!((96000..100800).contains(&((bytes.len() - 60) / 6)));
-        } else {
-            assert_eq!(bytes.len(), 60 + frames as usize * 6);
-            assert_eq!(
-                u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize,
-                bytes.len() - 60
-            );
-        }
-    }
-    let end = primary.len().min(backup.len());
-    assert!(primary[60..end] == backup[60..end]);
     if !failed_a && !failed_b {
-        assert!(primary == backup);
+        // The two writers can checkpoint at different instants. Compare
+        // every byte, including each finalised header, after both close.
+        use std::io::Read;
+        let mut first = vec![0u8; 96_000];
+        let mut second = vec![0u8; first.len()];
+        let mut left = frames;
+        let mut part = 1;
+        while left > 0 {
+            let name = format!("Audio-{part:03}.wav");
+            let mut x = std::fs::File::open(a.join(&name)).unwrap();
+            let mut y = std::fs::File::open(b.join(&name)).unwrap();
+            let n = left.min(86_400_000);
+            let mut bytes = 60 + n as usize * 6;
+            for f in [&x, &y] {
+                assert_eq!(f.metadata().unwrap().len(), bytes as u64);
+            }
+            while bytes > 0 {
+                let count = bytes.min(first.len());
+                x.read_exact(&mut first[..count]).unwrap();
+                y.read_exact(&mut second[..count]).unwrap();
+                if bytes == 60 + n as usize * 6 {
+                    assert_eq!(
+                        u32::from_le_bytes(first[56..60].try_into().unwrap()) as u64,
+                        n * 6
+                    );
+                }
+                assert!(
+                    first[..count] == second[..count],
+                    "backup differs in {name} at block ending {} bytes before EOF",
+                    bytes - count
+                );
+                bytes -= count;
+            }
+            left -= n;
+            part += 1;
+        }
+        for dir in [a, b] {
+            assert!(!dir.join(format!("Audio-{part:03}.wav")).exists());
+        }
+    } else {
+        let primary = read(a, "Audio-001.wav");
+        let backup = read(b, "Audio-001.wav");
+        for (bytes, failed) in [(&primary, failed_a), (&backup, failed_b)] {
+            if failed {
+                assert!((96000..100800).contains(&((bytes.len() - 60) / 6)));
+            } else {
+                assert_eq!(bytes.len(), 60 + frames as usize * 6);
+                assert_eq!(
+                    u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize,
+                    bytes.len() - 60
+                );
+            }
+        }
+        let end = primary.len().min(backup.len());
+        assert!(primary[60..end] == backup[60..end]);
     }
     if (!failed_a && !failed_b) || a.join("Stream.mp4").exists() {
         assert_eq!(read(a, "Cues.jsonl"), read(b, "Cues.jsonl"));
