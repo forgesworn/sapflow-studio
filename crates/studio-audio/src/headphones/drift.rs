@@ -11,6 +11,7 @@ const SLEW_PER_SECOND: f64 = 25.;
 
 #[derive(Default)]
 struct Clock {
+    programme_reserve: bool,
     elapsed: f64,
     level: f64,
     target: f64,
@@ -26,19 +27,21 @@ impl Clock {
         if self.elapsed < 2. {
             self.elapsed += dt;
             self.level += (depth - self.level) * dt / self.elapsed;
-            // A camera packet can span the entire normal startup buffer.
-            // Learning just the mean depth then spends the headroom for
-            // a second late packet. Retain up to one 10 ms period within
-            // the same 90 ms ceiling. Weight this like the observed depth
-            // so one oversized callback cannot set the whole show's delay.
-            let reserve = if packet >= rate.div_ceil(32) {
+            // A large camera packet can span the normal startup buffer.
+            // Weight its extra 10 ms of headroom like the observed depth.
+            // The programme path already reserved a whole extra packet.
+            let reserve = if !self.programme_reserve && packet >= rate.div_ceil(32) {
                 0.010
             } else {
                 0.
             };
             self.target += (depth + reserve - self.target) * dt / self.elapsed;
             if self.elapsed >= 2. {
-                self.target = self.target.clamp(0.020, 0.090);
+                // Four 1600-frame packets at 48 kHz give a mean depth
+                // around 112 ms. Clipping that to 90 ms would speed up
+                // even matched clocks and spend the picture stall reserve.
+                let ceiling = if self.programme_reserve { 0.125 } else { 0.090 };
+                self.target = self.target.clamp(0.020, ceiling);
             }
             return SCALE;
         }
@@ -110,6 +113,12 @@ impl Playback {
             #[cfg(feature = "audit-monitor")]
             consumed: 0,
         }
+    }
+
+    /// Learn the reserve selected at startup, even if packet sizes vary
+    /// during the first two seconds. A refill makes a fresh selection.
+    pub fn set_programme_reserve(&mut self, enabled: bool) {
+        self.clock.programme_reserve = enabled;
     }
 
     /// Source frames presented and frames still ahead of the centre tap.

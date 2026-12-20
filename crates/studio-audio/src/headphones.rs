@@ -337,9 +337,9 @@ impl Output {
             // owe two blocks while the previous picture completes.
             // Reserve one more block on that path only. Keep even a
             // rounded-up start inside the existing ring and stale limit.
-            let start = if self.control.programme.load(Ordering::Acquire)
-                && (self.rate.div_ceil(32)..=self.rate / 20).contains(&packet)
-            {
+            let programme_reserve = self.control.programme.load(Ordering::Acquire)
+                && (self.rate.div_ceil(32)..=self.rate / 20).contains(&packet);
+            let start = if programme_reserve {
                 (3 * packet + margin).min(self.rate * 105 / 1000)
             } else {
                 (2 * packet + margin).clamp(self.rate / 32, self.rate * 80 / 1000)
@@ -347,6 +347,7 @@ impl Output {
             if available < start {
                 return;
             }
+            self.playback.set_programme_reserve(programme_reserve);
         }
         if !self.playback.ready(self.rate, frames, available, packet) {
             self.buffering = true;

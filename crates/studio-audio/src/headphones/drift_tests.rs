@@ -327,6 +327,91 @@ fn programme_monitor_survives_bunched_pictures_without_delaying_small_audio_bloc
     }
 }
 
+// The picture encoder holds one callback 90 seconds into the programme.
+// Catch up in order. The delayed packet starts on its own capture clock,
+// so a slow input sees the same interruption as a matched one.
+fn late_programme_packet(packet: usize, ppm: i64, delay_ms: usize) {
+    let format = Format {
+        rate: 48_000,
+        channels: 2,
+    };
+    let route = ChannelRoute::Pair { left: 1, right: 2 };
+    let (feed, mut output) = pair(format, route);
+    let mut feed = feed.for_programme();
+    feed.control.enable();
+    let input = [0.5, -0.25].repeat(packet);
+    let mut block = [0_f32; 960];
+    let due = |at: usize| (at as i64 * (1_000_000 + ppm) / 1_000_000) as usize;
+    let delayed = 90 * 48_000 / packet * packet;
+    let (mut sent, mut played, mut peak, mut max_step) = (0, 0, 0, 0);
+    let mut minimum = usize::MAX;
+    for tick in 0..=9200 {
+        let at = tick * 480;
+        let now = feed.control.clock();
+        feed.control.checked.store(now, Ordering::Relaxed);
+        while sent <= due(at) {
+            if sent == delayed && sent > due(at.saturating_sub(delay_ms * 48)) {
+                break;
+            }
+            feed.push(format, route, &input);
+            sent += packet;
+        }
+        let available = output.rx.slots();
+        peak = peak.max(available);
+        let before = output.playback.clock.ppm;
+        output.render(&mut block, now);
+        assert!(!feed.control.stopped());
+        if played == 0 {
+            let initial = if packet == 1600 { 4 } else { 3 };
+            assert_eq!(output.buffering, sent < initial * packet);
+            if output.buffering {
+                continue;
+            }
+        }
+        assert!(
+            !output.buffering,
+            "{packet} frames, {ppm:+} ppm, callback {tick}, {available} available"
+        );
+        assert!(block.chunks_exact(2).all(|p| p[0] > 0. && p[1] < 0.));
+        played += 480;
+        minimum = minimum.min(output.rx.slots());
+        let correction = output.playback.clock.ppm;
+        assert!((correction - before).abs() <= SLEW_PER_SECOND / 100. + 1e-9);
+        assert!(correction.abs() <= MAX_PPM);
+        if due(at) < delayed {
+            max_step = max_step.max(output.playback.step.abs_diff(SCALE));
+            if ppm == 0 {
+                assert_eq!(sent - output.rx.slots(), played + TAPS / 2);
+            }
+        }
+    }
+    println!(
+        "programme {packet} frames at {ppm:+} ppm, {delay_ms} ms late, queue {minimum}..{peak}, pre-stall peak {max_step} ppm"
+    );
+    assert!(played > 91 * 48_000 && sent > delayed + packet);
+    assert!(minimum > 0 && peak <= 150 * 48);
+    if ppm == 0 {
+        assert_eq!(max_step, 0, "matched clocks must stay at unity");
+    } else {
+        let used = sent - output.rx.slots() - TAPS / 2;
+        assert!((used as f64 - played as f64) * ppm as f64 > 0.);
+    }
+}
+
+#[test]
+fn programme_matched_clocks_keep_their_reserve_until_a_late_picture() {
+    late_programme_packet(1600, 0, 71);
+    late_programme_packet(2048, 0, 68);
+}
+
+#[test]
+fn programme_drift_correction_survives_a_late_picture() {
+    for ppm in [-250, 250] {
+        late_programme_packet(1600, ppm, 68);
+        late_programme_packet(2048, ppm, 68);
+    }
+}
+
 #[test]
 fn a_late_headphone_callback_does_not_stop_large_block_capture() {
     let format = Format {
