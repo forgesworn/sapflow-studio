@@ -123,7 +123,12 @@ fn additional(ui: &mut Ui, tracks: &mut Tracks, inputs: u16) {
 
 impl Panel {
     pub(super) fn demo(&mut self, mix: Mix) {
-        self.draft = Some(mix);
+        if std::env::var_os("STUDIO_DEMO_RECALL").is_some() {
+            let (inputs, draft) = profile::demo_recall();
+            self.load_draft(inputs, draft);
+        } else {
+            self.draft = Some(mix);
+        }
     }
     pub fn open(&self) -> bool {
         self.draft.is_some()
@@ -459,7 +464,11 @@ impl Panel {
             } else {
                 238.
             };
-            let footer = footer + 40. + if self.review.is_some() { 78. } else { 0. };
+            let footer = footer + 40. + if self.review.is_some() { 58. } else { 0. };
+            ui.spacing_mut().scroll = style::ScrollStyle {
+                foreground_color: true,
+                ..style::ScrollStyle::solid()
+            };
             ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - footer).max(86.))
                 .auto_shrink([false, true])

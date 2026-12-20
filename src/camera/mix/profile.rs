@@ -186,6 +186,28 @@ fn same_device(a: &Device, b: &Device) -> bool {
     }
 }
 
+// Generated preview only. No hardware lookup, file access or applied routing.
+pub(super) fn demo_recall() -> (Inputs, Mix) {
+    let inputs = Inputs {
+        camera: "Wide".into(),
+        mixer: "House ".repeat(78),
+        channels: 2,
+        rate: 48000,
+    };
+    let proposal = Mix {
+        route: ChannelRoute::Mono(1),
+        tracks: Tracks {
+            dry: [2, 1, 0, 0],
+            audience: Some(Audience {
+                channel: 2,
+                db: -12,
+            }),
+        },
+        preroll: PreRoll::Seconds60,
+    };
+    (inputs, proposal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,20 +443,7 @@ mod tests {
             draw(&mut desk);
         }
         let initial = desk.session.as_ref().unwrap().mix_status().mix.unwrap();
-        let mut inputs = fixture().0;
-        inputs.channels = 2;
-        inputs.mixer = "House ".repeat(78);
-        let proposal = Mix {
-            route: ChannelRoute::Mono(1),
-            tracks: Tracks {
-                dry: [2, 1, 0, 0],
-                audience: Some(Audience {
-                    channel: 2,
-                    db: -12,
-                }),
-            },
-            preroll: PreRoll::Seconds60,
-        };
+        let (inputs, proposal) = demo_recall();
         let loaded = inputs.decode(&inputs.value(proposal)).unwrap();
         desk.audio_mix.load_draft(inputs, loaded);
         draw(&mut desk);
@@ -453,6 +462,8 @@ mod tests {
             within(checkbox(&tree, label, false), MIN_VIEWPORT, label);
         }
         for label in [
+            "Dry channels",
+            "Off",
             "Dual mono Ch 1 · Audience Ch 2 at -12 dB to viewers",
             "Local dry channels 2, 1 · Private pre-roll 60 s",
             "Apply mix",

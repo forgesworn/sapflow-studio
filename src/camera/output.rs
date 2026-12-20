@@ -157,8 +157,12 @@ impl ServerForm {
         cancel: &mut bool,
     ) -> Option<PathBuf> {
         ui.heading("Stream setup");
+        ui.spacing_mut().scroll = style::ScrollStyle {
+            foreground_color: true,
+            ..style::ScrollStyle::solid()
+        };
         let footer =
-            228. + if self.target_error(&self.target()).is_some() {
+            212. + if self.target_error(&self.target()).is_some() {
                 48.
             } else {
                 0.
@@ -173,7 +177,7 @@ impl ServerForm {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.add_space(4.);
-                ui.horizontal(|ui| {
+                let import = ui.horizontal_wrapped(|ui| {
                     let prev = self.local;
                     ui.selectable_value(&mut self.local, false, "RTMPS");
                     ui.selectable_value(&mut self.local, true, "Local RTMP");
@@ -182,7 +186,10 @@ impl ServerForm {
                         self.checking = None;
                         self.checked = None;
                     }
-                });
+                    audio && !self.local && ui
+                        .add_enabled(self.checking.is_none(), Button::new("Import V4V event…"))
+                        .clicked()
+                }).inner;
                 ui.add_space(4.);
                 if self.local {
                     ui.label("Use a trusted server on this computer.");
@@ -202,10 +209,7 @@ impl ServerForm {
                         ui.label("/live");
                     });
                 } else {
-                    if audio
-                        && ui
-                            .add_enabled(self.checking.is_none(), Button::new("Import V4V event…"))
-                            .clicked()
+                    if import
                         && let Some(file) = rfd::FileDialog::new()
                             .add_filter("Studio event", &["json"])
                             .pick_file()
@@ -241,12 +245,12 @@ impl ServerForm {
                 if audio {
                     ui.separator();
                     ui.checkbox(
-                &mut self.audio_fallback,
-                "Switch to audio only if the link struggles",
-            )
-            .on_hover_text(
-                "For servers that support AAC-only streams. Restore video when the link recovers.",
-            );
+                        &mut self.audio_fallback,
+                        "Switch to audio only if the link struggles",
+                    )
+                    .on_hover_text(
+                        "For servers that support AAC-only streams. Restore video when the link recovers.",
+                    );
                     ui.strong("Check audience sound · optional");
                     ui.add(
                         TextEdit::singleline(&mut self.viewer)
@@ -269,8 +273,6 @@ impl ServerForm {
                             "Use a Sapflow link or https://host/live-programme/event/stereo.m3u8",
                         ),
                     };
-                }
-                if audio {
                     self.extra.edit(ui);
                 }
             });
@@ -331,7 +333,7 @@ impl Camera {
         let modal = Modal::new(Id::new("studio-output"))
             .frame(Frame::popup(&ctx.style()).inner_margin(18))
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 56.).clamp(320., 420.));
+                ui.set_width((ctx.content_rect().width() - 56.).clamp(320., 500.));
                 form.edit(ui, ready, self.status.has_audio(), &mut cancel)
             });
         if cancel || modal.should_close() || self.status.finished() {
@@ -512,7 +514,7 @@ mod tests {
     #[test]
     fn short_desk_keeps_output_footer_and_errors_accessible_with_audio() {
         use crate::accesskit_tests::{
-            MIN_VIEWPORT, SAMPLE, button, control, password, password_secret, within,
+            MIN_VIEWPORT, SAMPLE, button, checkbox, control, password, password_secret, within,
         };
 
         let ctx = Context::default();
@@ -535,6 +537,26 @@ mod tests {
             let _ = paint_output(&ctx, &mut desk, screen, vec![], &[]);
         }
         assert!(desk.status.has_audio());
+
+        desk.server = Some(ServerForm::default());
+        for _ in 0..2 {
+            let _ = paint_output(&ctx, &mut desk, screen, vec![], &[]);
+        }
+        let (labels, tree) = paint_output(&ctx, &mut desk, screen, vec![], &[]);
+        let secondary = "Also send audio to a separate SRT receiver";
+        for expected in [
+            "Import V4V event…",
+            secondary,
+            "Use a Sapflow link or https://host/live-programme/event/stereo.m3u8",
+            "Choose folder…",
+            "Cancel",
+        ] {
+            assert!(
+                labels.iter().any(|(text, _)| text == expected),
+                "{expected} clipped or missing before scrolling"
+            );
+        }
+        within(checkbox(&tree, secondary, false), MIN_VIEWPORT, secondary);
 
         let path_error = "Use a different event path for the secondary receiver.";
         let next_step = "Next, check your recording folders with a temporary file. You’ll confirm before sending.";

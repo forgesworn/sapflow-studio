@@ -1041,14 +1041,7 @@ impl Camera {
                 self.reset();
                 return;
             }
-        } else if take {
-            if ui
-                .add_enabled(!self.stopping(), Button::new("Stop recording…"))
-                .clicked()
-            {
-                self.confirm = true;
-            }
-        } else {
+        } else if !take {
             let audio = self.session.as_ref().unwrap().mix_status();
             let ready = self.camera_ready()
                 && self.frame.is_some()
@@ -1119,26 +1112,6 @@ impl Camera {
                     }
                     self.remote.controls(ui);
                 }
-                let mut submit = false;
-                ui.horizontal(|ui| {
-                    let entry = ui
-                        .add(
-                            TextEdit::singleline(&mut self.cue)
-                                .desired_width(ui.available_width() - 88.)
-                                .hint_text("Act or cue name")
-                                .char_limit(128),
-                        )
-                        .spoken("Act or cue name");
-                    submit = ui.is_enabled()
-                        && entry.lost_focus()
-                        && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.button("Mark   M").clicked() {
-                        submit = true;
-                    }
-                });
-                if submit {
-                    self.mark();
-                }
                 if self.marks.is_empty() {
                     ui.label(RichText::new("Press M to mark the current take time.").color(DIM));
                 }
@@ -1151,6 +1124,34 @@ impl Camera {
                     });
                 }
             });
+        }
+    }
+
+    fn take_actions(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.add_enabled_ui(self.can_mark(), |ui| {
+            ui.horizontal(|ui| {
+                let entry = ui
+                    .add(
+                        TextEdit::singleline(&mut self.cue)
+                            .desired_width(ui.available_width() - 88.)
+                            .hint_text("Act or cue name")
+                            .char_limit(128),
+                    )
+                    .spoken("Act or cue name");
+                let submit = ui.is_enabled()
+                    && entry.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.button("Mark   M").clicked() || submit {
+                    self.mark();
+                }
+            });
+        });
+        if ui
+            .add_enabled(!self.stopping(), Button::new("Stop recording…"))
+            .clicked()
+        {
+            self.confirm = true;
         }
     }
 
@@ -1345,15 +1346,29 @@ impl Camera {
                 if blocked {
                     ui.disable();
                 }
+                if ui.ctx().content_rect().height() < 640. {
+                    ui.spacing_mut().item_spacing.y = 4.;
+                }
+                // Opening a title or adding a warning must never push Stop
+                // or the current cue field below the scrollable panel.
+                let live = self.has_take() && !self.status.finished();
+                let mut height = ui.available_height();
+                if live {
+                    ui.spacing_mut().scroll = style::ScrollStyle {
+                        foreground_color: true,
+                        ..style::ScrollStyle::solid()
+                    };
+                    let spacing = ui.spacing();
+                    height -= 2. * spacing.interact_size.y + 3. * spacing.item_spacing.y + 6.;
+                }
                 ScrollArea::vertical()
                     .id_salt("camera-controls")
+                    .max_height(height)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if ui.ctx().content_rect().height() < 640. {
-                            ui.spacing_mut().item_spacing.y = 4.;
-                        }
-                        self.controls(ui);
-                    });
+                    .show(ui, |ui| self.controls(ui));
+                if live {
+                    self.take_actions(ui);
+                }
             });
         CentralPanel::default()
             .frame(Frame::NONE.fill(INK).inner_margin(15))
@@ -1837,8 +1852,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[ignore = "requires a hardware H.264 encoder on macOS"]
     fn private_rehearsal_shows_received_frame_after_stop() {
+        use crate::accesskit_tests::{MIN_VIEWPORT, button, field, within};
+
         let ctx = Context::default();
+        let _style = Studio::new(&ctx);
+        ctx.enable_accesskit();
         let mut desk = Camera::new(true);
+        desk.demo_long = true;
         let end = Instant::now() + Duration::from_secs(14);
         let wait = |desk: &mut Camera, ready: fn(&Camera) -> bool| {
             while !ready(desk) {
@@ -1857,11 +1877,68 @@ mod tests {
         wait(&mut desk, |d| d.status.milliseconds >= 3200);
         assert!(desk.health.wav_running());
         assert!(!desk.rehearsed());
+        let screen = Rect::from_min_size(Pos2::ZERO, MIN_VIEWPORT);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let paint = |desk: &mut Camera, events| {
+            frame(
+                &ctx,
+                desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+            )
+        };
+        desk.cue = "Encore".into();
+        let click = |desk: &mut Camera, label: &str| {
+            paint(desk, vec![]);
+            let pos = paint(desk, vec![])
+                .shapes
+                .into_iter()
+                .find_map(|shape| {
+                    let Shape::Text(text) = shape.shape else {
+                        return None;
+                    };
+                    let bounds = text.visual_bounding_rect();
+                    (text.galley.text() == label
+                        && screen.intersect(shape.clip_rect).contains_rect(bounds))
+                    .then(|| bounds.center())
+                })
+                .unwrap_or_else(|| panic!("Missing or clipped {label}"));
+            for pressed in [true, false] {
+                paint(
+                    desk,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut desk, "Programme title…");
+        paint(&mut desk, vec![]);
+        let live = paint(&mut desk, vec![]);
+        click(&mut desk, "Mark   M");
+        assert_eq!(desk.marks.last().unwrap().1, "Encore");
+        click(&mut desk, "Stop recording…");
+        assert!(desk.confirm && !desk.stopping());
         let received = desk.session.as_ref().unwrap().stream_status();
-        desk.session.as_mut().unwrap().stop();
+        click(&mut desk, "Stop and save");
         wait(&mut desk, |d| d.status.finished() && d.playback.is_none());
         let status = desk.session.as_ref().unwrap().stream_status();
         std::fs::remove_dir_all(dir).unwrap();
+        let tree = live.platform_output.accesskit_update.unwrap();
+        field(&tree, "Artist or speaker", "");
+        field(&tree, "Act or cue name", "Encore");
+        for label in ["Stop recording…", "Mark   M"] {
+            within(button(&tree, label, true), MIN_VIEWPORT, label);
+        }
         assert!(matches!(received, Some(StreamStatus::Receiving(_))));
         assert!(matches!(status, Some(StreamStatus::Saved(_))));
         assert!(desk.frame.is_some() && !desk.busy());

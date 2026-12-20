@@ -9,21 +9,31 @@ pub(crate) fn render(draw: impl FnMut(&Context)) -> TreeUpdate {
     render_at(vec2(1170., 736.), draw)
 }
 
-pub(crate) fn render_at(size: Vec2, mut draw: impl FnMut(&Context)) -> TreeUpdate {
+pub(crate) fn render_at(size: Vec2, draw: impl FnMut(&Context)) -> TreeUpdate {
+    render_at_scale(size, 1., draw)
+}
+
+fn render_at_scale(size: Vec2, scale: f32, mut draw: impl FnMut(&Context)) -> TreeUpdate {
     let ctx = Context::default();
     let _style = Studio::new(&ctx);
     ctx.enable_accesskit();
     let mut frame = || {
-        let input = RawInput {
+        let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             ..Default::default()
         };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(scale);
         let update = ctx
             .run(input, &mut draw)
             .platform_output
             .accesskit_update
             .expect("The desktop must emit AccessKit updates");
         assert!(!format!("{update:?}").contains(SAMPLE));
+        assert_eq!(ctx.pixels_per_point(), scale);
         update
     };
     // The modal first measures its content and then moves into place.
@@ -120,12 +130,27 @@ pub(crate) fn password_secret(tree: &TreeUpdate, name: &str, secret: &str) {
 
 #[test]
 fn accesskit_session_buttons_are_named_and_actionable() {
-    let mut studio = Studio::new(&Context::default());
-    studio.dialog = Some(Dialog::Start);
-    let tree = render_at(MIN_VIEWPORT, |ctx| studio.modal(ctx));
-    for name in ["Gig", "Podcast", "Broadcast", "Repair a WAV", "Cancel"] {
-        let node = button(&tree, name, true);
-        within(node, MIN_VIEWPORT, name);
+    for size in [MIN_VIEWPORT, vec2(1920., 1080.)] {
+        for scale in [1., 1.5, 2.] {
+            let mut studio = Studio::new(&Context::default());
+            // Demo screenshots disable Start. Check the actual first-use controls too.
+            let desk = render_at_scale(size, scale, |ctx| {
+                TopBottomPanel::top("tools")
+                    .exact_height(56.)
+                    .frame(Frame::NONE.inner_margin(Margin::symmetric(15, 0)))
+                    .show(ctx, |ui| studio.header(ui));
+            });
+            for name in ["Start a session", "Open / Import OBS", "Connect OBS"] {
+                within(button(&desk, name, true), size, name);
+            }
+            studio.dialog = Some(Dialog::Start);
+            let tree = render_at_scale(size, scale, |ctx| studio.modal(ctx));
+            for name in ["Gig", "Podcast", "Broadcast", "Repair a WAV", "Cancel"] {
+                within(button(&tree, name, true), size, name);
+            }
+            assert!(studio.camera.is_none() && studio.audio.session.is_none());
+            assert!(studio.monitor.is_none());
+        }
     }
 }
 

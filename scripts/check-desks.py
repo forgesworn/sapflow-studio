@@ -6,9 +6,9 @@ import subprocess
 import sys
 
 
-SCREENS = ("MAIN START GIG MIX CARDS SETUP CAMERA LONG OUTPUT LEVELS REPAIR ADD "
+SCREENS = ("MAIN START GIG MIX RECALL CARDS SETUP CAMERA LONG OUTPUT LEVELS REPAIR ADD "
            "NEW CONNECT CLEAR EXIT").split()
-CAMERA = {"GIG", "MIX", "CARDS", "SETUP", "CAMERA", "LONG", "OUTPUT"}
+CAMERA = {"GIG", "MIX", "RECALL", "CARDS", "SETUP", "CAMERA", "LONG", "OUTPUT"}
 
 
 def capture(studio, folder):
@@ -21,6 +21,8 @@ def capture(studio, folder):
             env["STUDIO_DEMO_" + view] = "1"
             if view in CAMERA:
                 env["STUDIO_DEMO_CAMERA"] = "1"
+            if view == "RECALL":
+                env["STUDIO_DEMO_MIX"] = "1"
             subprocess.run([studio], env=env, timeout=15, check=True)
             with path.open("rb") as img:
                 header = img.read(24)

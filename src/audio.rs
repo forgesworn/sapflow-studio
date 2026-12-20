@@ -526,7 +526,7 @@ impl Audio {
         let before = self.selected;
         ui.add_enabled_ui(self.session.is_none(), |ui| {
             ComboBox::from_id_salt("inputs")
-                .width(432.)
+                .width(ui.available_width())
                 .truncate()
                 .selected_text(self.inputs[self.selected].label())
                 .show_ui(ui, |ui| {
@@ -661,7 +661,6 @@ impl Audio {
         if let Some(notice) = self.notice {
             ui.colored_label(GOLD, notice);
         }
-        self.backup.choose(ui);
     }
 
     fn recover(&mut self) {
@@ -900,18 +899,27 @@ impl Studio {
         }
         self.audio.selected = self.audio.selected.min(self.audio.inputs.len() - 1);
         let response = Modal::new(Id::new("audio")).show(ctx, |ui| {
-            ui.set_width(436.);
+            ui.set_width(500.);
             ui.heading("Record audio");
             let a = &mut self.audio;
             let status = a.session.as_ref().map(Session::status).unwrap_or_default();
-            let height = (ctx.content_rect().height() - 200.).max(140.);
+            // Keep both recording destinations visible even when a mixer
+            // adds more channel and monitoring options than fit on screen.
+            let footer = 218.
+                + if a.backup.error.is_some() { 40. } else { 0. }
+                + if !a.channels.ready() { 24. } else { 0. };
+            ui.spacing_mut().scroll = style::ScrollStyle {
+                foreground_color: true,
+                ..style::ScrollStyle::solid()
+            };
             ScrollArea::vertical()
-                .max_height(height)
+                .max_height((ctx.content_rect().height() - footer).max(140.))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     a.options(ui, &status, self.capture.is_some());
                 });
             ui.separator();
+            a.backup.choose(ui);
             if !a.channels.ready() {
                 ui.colored_label(GOLD, "Apply or discard channel changes before recording.");
             }
@@ -1071,6 +1079,39 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn short_desk_keeps_wav_backup_and_record_controls_visible() {
+        use crate::accesskit_tests::{MIN_VIEWPORT, button, within};
+        let ctx = Context::default();
+        let mut desk = Studio::new(&ctx);
+        ctx.enable_accesskit();
+        desk.demo_levels();
+        wait(&desk, |s| s.format.is_some());
+        let screen = Rect::from_min_size(Pos2::ZERO, MIN_VIEWPORT);
+        for error in [
+            None,
+            Some("The selected backup folder is unavailable. Choose another drive."),
+        ] {
+            desk.audio.backup.error = error;
+            for _ in 0..2 {
+                frame(&ctx, &mut desk, vec![]);
+            }
+            let paint = frame(&ctx, &mut desk, vec![]);
+            let tree = paint.platform_output.accesskit_update.unwrap();
+            for label in ["Back up WAV…", "Record WAV…", "Change input", "Cancel"] {
+                within(button(&tree, label, true), MIN_VIEWPORT, label);
+                assert!(
+                    paint.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, Shape::Text(t) if t.galley.text()==label &&
+                            screen.intersect(shape.clip_rect).contains_rect(t.visual_bounding_rect()))
+                    }),
+                    "Missing or clipped {label}"
+                );
+            }
+        }
+        assert!(!desk.audio.armed());
     }
 
     #[test]
