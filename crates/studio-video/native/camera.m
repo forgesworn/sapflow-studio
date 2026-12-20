@@ -1905,8 +1905,8 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             if (videoClock && audioClock && videoClock != audioClock && CMTIME_IS_NUMERIC(pts))
                 pts = CMSyncConvertTime(pts, videoClock, audioClock);
         }
-        if (_movie && CMTIME_IS_NUMERIC(_audioCorrection) && CMTIME_IS_NUMERIC(pts))
-            pts = CMTimeAdd(pts, _audioCorrection);
+        // Keep the session timestamp intact for duplicate detection.
+        // Only the programme timestamp follows clock corrections.
         CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
         if (isStandby)
             [self standbyVideo:image time:pts duration:duration];
@@ -2133,6 +2133,19 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
                      ? CMTimeAdd(CMTimeConvertScale(rawPts, 48000, kCMTimeRoundingMethod_Default),
                                  offset)
                      : rawPts;
+    if (!hasOffset && _movie && _camera && CMTIME_IS_NUMERIC(_audioCorrection)) {
+        // A manual rebase already maps the raw session into programme time.
+        // Without one, follow a shared clock change, but never let an isolated
+        // audio timestamp jump displace an otherwise synchronised camera.
+        CMTime corrected = CMTimeAdd(rawPts, _audioCorrection);
+        if (_hasAudioClock &&
+            fabs(CMTimeGetSeconds(CMTimeSubtract(corrected, _audioClockPts))) > 0.25 &&
+            fabs(CMTimeGetSeconds(CMTimeSubtract(rawPts, _audioClockPts))) <= 0.25)
+            corrected = rawPts;
+        // A nanosecond capture clock cannot express every 48 kHz boundary.
+        // Compare on the programme grid so simultaneous first frames agree.
+        pts = CMTimeConvertScale(corrected, 48000, kCMTimeRoundingMethod_Default);
+    }
     if (!CMTIME_IS_NUMERIC(pts)) {
         offset = kCMTimeZero;
         pts = rawPts;
@@ -2158,14 +2171,19 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             CMTimeGetSeconds(CMTimeSubtract(_lastVideoPts, _audioClockPts)) > 0.5)
             return NO;
 
-        // A synchronised picture can arrive several audio blocks late.
-        // Rebasing that delay into every subsequent PTS puts a whole set
-        // out of sync. Wait for the first usable frame on this clock.
-        if (_movie && !isNewSession && CMTIME_IS_NUMERIC(_lastRawVideoPts) &&
-            CMTimeCompare(rawPts, _lastRawVideoPts) <= 0)
-            return NO;
+        if (_movie && !isNewSession && CMTIME_IS_NUMERIC(_lastRawVideoPts)) {
+            // Always refuse duplicates. A backwards jump can only be a new
+            // clock epoch if the audio correction independently restores
+            // monotonic video in sync with the current programme.
+            int order = CMTimeCompare(rawPts, _lastRawVideoPts);
+            if (order == 0 || (order < 0 && (hasOffset || nonMonotonic || fabs(delta) > 0.25)))
+                return NO;
+        }
+        // Keep normal callback latency out of the permanent offset. Beyond
+        // that grace, even the same camera cannot overtake a moving hold.
+        BOOL joining = isNewSession || (_movie && _state.cameraAbsent);
         BOOL needsRebase = outOfAudioWindow ||
-                           (isNewSession && (beforeOrigin || nonMonotonic) && fabs(delta) > 0.25);
+                           (joining && (beforeOrigin || nonMonotonic) && fabs(delta) > 0.25);
         if (!needsRebase && _movie && nonMonotonic && fabs(delta) <= 0.25) {
             // A hold or faster old camera must stop advancing briefly for
             // the delayed camera to catch up. A stuck camera cannot extend

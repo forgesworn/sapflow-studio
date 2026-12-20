@@ -108,7 +108,6 @@ struct ClockSummary {
 struct SinkShared {
     summary: OnceLock<ClockSummary>,
     events_dropped: AtomicU64,
-    closing: OnceLock<Instant>,
     failed: AtomicBool,
     overflowed: AtomicBool,
     finished: Mutex<bool>,
@@ -120,7 +119,6 @@ impl SinkShared {
         Arc::new(Self {
             summary: OnceLock::new(),
             events_dropped: AtomicU64::new(0),
-            closing: OnceLock::new(),
             failed: AtomicBool::new(failed),
             overflowed: AtomicBool::new(false),
             finished: Mutex::new(failed),
@@ -144,7 +142,7 @@ impl SinkShared {
     }
 
     fn is_closing(&self) -> bool {
-        self.closing.get().is_some()
+        self.summary.get().is_some()
     }
 
     fn is_degraded(&self) -> bool {
@@ -250,7 +248,6 @@ impl SinkSender {
 
     fn close(&mut self, summary: ClockSummary) {
         let _ = self.shared.summary.set(summary);
-        let _ = self.shared.closing.set(Instant::now());
         // Dropping the sender closes the channel immediately even when full.
         self.tx = None;
     }
@@ -409,6 +406,7 @@ pub(crate) struct ClockObserver {
     timing_flagged: Arc<AtomicBool>,
     sinks: Vec<Arc<SinkShared>>,
     wait_timeout: Duration,
+    deadline: OnceLock<Instant>,
     timed_out: AtomicBool,
 }
 
@@ -417,20 +415,22 @@ impl ClockObserver {
         self.sinks.iter().all(|s| s.is_closing())
     }
 
-    // The UI polls while either drive is still finalising. A slow device
-    // cannot take a frame budget on the event thread. Latch the same
-    // deadline as a blocking close and keep a late finish provisional.
+    // WAV and clock workers close concurrently. Grant the clock its own
+    // bounded wait from the first poll or blocking check after WAV close.
+    fn deadline(&self) -> Instant {
+        *self
+            .deadline
+            .get_or_init(|| Instant::now() + self.wait_timeout)
+    }
+
+    // The UI never waits on a drive. Keep a late finish provisional.
     pub fn pending(&self) -> bool {
         if self.timed_out.load(Ordering::Acquire) || !self.is_closing() {
             return false;
         }
         for sink in &self.sinks {
             if !*sink.finished.lock().unwrap_or_else(|e| e.into_inner()) {
-                if sink
-                    .closing
-                    .get()
-                    .is_some_and(|at| at.elapsed() >= self.wait_timeout)
-                {
+                if Instant::now() >= self.deadline() {
                     self.timed_out.store(true, Ordering::Release);
                     return false;
                 }
@@ -444,7 +444,7 @@ impl ClockObserver {
         if self.timed_out.load(Ordering::Acquire) {
             return false;
         }
-        let deadline = Instant::now() + self.wait_timeout;
+        let deadline = self.deadline();
         let mut all_finished = true;
         for sink in &self.sinks {
             if !sink.wait_until(deadline) {
@@ -563,6 +563,7 @@ impl ClockTracker {
             timing_flagged: timing_flagged.clone(),
             sinks: shared,
             wait_timeout,
+            deadline: OnceLock::new(),
             timed_out: AtomicBool::new(false),
         };
         let tracker = Self {

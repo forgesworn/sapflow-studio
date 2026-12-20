@@ -194,7 +194,7 @@ impl Master {
     }
 
     pub fn poll_status(&self) -> MasterStatus {
-        if self.clock.pending() {
+        if self.progress.result().is_none() || self.clock.pending() {
             MasterStatus::Writing
         } else {
             self.status()
@@ -398,6 +398,61 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    fn check_capture_clock(jump_ns: i64, shared: bool, delta: i64) {
+        unsafe extern "C" {
+            fn sf_capture_clock_selftest(
+                bus: *mut c_void,
+                master: *mut c_void,
+                jump_ns: i64,
+                shared: bool,
+            ) -> bool;
+        }
+        let dir = TempDir::new("native-clock");
+        let (mut mix, processor) = ready_programme();
+        let (master, owner) = Master::start(dir.path(), false, None, &mut mix).unwrap();
+        let bus = Bus::into_owner(processor);
+        // SAFETY: the native fixture consumes both unique handles on its
+        // serial queue and closes them through the regular shutdown path.
+        let accepted = unsafe { sf_capture_clock_selftest(bus, owner, jump_ns, shared) };
+        wait_wav(&master);
+        assert!(accepted, "capture lost the raw camera clock");
+        let frames = 120 * 512;
+        let jump = delta != 0;
+        assert_eq!(
+            master.status(),
+            if jump {
+                MasterStatus::CheckTiming(frames)
+            } else {
+                MasterStatus::Saved(frames)
+            }
+        );
+        let pcm = wav_pcm_bytes(dir.path());
+        assert_eq!(pcm.len(), frames as usize * 6);
+        for block in pcm.chunks_exact(512 * 6) {
+            assert_eq!(&block[..6], &[0, 0, 32, 0, 0, 224]);
+            assert!(block[6..].iter().all(|byte| *byte == 0));
+        }
+        let lines = parse_clock_log(&dir.path().join(clock::FILE_NAME), &[dir.path()]);
+        assert_eq!(lines.len(), if jump { 4 } else { 2 });
+        assert_eq!(lines.last().unwrap()["events_dropped"], 0);
+        if jump {
+            assert_eq!(lines[1]["delta_frames"], delta);
+            assert_eq!(lines[2]["delta_frames"], -delta);
+        }
+    }
+
+    #[test]
+    fn nanosecond_capture_clock_never_invents_a_sample_gap() {
+        check_capture_clock(0, false, 0);
+        check_capture_clock(20_833, false, 1);
+    }
+
+    #[test]
+    fn capture_clock_jump_is_audited_without_losing_camera_frames() {
+        check_capture_clock(-850_000_000, false, -40_800);
+        check_capture_clock(-850_000_000, true, -40_800);
     }
 
     fn parse_clock_log(path: &Path, forbidden_paths: &[&Path]) -> Vec<serde_json::Value> {
@@ -788,6 +843,43 @@ mod tests {
         wait_wav(&master);
         assert_eq!(master.status(), MasterStatus::CheckTiming(2));
         assert_eq!(wav_pcm_bytes(fail_dir.path()).len(), 2 * 6);
+    }
+
+    #[test]
+    fn slow_wav_drain_does_not_spend_the_clock_report_deadline() {
+        use std::time::{Duration, Instant};
+        let dir = TempDir::new("slow-wav");
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (mut mix, _processor) = ready_programme();
+        let (master, mut input) = Master::open_for_test(
+            dir.path(),
+            true,
+            None,
+            &mut mix,
+            clock::SinkConfig {
+                capacity: 4,
+                fault: Some(clock::SinkFault::StallBeforeFinish(blocked)),
+            },
+            clock::SinkConfig::default(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(input.push_pcm_frames(0, &[0.25, -0.25]) > 0);
+        // Keep the real WAV worker open for 2.5 s. Its report is clean
+        // after 2.1 s, just beyond the report-only finalisation budget.
+        let start = Instant::now();
+        input.clock.finish(true);
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_eq!(master.poll_status(), MasterStatus::Writing);
+        drop(release);
+        std::thread::sleep(Duration::from_millis(2500).saturating_sub(start.elapsed()));
+        input.queue.close(true);
+        if let Some(mut extras) = input.extras {
+            extras.close(true);
+        }
+        wait_wav(&master);
+        assert_eq!(master.status(), MasterStatus::Saved(1));
+        assert_eq!(master.poll_status(), MasterStatus::Saved(1));
     }
 
     #[test]

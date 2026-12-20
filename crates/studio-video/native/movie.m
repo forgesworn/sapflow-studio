@@ -78,7 +78,7 @@ bool sf_movie_flight_selftest(void) {
     id _programmeCard; // ARC retains the immutable CVPixelBuffer.
     NSMutableArray *_pendingAudio;
     int64_t _pendingAudioSamples;
-    CMTime _lastVideo, _lastAudio, _lastSubmission;
+    CMTime _sourceOrigin, _lastVideo, _lastAudio, _lastSubmission;
     NSInteger _inFlight;
     BOOL _withAudio, _encoded, _encoderFailed;
 }
@@ -90,7 +90,7 @@ bool sf_movie_flight_selftest(void) {
     _queue = queue;
     _withAudio = audio;
     _pendingAudio = [NSMutableArray array];
-    _origin = _lastVideo = _lastAudio = _lastSubmission = kCMTimeInvalid;
+    _origin = _sourceOrigin = _lastVideo = _lastAudio = _lastSubmission = kCMTimeInvalid;
     _encoder = fault == SFHardware ? NULL : SFEncoder();
     if (!_encoder) {
         [self encoderFailed:SFHardware];
@@ -219,7 +219,9 @@ bool sf_movie_flight_selftest(void) {
         }
         bytes = copy.mutableBytes;
     }
-    CMTime elapsed = CMTimeSubtract(sourcePts, _origin);
+    // Measure capture time relative to the original source stamp. Subtracting
+    // the rounded programme origin can turn a clock tick into a one-frame gap.
+    CMTime elapsed = CMTimeSubtract(sourcePts, _sourceOrigin);
     CMTime scaled = CMTimeConvertScale(elapsed, 48000, kCMTimeRoundingMethod_Default);
     int64_t start = CMTIME_IS_NUMERIC(scaled) ? scaled.value : INT64_MIN;
     SFPCMResult result = studio_pcm(_master, start, bytes, length);
@@ -274,8 +276,10 @@ bool sf_movie_flight_selftest(void) {
         _problem = SFTiming;
         return;
     }
-    if (!CMTIME_IS_VALID(_origin))
+    if (!CMTIME_IS_VALID(_origin)) {
         _origin = pts;
+        _sourceOrigin = CMTIME_IS_NUMERIC(sourcePts) ? sourcePts : pts;
+    }
     if (CMTimeCompare(pts, _origin) < 0)
         return;
     if (CMTIME_IS_VALID(_lastAudio) && CMTimeCompare(pts, _lastAudio) <= 0) {

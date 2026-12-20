@@ -1538,7 +1538,88 @@ static BOOL sfTestConnectStopCloseSerialization(void) {
     return YES;
 }
 
+// Exercise capture callbacks, including the session clock correction that the
+// timer-driven test card bypasses. The hardware opening fault keeps this fixture
+// independent of VideoToolbox and leaves the real WAV writer running.
+bool sf_capture_clock_selftest(void *bus, void *master, int64_t jumpNs, bool shared) {
+    @autoreleasepool {
+        SFTestVideoOutput *live = nil;
+        SFCamera *desk = sfTestSwitchFixture(@"cam-a", NULL, &live, NULL);
+        __block BOOL ok = YES;
+        dispatch_sync(desk->_queue, ^{
+            desk->_bus = bus;
+            desk->_audioOutput = (AVCaptureAudioDataOutput *)(id)[SFTestVideoOutput new];
+            desk->_movie = [[SFMovie alloc] initAt:nil audio:YES queue:desk->_queue
+                                      openingFault:SFHardware];
+            desk->_movie.master = master;
+            const float samples[512 * 2] = {0.25f, -0.25f};
+            for (int i = 0; ok && i < 120; i++) {
+                // The first source stamp falls just past half a 48 kHz frame.
+                // Alternate by a single 24 MHz clock tick, rounded to ns.
+                int64_t ns = 100000010417LL + i * 512LL * 1000000000LL / 48000;
+                desk->_fakeTime = (double)ns / 1e9;
+                CMTime pts = CMTimeMake(ns, 1000000000);
+                CMTime observed = pts;
+                if (i % 2)
+                    observed.value -= 42;
+                if (i == 30)
+                    observed.value += jumpNs;
+                CMSampleBufferRef audio = [desk programme:samples frames:512 time:observed];
+                if (!audio) {
+                    ok = NO;
+                    break;
+                }
+                [desk receiveOutput:desk->_audioOutput sample:audio];
+                CFRelease(audio);
+                if (i % 3)
+                    continue;
+                CMTime videoPts = shared && i == 30 ? observed : pts;
+                CMSampleBufferRef video = makeTestVideoSample(SFWidth, SFHeight, 0, 0, 255, videoPts);
+                if (!video) {
+                    ok = NO;
+                    break;
+                }
+                [desk receiveOutput:(AVCaptureOutput *)(id)live sample:video];
+                CFRelease(video);
+                ok = !desk->_closing && !desk->_state.dropped && !desk->_state.cameraAbsent &&
+                     !desk->_hasVideoPtsOffset &&
+                     CMTimeCompare(desk->_lastRawVideoPts, videoPts) == 0 &&
+                     fabs(CMTimeGetSeconds(CMTimeSubtract(desk->_lastVideoPts, pts))) < 1. / 48000;
+            }
+            [desk stop:SFOK];
+        });
+        return sfTestDrain(desk) && ok;
+    }
+}
+
 static BOOL sfTestSwitchRecordingTimingAndSkew(void) {
+    // An advancing camera clock 600 ms behind audio cannot catch a moving
+    // hold by itself. Resume on the first useful image without a reconnect.
+    {
+        SFTestVideoOutput *live = nil;
+        SFCamera *desk = sfTestSwitchFixture(@"cam-a", NULL, &live, NULL);
+        SFTestMovie *movie = [[SFTestMovie alloc] initWithQueue:desk->_queue];
+        dispatch_sync(desk->_queue, ^{ desk->_movie = (SFMovie *)(id)movie; });
+        if (!sfTestAdvanceAudioAndMovie(desk, movie, 0.) ||
+            !sfTestDeliverFrame(desk, live, SFWidth, SFHeight, 0, 0, 255, NO, 0.) ||
+            !sfTestAdvanceAudioAndMovie(desk, movie, 0.9))
+            return NO;
+        dispatch_sync(desk->_queue, ^{ [desk checkContinuity]; });
+        if (!desk->_state.cameraAbsent || !desk->_state.holdingFrames)
+            return NO;
+        CMTime hold = movie.lastVideoPts;
+        for (int i = 1; i <= 3; i++) {
+            CMTime source = CMTimeAdd(hold, CMTimeMake(i - 18, 30));
+            if (!sfTestDeliverFrameAtPts(desk, live, SFWidth, SFHeight, 0, 0, 255, NO,
+                                         source, 1. / 30.) ||
+                desk->_state.cameraAbsent || movie.rejectedVideoFrames ||
+                CMTimeCompare(movie.lastVideoPts, CMTimeAdd(hold, CMTimeMake(i, 30))))
+                return NO;
+        }
+        [desk close];
+        if (!sfTestDrain(desk))
+            return NO;
+    }
     // A 100 ms capture delay is not an epoch change. Never permanently
     // retime a synchronised camera to the instant of callback delivery.
     {
