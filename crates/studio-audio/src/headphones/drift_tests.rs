@@ -285,6 +285,49 @@ fn camera_catches_up_after_adjacent_late_blocks_without_a_monitor_refill() {
 }
 
 #[test]
+fn programme_monitor_survives_bunched_pictures_without_delaying_small_audio_blocks() {
+    let format = Format {
+        rate: 48_000,
+        channels: 2,
+    };
+    let route = ChannelRoute::Pair { left: 1, right: 2 };
+    for packet in [480, 1600, 2048] {
+        let (feed, mut output) = pair(format, route);
+        let mut feed = feed.for_programme();
+        feed.control.enable();
+        let input = [0.5, -0.25].repeat(packet);
+        let (mut sent, mut started, mut peak) = (0, false, 0);
+        let mut block = [0_f32; 960];
+        for tick in 0..1500 {
+            let now = feed.control.clock();
+            feed.control.checked.store(now, Ordering::Relaxed);
+            // One expensive picture then a catch-up turn. The 96th
+            // block of 1600 frames lands at 3268 ms instead of 3200.
+            while sent <= tick * 480 {
+                if packet >= 1600 && sent >= 153600 && tick < 327 {
+                    break;
+                }
+                feed.push(format, route, &input);
+                sent += packet;
+            }
+            peak = peak.max(output.rx.slots());
+            output.render(&mut block, now);
+            assert!(!feed.control.stopped());
+            if !started {
+                if output.buffering {
+                    continue;
+                }
+                assert!(tick <= if packet == 480 { 4 } else { 10 });
+                started = true;
+            }
+            assert!(!output.buffering, "{packet} frames, callback {tick}");
+            assert!(block.chunks_exact(2).all(|p| p[0] > 0. && p[1] < 0.));
+        }
+        assert!(started && peak <= 150 * 48);
+    }
+}
+
+#[test]
 fn a_late_headphone_callback_does_not_stop_large_block_capture() {
     let format = Format {
         rate: 48_000,

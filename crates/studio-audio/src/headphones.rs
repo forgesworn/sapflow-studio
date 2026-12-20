@@ -145,6 +145,7 @@ struct Control {
     checked: AtomicU64,
     volume: AtomicU8,
     input_frames: AtomicUsize,
+    programme: AtomicBool,
     #[cfg(feature = "audit-monitor")]
     recording_offset: AtomicU64,
 }
@@ -214,6 +215,12 @@ impl Drop for Feed {
 }
 
 impl Feed {
+    /// Only this feeder shares its callback queue with the picture encoder.
+    pub(crate) fn for_programme(self) -> Self {
+        self.control.programme.store(true, Ordering::Release);
+        self
+    }
+
     /// Recorder reads may combine small callbacks. Retain their capture
     /// clock, including time already spent waiting in the input ring.
     pub(crate) fn push_buffered(
@@ -325,8 +332,18 @@ impl Output {
             // when a frame is late. Leave room for a full missed tick,
             // one output callback and jitter. Small mixer callbacks keep
             // their normal 31 ms startup.
-            let start = (2 * packet + frames + self.rate * 8 / 1000)
-                .clamp(self.rate / 32, self.rate * 80 / 1000);
+            let margin = frames + self.rate * 8 / 1000;
+            // Under sustained video load a 30 Hz capture queue can
+            // owe two blocks while the previous picture completes.
+            // Reserve one more block on that path only. Keep even a
+            // rounded-up start inside the existing ring and stale limit.
+            let start = if self.control.programme.load(Ordering::Acquire)
+                && (self.rate.div_ceil(32)..=self.rate / 20).contains(&packet)
+            {
+                (3 * packet + margin).min(self.rate * 105 / 1000)
+            } else {
+                (2 * packet + margin).clamp(self.rate / 32, self.rate * 80 / 1000)
+            };
             if available < start {
                 return;
             }
@@ -437,6 +454,7 @@ fn pair(format: Format, route: ChannelRoute) -> (Feed, Output) {
         checked: AtomicU64::new(0),
         volume: AtomicU8::new(START_PERCENT),
         input_frames: AtomicUsize::new(0),
+        programme: AtomicBool::new(false),
         #[cfg(feature = "audit-monitor")]
         recording_offset: AtomicU64::new(u64::MAX),
     });

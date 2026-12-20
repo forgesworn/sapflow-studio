@@ -172,7 +172,9 @@ impl Control {
     }
 
     pub(super) fn attach_monitor(&self, feed: Feed) -> Result<(), &'static str> {
-        self.tx.try_send(Command::Listen(feed)).map_err(|_| CHANGED)
+        self.tx
+            .try_send(Command::Listen(feed.for_programme()))
+            .map_err(|_| CHANGED)
     }
 
     #[cfg(feature = "audit-monitor")]
