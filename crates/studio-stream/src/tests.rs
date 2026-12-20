@@ -504,6 +504,32 @@ fn deliberate_handover_waits_for_release_but_has_a_deadline() {
 }
 
 #[test]
+fn a_restored_camera_burst_requests_sound_only_before_queue_exhaustion() {
+    let mut ordered = queues(true);
+    for i in 0..48 {
+        ordered.push(i * 15, picture(i == 0)).unwrap();
+    }
+    ordered.push(0, sound()).unwrap();
+    assert!(matches!(
+        ordered.pop(false),
+        Some((0, Packet::Picture { .. }))
+    ));
+    assert!(matches!(
+        ordered.pop(false),
+        Some((15, Packet::Picture { .. }))
+    ));
+    assert!(matches!(ordered.pop(false), Some((0, Packet::Sound(_)))));
+    for i in 48..50 {
+        assert!(!ordered.picture_starved(i * 15, &picture(false)));
+        ordered.push(i * 15, picture(false)).unwrap();
+    }
+    assert!(ordered.picture_starved(750, &picture(false)));
+    assert!(!ordered.picture_starved(21, &sound()));
+    ordered.push(21, sound()).unwrap();
+    assert!(matches!(ordered.pop(false), Some((21, Packet::Sound(_)))));
+}
+
+#[test]
 fn a_restarted_first_picture_cannot_overrun_the_opening_audio_clock() {
     for first_picture in [750, 751, 2054] {
         let mut audio_first = queues(true);

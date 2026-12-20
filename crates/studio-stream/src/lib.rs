@@ -699,6 +699,8 @@ struct Ordered {
     audio: bool,
 }
 
+const TRACK_LIMIT: usize = 48;
+
 impl Ordered {
     // SFMovie can release two seconds of AAC before the first pair of
     // encoder callbacks. Keep that allowance only until the pictures
@@ -748,7 +750,11 @@ impl Ordered {
                     || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 900)
             }
             Packet::Picture { .. } => {
-                self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 1000)
+                // A delayed first AAC can release just two pictures.
+                // Switch to the sound path before a fast camera fills
+                // the remaining queue and aborts the whole stream.
+                self.queues[0].len() >= TRACK_LIMIT
+                    || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 1000)
             }
         }
     }
@@ -793,7 +799,7 @@ impl Ordered {
             // occupied at Stop. Reserve exactly one final drain trigger.
             112 + usize::from(flushing)
         } else {
-            48
+            TRACK_LIMIT
         };
         if self.queues[track].len() >= limit {
             return Err(if track == 0 {
