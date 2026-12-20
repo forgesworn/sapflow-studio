@@ -43,6 +43,15 @@ class Measurement:
         self.desk = desk
         self.previous = -1
         self.parts = 0
+        # Measure each return on the source clock. A fast reconnect can
+        # continue inside the same MP4. Require at least one second of
+        # moving pictures in each distinct post-fault window.
+        duration = self.limit // 30
+        windows = [(0, 4), (27, 29), (40, 46), (57, 74)]
+        if duration >= 600:
+            windows += [(duration // 2 + 2, duration // 2 + 22),
+                        (duration - 88, duration - 67), (duration - 50, duration - 1)]
+        self.returns = {(start, end): 0 for start, end in windows}
         self.cards = self.count = self.gaps = self.injected = self.longest = 0
         self.minimum = self.maximum = None
 
@@ -64,6 +73,10 @@ class Measurement:
                     self.gaps += 1
                     self.longest = max(self.longest, skipped)
                 self.previous = index
+                if self.desk:
+                    for start, end in self.returns:
+                        if start * 30 <= index < end * 30:
+                            self.returns[start, end] += 1
                 delta = when - 1600 * index
                 self.minimum = delta if self.minimum is None else min(self.minimum, delta)
                 self.maximum = delta if self.maximum is None else max(self.maximum, delta)
@@ -76,7 +89,10 @@ class Measurement:
         # and interrupts the encoder. Each must return to moving pictures.
         # Long sets add another two outages and another stalled socket.
         long_set = self.limit >= 600 * 30
-        assert self.parts >= (7 if long_set else 4), ("missing restored video", self.parts)
+        print("Moving pictures by recovery window", self.returns, flush=True)
+        assert self.parts >= (5 if long_set else 4), ("missing picture track after audio-only", self.parts)
+        for window, count in self.returns.items():
+            assert count >= 30, ("missing restored video", window, count)
         assert self.cards, "no received camera holding card"
         assert self.limit - self.previous - 1 < 30, "moving pictures missing at the end"
         # Budget 25 seconds per blackout (10 s offline plus the 9 s
@@ -84,6 +100,18 @@ class Measurement:
         budget = (25 + 2 * 15) + (2 * 25 + 15 if long_set else 0)
         assert self.limit - self.count <= budget * 30, "excessive missing pictures"
         assert self.longest <= 25 * 30, "picture recovery took over 25 seconds"
+
+    def check_keys(self, keys):
+        # The first return after the long outage can start on the white
+        # camera card. The later two quick cuts happen within a file.
+        duration = self.limit // 30
+        windows = [(0, 2), (18, 28), (37, 45), (54, 62)]
+        if duration >= 600:
+            windows += [(duration // 2 - 2, duration // 2 + 4),
+                        (duration - 92, duration - 86), (duration - 56, duration - 49)]
+        for start, end in windows:
+            assert any(start * 48000 <= key < end * 48000 for key in keys), (
+                "no usable keyframe on return", start, end)
 
     def finish(self, local):
         assert self.minimum is not None and self.count <= self.limit
@@ -110,6 +138,7 @@ def verify(movie, parts, frames, seal, desk):
     # Whole access units, including the leading codec samples. The caller
     # independently verified their order and contents against the encoder.
     offset = -seal["leading_frames"]
+    keys = []
     for path, count in parts:
         streams = json.loads(subprocess.check_output([
             "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,time_base,start_pts",
@@ -117,7 +146,23 @@ def verify(movie, parts, frames, seal, desk):
         [sound] = [s for s in streams if s["codec_type"] == "audio"]
         assert sound["time_base"] == "1/48000"
         if any(s["codec_type"] == "video" for s in streams):
-            delivered.add(pictures(path, delivered.limit), offset - int(sound["start_pts"]))
+            origin = offset - int(sound["start_pts"])
+            if desk:
+                # Ask the decoder for independently decodable pictures.
+                # Keep only the presentation instants, never the media.
+                [video] = [s for s in streams if s["codec_type"] == "video"]
+                assert video["time_base"] == "1/90000"
+                points = subprocess.check_output([
+                    "ffprobe", "-v", "error", "-threads", "2", "-skip_frame", "nokey",
+                    "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=pts,key_frame",
+                    "-of", "csv=p=0", path], timeout=360).splitlines()
+                stamps = [origin + round(int(row.split(b",")[1]) * 8 / 15)
+                          for row in points if row.startswith(b"1,")]
+                assert stamps, "receiver track has no decodable keyframe"
+                keys.extend(stamps)
+            delivered.add(pictures(path, delivered.limit), origin)
         offset += count * 1024
     assert offset == frames + seal["trailing_frames"]
     delivered.finish(False)
+    if desk:
+        delivered.check_keys(keys)

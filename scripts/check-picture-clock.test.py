@@ -69,6 +69,33 @@ class TestPictures(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaises(AssertionError):
                 desk(fault)
 
+    def test_two_fast_restores_can_keep_one_continuous_recording(self):
+        def long_desk(lost=None):
+            relay = Measurement(1600 * 600 * 30, True)
+            for start, stop in [(0, 120), (730, 850), (1200, 1360), (1700, 16000), (16530, 18000)]:
+                def rows():
+                    for i in range(start, stop):
+                        if 8970 <= i < 9000 or 15270 <= i < 15300:
+                            continue
+                        if lost and lost[0] * 30 <= i < lost[1] * 30:
+                            continue
+                        yield i * 1600, bytes([241]) * 40 if 730 <= i < 770 else marker(i)
+                relay.add(rows(), 0)
+            finish(relay)
+            self.assertEqual(len(relay.returns), 7)
+        long_desk()
+        for fault in [(302, 322), (512, 533)]:
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, "missing restored video"):
+                long_desk(fault)
+
+    def test_each_restoration_must_be_decodable(self):
+        relay = Measurement(1600 * 600 * 30, True)
+        keys = [t * 48000 for t in (0, 24, 39, 56, 301, 510, 546)]
+        relay.check_keys(keys)
+        for i in range(len(keys)):
+            with self.assertRaisesRegex(AssertionError, "no usable keyframe"):
+                relay.check_keys(keys[:i] + keys[i+1:])
+
     def test_no_repeats_reversal_or_invented_tail(self):
         for pts, seq in [(3200, 1), (3200, 0), (1600, 2), (160000, 100)]:
             with self.assertRaises(AssertionError):
