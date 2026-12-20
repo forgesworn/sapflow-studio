@@ -3,7 +3,6 @@
 //! sound captured before the user pressed Record.
 use crate::{ChannelRoute, Format, WavWriter};
 use std::{
-    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -95,8 +94,8 @@ struct Stem {
     accepted: u64,
     written: Arc<AtomicU64>,
     tx: Option<SyncSender<Vec<f32>>>,
-    worker: Option<JoinHandle<io::Result<()>>>,
-    failed: bool,
+    worker: Option<JoinHandle<Result<(), &'static str>>>,
+    stop_reason: Option<&'static str>,
 }
 
 impl Stem {
@@ -104,34 +103,35 @@ impl Stem {
         format!("Dry channel {channel:02}")
     }
 
-    fn start(parent: &Path, rate: u32, slot: usize, channel: u16) -> Self {
-        Self::start_when(parent, rate, slot, channel, || {})
-    }
-
     fn start_when(
         parent: &Path,
         rate: u32,
         slot: usize,
         channel: u16,
+        opening_slots: usize,
         before_open: impl FnOnce() + Send + 'static,
     ) -> Self {
         let dir = parent.join(Self::name(channel));
-        // Two seconds even at 32 frames per callback. The separate PCM
-        // limit in offer still caps large blocks at exactly two seconds.
-        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>((rate as usize * 2).div_ceil(32));
+        // Reserve the recorder's bounded opening items separately. Splitting
+        // them at cue boundaries must not spend live callback capacity.
+        let slots = (rate as usize * 2).div_ceil(32) + opening_slots;
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(slots);
         let written = Arc::new(AtomicU64::new(0));
         let progress = written.clone();
         let worker = thread::Builder::new()
             .name(format!("Studio dry {channel}"))
             .spawn(move || {
                 before_open();
-                crate::take::private_directory().create(&dir)?;
-                let mut wav = WavWriter::new(&dir, Format { rate, channels: 1 })?;
+                crate::take::private_directory()
+                    .create(&dir)
+                    .map_err(|_| "dry_folder")?;
+                let mut wav =
+                    WavWriter::new(&dir, Format { rate, channels: 1 }).map_err(|_| "dry_open")?;
                 for block in rx {
-                    wav.write(&block)?;
+                    wav.write(&block).map_err(|_| "dry_write")?;
                     progress.store(wav.total, Relaxed);
                 }
-                wav.finish()
+                wav.finish().map_err(|_| "dry_finalise")
             })
             .ok();
         Self {
@@ -140,26 +140,36 @@ impl Stem {
             accepted: 0,
             written,
             tx: worker.as_ref().map(|_| tx),
-            failed: worker.is_none(),
+            stop_reason: worker.is_none().then_some("dry_worker_start"),
             worker,
         }
     }
 
-    fn offer(&mut self, frames: &[Extra], rate: u32) {
+    fn offer(&mut self, frames: &[Extra], rate: u32, opening_frames: u64) {
         let Some(tx) = &self.tx else { return };
         let end = self.accepted + frames.len() as u64;
-        if end.saturating_sub(self.written.load(Relaxed)) > 2 * u64::from(rate)
-            || frames.iter().any(|f| !f[self.slot].is_finite())
-            || tx
-                .try_send(frames.iter().map(|f| f[self.slot]).collect())
-                .is_err()
-        {
-            // A short file keeps its original clock. Never resume after loss.
-            self.failed = true;
-            self.tx = None;
+        let limit = 2 * u64::from(rate);
+        // A one-time prefix collected before the writer started, never
+        // rolling credit. Once written, only actual live progress counts.
+        let accounted = self.written.load(Relaxed).max(opening_frames.min(limit));
+        if end.saturating_sub(accounted) > limit {
+            self.stop("dry_backlog");
+        } else if frames.iter().any(|f| !f[self.slot].is_finite()) {
+            self.stop("invalid_input");
         } else {
-            self.accepted = end;
+            match tx.try_send(frames.iter().map(|f| f[self.slot]).collect()) {
+                Ok(()) => self.accepted = end,
+                Err(mpsc::TrySendError::Full(_)) => self.stop("dry_queue_full"),
+                Err(mpsc::TrySendError::Disconnected(_)) => self.stop("dry_worker_stopped"),
+            }
         }
+    }
+
+    fn stop(&mut self, reason: &'static str) {
+        // Keep the first loss, even if more pressure follows or the whole
+        // take is subsequently interrupted. Never resume a shortened file.
+        self.stop_reason.get_or_insert(reason);
+        self.tx = None;
     }
 }
 
@@ -173,12 +183,22 @@ pub(crate) struct Writers {
 
 impl Writers {
     pub fn start(dir: &Path, route: ChannelRoute, tracks: Tracks, rate: u32) -> Self {
+        Self::start_with_reserve(dir, route, tracks, rate, 0)
+    }
+
+    pub(super) fn start_with_reserve(
+        dir: &Path,
+        route: ChannelRoute,
+        tracks: Tracks,
+        rate: u32,
+        opening_slots: usize,
+    ) -> Self {
         let stems = tracks
             .dry
             .iter()
             .enumerate()
             .filter(|(_, ch)| **ch != 0)
-            .map(|(slot, &ch)| Stem::start(dir, rate, slot, ch))
+            .map(|(slot, &ch)| Stem::start_when(dir, rate, slot, ch, opening_slots, || {}))
             .collect();
         Self {
             dir: dir.to_owned(),
@@ -189,28 +209,60 @@ impl Writers {
         }
     }
 
-    pub fn push(&mut self, frames: &[Extra], protect_master: bool) {
+    pub fn push(&mut self, frames: &[Extra], reason: Option<&'static str>, opening_frames: u64) {
         for stem in &mut self.stems {
-            if protect_master {
-                stem.failed = true;
-                stem.tx = None;
+            if let Some(reason) = reason {
+                stem.stop(reason);
             } else {
-                stem.offer(frames, self.rate);
+                stem.offer(frames, self.rate, opening_frames);
             }
+        }
+    }
+
+    pub(super) fn stop(&mut self, reason: &'static str) {
+        for stem in &mut self.stems {
+            stem.stop(reason);
         }
     }
 
     pub fn failed(&self) -> usize {
         self.stems
             .iter()
-            .filter(|s| s.failed || s.worker.as_ref().is_some_and(JoinHandle::is_finished))
+            .filter(|s| {
+                s.stop_reason.is_some() || s.worker.as_ref().is_some_and(JoinHandle::is_finished)
+            })
             .count()
+    }
+
+    /// Shutdown only, after both masters have finished. The input and all
+    /// monitoring have stopped. At most two ring snapshots remain and we
+    /// already have to join these workers. Do not charge this final drain
+    /// against the live backlog or reopen a previously failed stem.
+    pub(super) fn append_interrupted_tail(&mut self, frames: &[Extra]) {
+        for stem in &mut self.stems {
+            let Some(tx) = &stem.tx else { continue };
+            if frames.len() > self.rate as usize * 2 {
+                stem.stop("dry_backlog");
+            } else if frames.iter().any(|f| !f[stem.slot].is_finite()) {
+                stem.stop("invalid_input");
+            } else if tx
+                .send(frames.iter().map(|f| f[stem.slot]).collect())
+                .is_err()
+            {
+                stem.stop("dry_worker_stopped");
+            } else {
+                stem.accepted += frames.len() as u64;
+            }
+        }
     }
 
     pub fn close(&mut self, clean: bool) {
         for stem in &mut self.stems {
-            stem.failed |= !clean;
-            stem.tx = None;
+            if clean {
+                stem.tx = None;
+            } else {
+                stem.stop("recording_interrupted");
+            }
         }
     }
 
@@ -229,21 +281,29 @@ impl Writers {
         }
         let mut files = Vec::new();
         for stem in &mut self.stems {
-            let clean = stem
+            // A concrete worker failure explains a disconnected queue
+            // more precisely. Never export device paths or OS error text.
+            let writer_error = stem
                 .worker
                 .take()
-                .is_some_and(|w| matches!(w.join(), Ok(Ok(()))));
+                .and_then(|w| w.join().unwrap_or(Err("dry_worker_stopped")).err());
             let frames = stem.written.load(Relaxed);
-            let complete = clean && !stem.failed && frames > 0 && frames == stem.accepted;
-            if complete {
-                status.saved += 1;
-            } else {
-                status.failed += 1;
-            }
-            files.push(serde_json::json!({
+            let reason = writer_error
+                .or(stem.stop_reason)
+                .or_else(|| (frames != stem.accepted).then_some("dry_short_write"))
+                .or_else(|| (frames == 0).then_some("no_audio"));
+            let mut file = serde_json::json!({
                 "input": stem.channel, "folder": Stem::name(stem.channel),
-                "frames": frames, "complete": complete
-            }));
+                "frames": frames, "complete": reason.is_none()
+            });
+            if let Some(reason) = reason {
+                status.failed += 1;
+                file["stop_reason"] = reason.into();
+                file["accepted_frames"] = stem.accepted.into();
+            } else {
+                status.saved += 1;
+            }
+            files.push(file);
         }
         let mut report = serde_json::json!({
             "format": "studio-tracks-v1", "sample_rate": self.rate,
@@ -375,6 +435,7 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(take.join("Channels.json")).unwrap()).unwrap();
         assert_eq!(report["dry_backup"], false);
+        assert!(report["dry_tracks"][2].get("stop_reason").is_none());
         assert_eq!(report["dry_tracks"][2]["frames"], 4800);
         assert_eq!(report["audience"]["input"], 4);
         assert_eq!(report["pre_roll_frames"], 0);
@@ -437,13 +498,19 @@ mod tests {
         let existing = dir.0.join(Stem::name(1));
         fs::write(&existing, "untouched").unwrap();
         let mut writers = Writers::start(&dir.0, ROUTE, MIX, 8000);
-        writers.push(&[[0.25; 5]; 8], false);
-        writers.push(&[[0., f32::NAN, 0.25, 0.25, 0.]; 16], false);
-        writers.push(&[[0.25; 5]; 8], false);
+        writers.push(&[[0.25; 5]; 8], None, 0);
+        writers.push(&[[0., f32::NAN, 0.25, 0.25, 0.]; 16], None, 0);
+        writers.push(&[[0.25; 5]; 8], None, 0);
         writers.close(true);
         let status = writers.finish(false);
         assert_eq!(status.failed, 2);
         assert_eq!(status.saved, 2);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join("Channels.json")).unwrap()).unwrap();
+        assert_eq!(report["dry_tracks"][0]["stop_reason"], "dry_folder");
+        assert_eq!(report["dry_tracks"][1]["stop_reason"], "invalid_input");
+        assert_eq!(report["dry_tracks"][1]["accepted_frames"], 8);
+        assert!(report["dry_tracks"][2].get("stop_reason").is_none());
         assert_eq!(fs::read_to_string(existing).unwrap(), "untouched");
         let size = |ch| {
             fs::metadata(dir.0.join(Stem::name(ch)).join("Audio-001.wav"))
@@ -459,7 +526,7 @@ mod tests {
     fn interrupted_take_keeps_every_accepted_dry_frame_without_claiming_completion() {
         let dir = Scratch::new();
         let mut writers = Writers::start(&dir.0, ROUTE, MIX, 8000);
-        writers.push(&[[0.25; 5]; 113], false);
+        writers.push(&[[0.25; 5]; 113], None, 0);
         writers.close(false);
         let result = writers.finish(false);
         assert_eq!(result.failed, STEMS);
@@ -470,6 +537,7 @@ mod tests {
             let track = &report["dry_tracks"][i];
             assert_eq!(track["frames"], 113);
             assert_eq!(track["complete"], false);
+            assert_eq!(track["stop_reason"], "recording_interrupted");
             let wav = fs::read(dir.0.join(Stem::name(channel)).join("Audio-001.wav")).unwrap();
             assert_eq!(wav.len(), 60 + 113 * 3 + 1);
             assert!(wav[60..399].chunks_exact(3).all(|s| s == [0, 0, 32]));
@@ -482,20 +550,20 @@ mod tests {
         for (block, overflow) in [(32, false), (64, true), (128, false)] {
             let dir = Scratch::new();
             let (release, hold) = mpsc::channel();
-            let mut stem = Stem::start_when(&dir.0, 48000, 0, 1, move || {
+            let mut stem = Stem::start_when(&dir.0, 48000, 0, 1, 0, move || {
                 hold.recv_timeout(Duration::from_secs(5)).unwrap()
             });
             let input = vec![[0.25; 5]; block];
             for _ in 0..96_000 / block {
-                stem.offer(&input, 48_000);
+                stem.offer(&input, 48_000, 0);
             }
             assert_eq!(stem.accepted, 96000);
             assert_eq!(stem.written.load(Relaxed), 0);
-            assert!(!stem.failed);
+            assert!(stem.stop_reason.is_none());
             if overflow {
-                stem.offer(&[[0.5; 5]], 48_000);
-                assert!(stem.failed);
-                stem.offer(&input, 48_000);
+                stem.offer(&[[0.5; 5]], 48_000, 0);
+                assert_eq!(stem.stop_reason, Some("dry_backlog"));
+                stem.offer(&input, 48_000, 0);
                 assert_eq!(stem.accepted, 96000);
             }
             drop(stem.tx.take());
@@ -512,16 +580,70 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_dry_open_discounts_only_the_original_prefix() {
+        for (opening, credit) in [(15_600, 15_600), (16_000, u64::MAX)] {
+            let dir = Scratch::new();
+            let (release, hold) = mpsc::channel();
+            let mut stem = Stem::start_when(&dir.0, 8000, 0, 1, 40, move || {
+                hold.recv_timeout(Duration::from_secs(5)).unwrap()
+            });
+            let prefix = vec![[0.25; 5]; opening];
+            for block in prefix.chunks(400) {
+                stem.offer(block, 8000, credit);
+            }
+            // The worker is still at create/sync. Two seconds of genuine
+            // live callbacks must fit in addition to the staged prefix.
+            for _ in 0..500 {
+                stem.offer(&[[0.5; 5]; 32], 8000, credit);
+            }
+            assert_eq!(stem.written.load(Relaxed), 0);
+            assert_eq!(stem.accepted, (opening + 16_000) as u64);
+            assert!(stem.stop_reason.is_none());
+            stem.offer(&[[0.75; 5]], 8000, credit);
+            assert_eq!(stem.stop_reason, Some("dry_backlog"));
+            release.send(()).unwrap();
+            stem.worker.take().unwrap().join().unwrap().unwrap();
+            let wav = fs::read(dir.0.join(Stem::name(1)).join("Audio-001.wav")).unwrap();
+            assert_eq!(wav.len(), 60 + (opening + 16_000) * 3);
+            assert!(
+                wav[60..60 + opening * 3]
+                    .chunks_exact(3)
+                    .all(|f| f == [0, 0, 32])
+            );
+            assert!(
+                wav[60 + opening * 3..]
+                    .chunks_exact(3)
+                    .all(|f| f == [0, 0, 64])
+            );
+        }
+    }
+
+    #[test]
     fn pressure_or_an_oversized_block_stops_every_dry_file_at_the_prefix() {
         for pressure in [true, false] {
             let dir = Scratch::new();
             let mut writers = Writers::start(&dir.0, ROUTE, MIX, 8000);
-            writers.push(&[[0.25; 5]; 8], false);
-            writers.push(&vec![[0.5; 5]; if pressure { 8 } else { 16_001 }], pressure);
-            writers.push(&[[0.75; 5]; 8], false);
+            writers.push(&[[0.25; 5]; 8], None, 0);
+            writers.push(
+                &vec![[0.5; 5]; if pressure { 8 } else { 16_001 }],
+                pressure.then_some("master_backlog"),
+                0,
+            );
+            writers.push(&[[0.75; 5]; 8], None, 0);
             assert_eq!(writers.failed(), STEMS);
             writers.close(true);
             assert_eq!(writers.finish(false).failed, STEMS);
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.0.join("Channels.json")).unwrap()).unwrap();
+            assert_eq!(
+                report["dry_tracks"][0]["stop_reason"],
+                if pressure {
+                    "master_backlog"
+                } else {
+                    "dry_backlog"
+                }
+            );
+            assert_eq!(report["dry_tracks"][0]["accepted_frames"], 8);
             for channel in MIX.dry {
                 let path = dir.0.join(Stem::name(channel)).join("Audio-001.wav");
                 assert_eq!(fs::metadata(path).unwrap().len(), 60 + 8 * 3);

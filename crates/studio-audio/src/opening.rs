@@ -96,7 +96,13 @@ impl Setup {
         let directory = main.wav.dir.clone();
         let (queue, progress) =
             WavQueue::start(main, self.format, self.tone, copy).map_err(|_| DISK)?;
-        let writers = Writers::start(&directory, self.route, self.tracks, self.format.rate);
+        let writers = Writers::start_with_reserve(
+            &directory,
+            self.route,
+            self.tracks,
+            self.format.rate,
+            MAX_ITEMS,
+        );
         Ok((
             ActiveTake {
                 opening_frames: 0,
@@ -134,8 +140,12 @@ impl Opening {
         let limit = 2 * u64::from(self.format.rate);
         let n = samples.len() / width;
         let kept = n.min((limit - self.frames) as usize);
-        if kept != 0 {
-            if !matches!(self.items.last(), Some(Item::Live(..))) {
+        // Advance each writer's progress in at most 50 ms steps. Coalesce
+        // short callbacks only inside a block, never across a cue.
+        let block = self.format.rate as usize / 20;
+        let mut start = 0;
+        while start < kept {
+            if !matches!(self.items.last(), Some(Item::Live(pcm, _)) if pcm.len() < block * width) {
                 if self.items.len() >= MAX_ITEMS {
                     return Err(SLOW);
                 }
@@ -144,11 +154,13 @@ impl Opening {
             let Some(Item::Live(pcm, dry)) = self.items.last_mut() else {
                 unreachable!()
             };
-            pcm.extend_from_slice(&samples[..kept * width]);
+            let end = kept.min(start + block - pcm.len() / width);
+            pcm.extend_from_slice(&samples[start * width..end * width]);
             if !extra.is_empty() {
-                dry.extend_from_slice(&extra[..kept]);
+                dry.extend_from_slice(&extra[start..end]);
             }
-            self.frames += kept as u64;
+            self.frames += (end - start) as u64;
+            start = end;
         }
         if kept == n { Ok(()) } else { Err(SLOW) }
     }
@@ -198,13 +210,30 @@ impl Opening {
 }
 
 impl ActiveTake {
+    pub(super) fn push_master(&mut self, samples: Vec<f32>) -> Result<(), &'static str> {
+        self.spool
+            .push_live(samples, &mut self.queue, &self.progress)
+            .inspect_err(|_| {
+                // A rejected block never reaches the dry writers. Record
+                // the master's fault before a later generic close can mask it.
+                self.writers.stop(
+                    self.queue
+                        .dry_stop_after(self.opening_frames)
+                        .unwrap_or("master_failed"),
+                );
+            })
+    }
+
     pub(super) fn push(&mut self, samples: Vec<f32>, extra: &[Extra]) -> Result<(), &'static str> {
         // A large incoming block does not by itself mean a slow drive.
-        let protect = !extra.is_empty() && self.queue.protect_master_after(self.opening_frames);
-        self.spool
-            .push_live(samples, &mut self.queue, &self.progress)?;
+        let reason = if extra.is_empty() {
+            None
+        } else {
+            self.queue.dry_stop_after(self.opening_frames)
+        };
+        self.push_master(samples)?;
         if !extra.is_empty() {
-            self.writers.push(extra, protect);
+            self.writers.push(extra, reason, self.opening_frames);
         }
         Ok(())
     }
@@ -352,6 +381,153 @@ mod tests {
         assert_eq!(log[1]["event"], "cue");
         assert_eq!(log[1]["frame"], 9000);
         assert_eq!(log[2]["event"], "stop");
+    }
+
+    fn dry_opening(dir: &Scratch) -> Opening {
+        let format = Format {
+            rate: 8000,
+            channels: 2,
+        };
+        Opening::start(Setup {
+            parent: dir.0.clone(),
+            backup: None,
+            format,
+            input_channels: 3,
+            route: ChannelRoute::pair(1, 2).unwrap(),
+            tone: true,
+            tracks: MIX,
+            preview: PreRollBuffer::new(format, PreRoll::Off),
+            gate: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_long_opening_is_split_for_writer_progress_without_moving_a_cue() {
+        let dir = Scratch::new();
+        let mut opening = dry_opening(&dir);
+        let extra = vec![[0.5; 5]; 15600];
+        opening.stage(&[0.25; 202], &extra[..101]).unwrap();
+        opening
+            .stage(&vec![0.25; 30_800], &extra[..15_400])
+            .unwrap();
+        opening
+            .cue("First line".into(), "Stage".into(), None)
+            .unwrap();
+        opening.stage(&[0.25; 198], &extra[..99]).unwrap();
+        let mut seen = 0;
+        for item in &opening.items {
+            match item {
+                Item::Live(pcm, dry) => {
+                    assert_eq!(pcm.len(), dry.len() * 2);
+                    assert!((1..=400).contains(&dry.len()));
+                    seen += dry.len();
+                }
+                Item::Cue(..) => assert_eq!(seen, 15_501),
+            }
+        }
+        assert_eq!(seen, 15_600);
+        assert_eq!(opening.frames, 15_600);
+        let shared = Mutex::new(Status::default());
+        let mut take = None;
+        opening.activate(&mut take, &shared).unwrap();
+        let mut take = take.unwrap();
+        // 1.95 s of setup plus the first 51 ms live block crosses 2 s.
+        take.push(vec![0.375; 2 * 408], &[[0.75; 5]; 408]).unwrap();
+        take.writers.close(true);
+        take.queue.close(true);
+        assert_eq!(take.progress.wait().0, Ok(16_008));
+        assert_eq!(take.writers.finish(false).saved, 1);
+        let path = shared.into_inner().unwrap().directory.unwrap();
+        pcm(&path, &[vec![0.25; 31_200], vec![0.375; 816]].concat());
+        pcm(
+            &path.join("Dry channel 03"),
+            &[vec![0.5; 15_600], vec![0.75; 408]].concat(),
+        );
+        assert_eq!(cues(&path)[1]["frame"], 15_501);
+    }
+
+    #[test]
+    fn a_rejected_master_block_preserves_the_dry_prefix_and_reports_the_actual_fault() {
+        let dir = Scratch::new();
+        let shared = Mutex::new(Status::default());
+        let mut take = None;
+        dry_opening(&dir).activate(&mut take, &shared).unwrap();
+        let mut take = take.unwrap();
+        take.push(vec![0.25; 64], &[[0.5; 5]; 32]).unwrap();
+        // More than the entire WAV allowance, regardless of worker progress.
+        let frames = 30 * 8000 + 1;
+        assert!(
+            take.push(vec![0.25; 2 * frames], &vec![[0.5; 5]; frames])
+                .is_err()
+        );
+        take.writers.close(false);
+        take.queue.close(false);
+        assert!(take.progress.wait().0.is_err());
+        assert_eq!(take.writers.finish(false).failed, 1);
+        let path = shared.into_inner().unwrap().directory.unwrap();
+        pcm(&path.join("Dry channel 03"), &[0.5; 32]);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("Channels.json")).unwrap()).unwrap();
+        assert_eq!(report["dry_tracks"][0]["stop_reason"], "master_overflow");
+        assert_eq!(report["dry_tracks"][0]["accepted_frames"], 32);
+    }
+
+    #[test]
+    fn a_disconnect_during_a_read_saves_both_snapshots_and_preserves_the_input_error() {
+        for during_open in [false, true] {
+            let dir = Scratch::new();
+            let (mut session, mut source) = ready_session(true);
+            let release = hold_open(&mut session, &dir);
+            if !during_open {
+                release.send(()).unwrap();
+                wait(&session, |s| s.directory.is_some());
+            }
+            let (race, drained, finish) = Gate::new();
+            session
+                .commands
+                .try_send(Command::PauseAfterRead(race))
+                .unwrap();
+            let (pause, paused, read) = Gate::new();
+            session.commands.try_send(Command::Pause(pause)).unwrap();
+            paused.recv_timeout(LIMIT).unwrap();
+            source.push_f32(&[0.25, -0.25, 0.5].repeat(12_000));
+            read.send(()).unwrap();
+            drained.recv_timeout(LIMIT).unwrap();
+            // Another 600 ms can enter the newly freed slots, then the
+            // input fails. Neither snapshot alone exceeds the ring limit.
+            source.push_f32(&[-0.75, 0.75, -0.125].repeat(4800));
+            source.push_f32(&[f32::NAN, 0., 0.]);
+            source.push_f32(&[0.9; 3 * 96]);
+            session.stop().unwrap();
+            finish.send(()).unwrap();
+            if during_open {
+                wait(&session, |s| s.error.is_some());
+                release.send(()).unwrap();
+            }
+            let end = wait(&session, |s| s.done);
+            assert!(
+                end.error
+                    .is_some_and(|e| e.starts_with("Audio interrupted"))
+            );
+            assert_eq!(end.frames, 16_800);
+            assert_eq!(end.track_status.failed, 1);
+            let path = end.directory.unwrap();
+            pcm(
+                &path,
+                &[[0.25, -0.25].repeat(12_000), [-0.75, 0.75].repeat(4800)].concat(),
+            );
+            pcm(
+                &path.join("Dry channel 03"),
+                &[vec![0.5; 12_000], vec![-0.125; 4800]].concat(),
+            );
+            assert_eq!(cues(&path).last().unwrap()["event"], "interrupted");
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(path.join("Channels.json")).unwrap()).unwrap();
+            assert_eq!(report["dry_tracks"][0]["complete"], false);
+            assert_eq!(report["dry_tracks"][0]["frames"], 16_800);
+            assert_eq!(report["dry_tracks"][0]["stop_reason"], "input_interrupted");
+        }
     }
 
     #[test]

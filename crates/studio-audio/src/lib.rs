@@ -103,6 +103,8 @@ enum Command {
     HoldOpen(opening::Gate),
     #[cfg(test)]
     Pause(opening::Gate),
+    #[cfg(test)]
+    PauseAfterRead(opening::Gate),
     SetTracks(Tracks),
     Headphones(headphones::Feed),
     SetRoute(ChannelRoute),
@@ -363,6 +365,7 @@ fn run_input(
     let mut last = Instant::now();
     let mut samples = Vec::new();
     let mut peaks = [0f32; 2];
+    let mut interrupted = false;
     let mut result = loop {
         let cmd = rx.recv_timeout(Duration::from_millis(12));
         if opening.as_ref().is_some_and(Opening::ready)
@@ -379,10 +382,8 @@ fn run_input(
         if let Err(error) = read {
             // Never play an interrupted tail or advance a preview. Keep
             // complete, selected frames on the already armed take only.
-            headphones = None;
-            if !recording || samples.is_empty() {
-                break Err(error);
-            }
+            interrupted = recording;
+            break Err(error);
         }
         if samples.is_empty() {
             if let Some(active) = &mut take {
@@ -433,7 +434,7 @@ fn run_input(
             }
             let phase = phase_meter.observe(format, &samples);
             if let Some(feed) = &mut headphones {
-                feed.push_buffered(format, route, &samples, input.largest_callback);
+                feed.push_buffered(format, route, &samples, &input.timing);
             }
             if let Some(active) = &mut take {
                 if let Err(e) = active.push(samples.clone(), &input.extra) {
@@ -481,12 +482,11 @@ fn run_input(
                 );
             }
         }
-        if let Err(e) = read {
-            break Err(e);
-        }
         match cmd {
             #[cfg(test)]
             Ok(Command::HoldOpen(wait)) => gate = Some(wait),
+            #[cfg(test)]
+            Ok(Command::PauseAfterRead(wait)) => input.after_read = Some(wait),
             #[cfg(test)]
             Ok(Command::Pause(pause)) => {
                 if let Err(e) = pause.wait() {
@@ -599,17 +599,45 @@ fn run_input(
         }
     };
     drop(headphones);
-    drop(input);
     if let Err(e) = result {
         shared.lock().unwrap().error = Some(e);
     }
+    let tail = if interrupted {
+        input.interrupted_tail(samples)
+    } else {
+        drop(input);
+        Vec::new()
+    };
     if let Some(pending) = opening
         && let Err(e) = pending.activate(&mut take, shared)
     {
         result = Err(e);
     }
     if let Some(mut active) = take {
-        active.writers.close(result.is_ok());
+        // The input is closed. Append the final selected snapshots after
+        // opening, outside its two-second live deadline. Never let a dry
+        // writer delay the main or backup WAV on this path.
+        let mut dry_tail = Vec::new();
+        for mut batch in tail {
+            audience_error |= tracks.blend(format, &mut batch.samples, &batch.extra);
+            if active.push_master(batch.samples).is_err() {
+                break;
+            }
+            if !batch.extra.is_empty() {
+                dry_tail.push(batch.extra);
+            }
+        }
+        if dry_tail.is_empty() {
+            if result.is_err()
+                && let Some(reason) = active.queue.dry_stop_after(active.opening_frames)
+            {
+                active.writers.stop(reason);
+            } else if interrupted {
+                active.writers.stop("input_interrupted");
+            } else {
+                active.writers.close(result.is_ok());
+            }
+        }
         if let Err(e) = active
             .spool
             .drain_on_stop(&mut active.queue, &active.progress, |queued| {
@@ -633,10 +661,24 @@ fn run_input(
         let backup = active.progress.backup();
         let alerts = active.progress.alerts();
         let measurements = active.progress.measurements();
+        let tail_stop = active.progress.drive().dry_stop_reason();
         let (saved, _, cue_error) = active.progress.wait();
+        if !dry_tail.is_empty() {
+            if let Some(reason) = tail_stop {
+                active.writers.stop(reason);
+            } else if saved.is_err() {
+                active.writers.stop("master_failed");
+            } else {
+                for extra in dry_tail {
+                    active.writers.append_interrupted_tail(&extra);
+                }
+            }
+            active.writers.stop("input_interrupted");
+        }
         let track_status = active.writers.finish(audience_error);
         let mut s = shared.lock().unwrap();
         s.track_status = track_status;
+        s.audience_error = audience_error;
         s.backup = backup;
         s.primary_failed = saved.is_err();
         s.alerts = alerts;

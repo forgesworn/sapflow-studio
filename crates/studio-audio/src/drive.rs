@@ -19,7 +19,21 @@ pub struct Drive {
 
 impl Drive {
     pub(crate) fn protect_master(self) -> bool {
-        self.failed || self.overflow || self.low_seconds.is_some() || self.pending_ms >= 1000
+        self.dry_stop_reason().is_some()
+    }
+
+    pub(crate) fn dry_stop_reason(self) -> Option<&'static str> {
+        if self.overflow {
+            Some("master_overflow")
+        } else if self.failed {
+            Some("master_failed")
+        } else if self.low_seconds.is_some() {
+            Some("master_low_space")
+        } else if self.pending_ms >= 1000 {
+            Some("master_backlog")
+        } else {
+            None
+        }
     }
 
     pub fn slow(self) -> bool {

@@ -9,7 +9,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub fn devices() -> Vec<Source> {
     let host = cpal::default_host();
@@ -38,6 +38,30 @@ struct CapturedFrame {
     extra: Extra,
     generation: u32,
     callback_frames: u32,
+    remaining: u32,
+    received: Instant,
+}
+
+/// Conservative capture clock for one desk read. Project each callback
+/// back to the start of this batch and keep the earliest estimate. Neither
+/// coalescing nor splitting a callback may make queued audio younger.
+#[derive(Default)]
+pub(super) struct Timing {
+    pub largest_callback: usize,
+    pub started: Option<Instant>,
+}
+
+impl Timing {
+    fn observe(&mut self, frame: &CapturedFrame, offset: usize, rate: u32) {
+        self.largest_callback = self.largest_callback.max(frame.callback_frames as usize);
+        if offset == 0 || frame.remaining == frame.callback_frames {
+            let span = Duration::from_secs_f64(
+                (offset + frame.remaining as usize) as f64 / f64::from(rate),
+            );
+            let start = frame.received.checked_sub(span).unwrap_or(frame.received);
+            self.started = Some(self.started.map_or(start, |prior| prior.min(start)));
+        }
+    }
 }
 
 struct Feed {
@@ -77,7 +101,8 @@ impl Feed {
             self.failed.store(true, Ordering::Release);
             return;
         }
-        for frame in input.chunks_exact(self.channels) {
+        let received = Instant::now();
+        for (index, frame) in input.chunks_exact(self.channels).enumerate() {
             let left = frame[left_idx].to_sample::<f32>();
             let right = if stereo {
                 frame[right_idx].to_sample::<f32>()
@@ -101,6 +126,8 @@ impl Feed {
                         extra: raw,
                         generation: active.generation,
                         callback_frames,
+                        remaining: callback_frames - index as u32,
+                        received,
                     })
                     .is_err()
             {
@@ -155,8 +182,17 @@ pub struct Input {
     route: ChannelRoute,
     tracks: Tracks,
     pub(crate) extra: Vec<Extra>,
-    pub(crate) largest_callback: usize,
+    pub(super) timing: Timing,
     driver: Driver,
+    #[cfg(test)]
+    pub(super) after_read: Option<crate::opening::Gate>,
+}
+
+/// Each batch is one bounded ring snapshot. A second snapshot is only
+/// possible at shutdown if a fault raced consumption of the first.
+pub(super) struct Tail {
+    pub samples: Vec<f32>,
+    pub extra: Vec<Extra>,
 }
 
 impl Input {
@@ -183,11 +219,13 @@ impl Input {
                 route,
                 tracks: Tracks::default(),
                 extra: Vec::new(),
-                largest_callback: 0,
+                timing: Timing::default(),
                 driver: Driver::Tone {
                     start: Instant::now(),
                     generated: 0,
                 },
+                #[cfg(test)]
+                after_read: None,
             });
         };
         let device = cpal::default_host()
@@ -236,7 +274,7 @@ impl Input {
             route,
             tracks: Tracks::default(),
             extra: Vec::new(),
-            largest_callback: 0,
+            timing: Timing::default(),
             driver: Driver::Device {
                 stream,
                 rx,
@@ -244,6 +282,8 @@ impl Input {
                 route: atomic_route,
                 generation,
             },
+            #[cfg(test)]
+            after_read: None,
         })
     }
 
@@ -315,9 +355,8 @@ impl Input {
     pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<(), &'static str> {
         samples.clear();
         self.extra.clear();
-        self.largest_callback = 0;
+        self.timing = Timing::default();
         let extra = self.tracks.active().then_some(&mut self.extra);
-        let out_channels = self.format.channels;
         match &mut self.driver {
             Driver::Device {
                 rx,
@@ -331,10 +370,10 @@ impl Input {
                     rx,
                     failed,
                     *generation,
-                    out_channels,
+                    self.format,
                     samples,
                     extra,
-                    &mut self.largest_callback,
+                    &mut self.timing,
                 )
             }
             Driver::Tone { start, generated } => {
@@ -368,10 +407,10 @@ impl Input {
                 rx,
                 failed,
                 *generation,
-                out_channels,
+                self.format,
                 samples,
                 extra,
-                &mut self.largest_callback,
+                &mut self.timing,
             ),
         }
     }
@@ -382,6 +421,12 @@ impl Input {
     /// preview or live publisher still uses the strict read above.
     pub(crate) fn read_recorder(&mut self, samples: &mut Vec<f32>) -> Result<(), &'static str> {
         let result = self.read(samples);
+        #[cfg(test)]
+        if !samples.is_empty()
+            && let Some(gate) = self.after_read.take()
+        {
+            gate.wait()?;
+        }
         let (rx, failed, generation) = match &mut self.driver {
             Driver::Device {
                 rx,
@@ -398,20 +443,63 @@ impl Input {
             } => (rx, failed, *generation),
             Driver::Tone { .. } => return result,
         };
-        // Include a failure racing the first read. No unbounded retry, and
-        // never allow a stale generation to reach a newly selected channel.
-        if failed.load(Ordering::Acquire) || rx.is_abandoned() {
+        // If read() saw a fault it did not consume anything. A fault racing
+        // a successful read must not append a second ring to that batch.
+        if result.is_err() {
             drain_ring(
                 rx,
                 generation,
-                self.format.channels,
+                self.format,
                 samples,
                 self.tracks.active().then_some(&mut self.extra),
-                &mut self.largest_callback,
+                &mut self.timing,
             );
+        } else if failed.load(Ordering::Acquire) || rx.is_abandoned() {
             return Err(INTERRUPTED);
         }
         result
+    }
+
+    pub(super) fn interrupted_tail(self, samples: Vec<f32>) -> Vec<Tail> {
+        let mut tail = Vec::with_capacity(2);
+        if !samples.is_empty() {
+            tail.push(Tail {
+                samples,
+                extra: self.extra,
+            });
+        }
+        let (mut rx, generation) = match self.driver {
+            Driver::Device {
+                stream,
+                rx,
+                generation,
+                ..
+            } => {
+                // Stop the callback before recovering any slots it filled
+                // while the recorder was reading the preceding snapshot.
+                drop(stream);
+                (rx, generation)
+            }
+            #[cfg(test)]
+            Driver::Synthetic { rx, generation, .. } => (rx, generation),
+            Driver::Tone { .. } => return tail,
+        };
+        let mut last = Tail {
+            samples: vec![],
+            extra: vec![],
+        };
+        drain_ring(
+            &mut rx,
+            generation,
+            self.format,
+            &mut last.samples,
+            self.tracks.active().then_some(&mut last.extra),
+            &mut Timing::default(),
+        );
+        if !last.samples.is_empty() {
+            tail.push(last);
+        }
+        tail
     }
 
     #[cfg(test)]
@@ -448,13 +536,14 @@ impl Input {
                 route,
                 tracks: Tracks::default(),
                 extra: Vec::new(),
-                largest_callback: 0,
+                timing: Timing::default(),
                 driver: Driver::Synthetic {
                     rx,
                     failed,
                     route: atomic_route,
                     generation,
                 },
+                after_read: None,
             },
             SyntheticSource { feed },
         ))
@@ -467,37 +556,41 @@ fn read_ring(
     rx: &mut Consumer<CapturedFrame>,
     failed: &AtomicBool,
     generation: u32,
-    out_channels: u16,
+    format: Format,
     samples: &mut Vec<f32>,
     extra: Option<&mut Vec<Extra>>,
-    largest: &mut usize,
+    timing: &mut Timing,
 ) -> Result<(), &'static str> {
     if failed.load(Ordering::Acquire) || rx.is_abandoned() {
         return Err(INTERRUPTED);
     }
-    drain_ring(rx, generation, out_channels, samples, extra, largest);
+    drain_ring(rx, generation, format, samples, extra, timing);
     Ok(())
 }
 
 fn drain_ring(
     rx: &mut Consumer<CapturedFrame>,
     generation: u32,
-    out_channels: u16,
+    format: Format,
     samples: &mut Vec<f32>,
     mut extra: Option<&mut Vec<Extra>>,
-    largest: &mut usize,
+    timing: &mut Timing,
 ) {
     for _ in 0..rx.slots() {
         let frame = rx.pop().expect("single consumer");
         if frame.generation != generation {
             continue;
         }
-        *largest = (*largest).max(frame.callback_frames as usize);
+        timing.observe(
+            &frame,
+            samples.len() / usize::from(format.channels),
+            format.rate,
+        );
         if let Some(out) = &mut extra {
             out.push(frame.extra);
         }
         samples.push(frame.samples[0]);
-        if out_channels == 2 {
+        if format.channels == 2 {
             samples.push(frame.samples[1]);
         }
     }

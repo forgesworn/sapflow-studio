@@ -1,7 +1,7 @@
 //! The input and headphone devices can advertise the same rate and still
 //! have different crystals. Use only the monitor ring's depth to steer a
 //! small, smooth correction. Never feed this clock back to capture.
-use super::{Frame, STALE_MS};
+use super::Frame;
 use rtrb::Consumer;
 use std::f64::consts::PI;
 
@@ -134,7 +134,7 @@ impl Playback {
             {
                 self.consumed += 1;
             }
-            if now.saturating_sub(frame.at) > STALE_MS {
+            if frame.stale(now) {
                 return None;
             }
             frame.pair = frame.pair.map(|x| x.clamp(-1., 1.));
@@ -148,7 +148,7 @@ impl Playback {
         }
         let start = self.oldest?;
         let history = &self.history[start..start + TAPS];
-        if now.saturating_sub(history[0].at) > STALE_MS {
+        if history[0].stale(now) {
             return None;
         }
         if self.phase == 0 {

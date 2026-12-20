@@ -171,6 +171,10 @@ impl Control {
         })
     }
 
+    pub(super) fn attach_monitor(&self, feed: Feed) -> Result<(), &'static str> {
+        self.tx.try_send(Command::Listen(feed)).map_err(|_| CHANGED)
+    }
+
     #[cfg(feature = "audit-monitor")]
     pub fn audit_monitor(&self) -> Result<crate::headphones::MonitorAudit, &'static str> {
         let s = self.status();
@@ -178,7 +182,7 @@ impl Control {
             return Err(WAIT);
         }
         crate::headphones::MonitorAudit::start(s.format(), s.mix.ok_or(WAIT)?.route, |feed| {
-            self.tx.try_send(Command::Listen(feed)).map_err(|_| CHANGED)
+            self.attach_monitor(feed)
         })
     }
 
@@ -188,7 +192,7 @@ impl Control {
             return Err(WAIT);
         }
         Monitor::open(s.format(), s.mix.ok_or(WAIT)?.route, endpoint, |feed| {
-            self.tx.try_send(Command::Listen(feed)).map_err(|_| CHANGED)
+            self.attach_monitor(feed)
         })
     }
 
@@ -314,11 +318,13 @@ impl Extras {
             }
         }
         if let Some(writers) = &mut self.writers {
-            let bad = protect || frames != self.staged.len() || padding > 12000;
-            if !bad && padding > 0 {
-                writers.push(&vec![[0.; STEMS + 1]; padding], false);
+            let reason = drive.dry_stop_reason().or_else(|| {
+                (frames != self.staged.len() || padding > 12000).then_some("alignment")
+            });
+            if reason.is_none() && padding > 0 {
+                writers.push(&vec![[0.; STEMS + 1]; padding], None, 0);
             }
-            writers.push(&self.staged, bad);
+            writers.push(&self.staged, reason, 0);
             self.staged.clear();
         }
     }
@@ -425,7 +431,7 @@ impl Mixer {
                 self.extra.push(extra);
             }
         }
-        self.finish(mix, out, recording, extras)
+        self.finish(mix, out, recording, extras, None)
     }
 
     /// CPAL selects only the requested inputs in its callback. After a change,
@@ -457,7 +463,7 @@ impl Mixer {
             }
         }
         std::mem::swap(&mut input.extra, &mut self.extra);
-        self.finish(mix, out, recording, extras)
+        self.finish(mix, out, recording, extras, Some(&input.timing))
     }
 
     fn finish(
@@ -466,6 +472,7 @@ impl Mixer {
         out: &mut [f32],
         recording: bool,
         mut extras: Option<&mut Extras>,
+        timing: Option<&crate::input::Timing>,
     ) -> Result<bool, &'static str> {
         if mix.tracks.active() && self.extra.len() != out.len() / 2 {
             return Err(CHANGED);
@@ -495,7 +502,11 @@ impl Mixer {
             if recording {
                 feed.mark_recording();
             }
-            feed.push(self.state.format(), mix.route, out);
+            if let Some(timing) = timing {
+                feed.push_buffered(self.state.format(), mix.route, out, timing);
+            } else {
+                feed.push(self.state.format(), mix.route, out);
+            }
         }
         if recording {
             if let Some(aux) = extras.as_deref_mut() {
@@ -683,6 +694,77 @@ mod tests {
         drop(c.prepare(&dir.0).unwrap());
         assert_eq!(done(&c).preroll_saved, Some(false));
         assert!(!dir.0.join("Pre-roll").exists());
+    }
+
+    #[test]
+    fn dry_report_keeps_the_first_reason_and_prefix_even_when_the_take_later_fails() {
+        for (drive, count, expected) in [
+            (
+                Drive {
+                    pending_ms: 1000,
+                    ..Drive::default()
+                },
+                1,
+                "master_backlog",
+            ),
+            (
+                Drive {
+                    low_seconds: Some(5),
+                    ..Drive::default()
+                },
+                1,
+                "master_low_space",
+            ),
+            (
+                Drive {
+                    failed: true,
+                    ..Drive::default()
+                },
+                1,
+                "master_failed",
+            ),
+            (
+                Drive {
+                    overflow: true,
+                    failed: true,
+                    ..Drive::default()
+                },
+                1,
+                "master_overflow",
+            ),
+            (Drive::default(), 2, "alignment"),
+        ] {
+            let dir = Local::create("dry-report");
+            let (mut c, mut p, mut out) = preview(MUSIC);
+            let mut aux = c.prepare(&dir.0).unwrap().unwrap();
+            for (pressure, frames) in [
+                (Drive::default(), 1),
+                (drive, count),
+                (
+                    Drive {
+                        pending_ms: 3000,
+                        ..Drive::default()
+                    },
+                    1,
+                ),
+            ] {
+                p.process(&RAW, 6, 48000, &mut out, true, Some(&mut aux))
+                    .unwrap();
+                aux.accepted(pressure, 0, frames);
+            }
+            aux.close(false);
+            assert_eq!(done(&c).tracks.failed, 4);
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.0.join("Channels.json")).unwrap()).unwrap();
+            let tracks = report["dry_tracks"].as_array().unwrap();
+            assert_eq!(tracks.len(), 4);
+            for track in tracks {
+                assert_eq!(track["frames"], 1);
+                assert_eq!(track["accepted_frames"], 1);
+                assert_eq!(track["stop_reason"], expected);
+                assert_eq!(track["complete"], false);
+            }
+        }
     }
 
     #[test]

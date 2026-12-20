@@ -187,8 +187,15 @@ impl Control {
 
 #[derive(Clone, Copy)]
 struct Frame {
-    at: u64,
+    // Relative to the monitor clock. Estimated capture can precede zero.
+    at: i64,
     pair: [f32; 2],
+}
+
+impl Frame {
+    fn stale(self, now: u64) -> bool {
+        (now as i64).saturating_sub(self.at) > STALE_MS as i64
+    }
 }
 
 pub(crate) struct Feed {
@@ -207,34 +214,29 @@ impl Drop for Feed {
 }
 
 impl Feed {
-    /// A single recorder read can combine many small CPAL callbacks.
-    /// Split a recoverable backlog while retaining the queue and stale
-    /// limits. Never break up a native programme callback this way.
+    /// Recorder reads may combine small callbacks. Retain their capture
+    /// clock, including time already spent waiting in the input ring.
     pub(crate) fn push_buffered(
         &mut self,
         format: Format,
         route: ChannelRoute,
         samples: &[f32],
-        largest_callback: usize,
+        timing: &crate::input::Timing,
     ) {
-        if largest_callback >= format.rate as usize * 150 / 1000 {
-            self.control.stop();
-            return;
-        }
-        let channels = usize::from(format.channels);
-        let frames = samples.len() / channels;
-        if (format.rate as usize * 150 / 1000..=format.rate as usize * BUFFER_MS / 1000)
-            .contains(&frames)
-        {
-            for part in samples.chunks(frames.div_ceil(2) * channels) {
-                self.push(format, route, part);
-            }
-        } else {
-            self.push(format, route, samples);
-        }
+        self.enqueue(format, route, samples, Some(timing));
     }
 
     pub(crate) fn push(&mut self, format: Format, route: ChannelRoute, samples: &[f32]) {
+        self.enqueue(format, route, samples, None);
+    }
+
+    fn enqueue(
+        &mut self,
+        format: Format,
+        route: ChannelRoute,
+        samples: &[f32],
+        timing: Option<&crate::input::Timing>,
+    ) {
         if self.format != format || self.route != route {
             self.control.stop();
         }
@@ -247,33 +249,42 @@ impl Feed {
         }
         let Some(tx) = &mut self.tx else { return };
         let channels = usize::from(format.channels);
+        let frames = samples.len() / channels;
+        let packet = timing.map_or(frames, |t| t.largest_callback);
         if !samples.len().is_multiple_of(channels)
-            || samples.len() / channels >= format.rate as usize * 150 / 1000
-            || tx.slots() < samples.len() / channels
+            || packet >= format.rate as usize * 150 / 1000
+            || tx.slots() < frames
             || tx.is_abandoned()
         {
             self.control.stop();
             return;
         }
-        if !samples.is_empty() {
-            self.control
-                .input_frames
-                .store(samples.len() / channels, Ordering::Relaxed);
+        if frames == 0 {
+            return;
         }
-        for input in samples.chunks_exact(channels) {
+        let age = timing
+            .and_then(|t| t.started)
+            .map(|start| start.elapsed().as_millis() as u64);
+        if age.is_some_and(|ms| ms > STALE_MS) {
+            self.control.stop();
+            return;
+        }
+        self.control.input_frames.store(packet, Ordering::Relaxed);
+        for (index, input) in samples.chunks_exact(channels).enumerate() {
+            let at = age.map_or(now as i64, |ms| {
+                now as i64 - ms as i64 + (index * 1000 / format.rate as usize) as i64
+            });
             let pair = [input[0], input[channels - 1]];
-            if !pair.iter().all(|x| x.is_finite()) || tx.push(Frame { at: now, pair }).is_err() {
+            if !pair.iter().all(|x| x.is_finite()) || tx.push(Frame { at, pair }).is_err() {
                 self.control.stop();
                 return;
             }
         }
-        if !samples.is_empty() {
-            #[cfg(feature = "audit-monitor")]
-            {
-                self.sent += (samples.len() / channels) as u64;
-            }
-            self.control.written.store(now, Ordering::Relaxed);
+        #[cfg(feature = "audit-monitor")]
+        {
+            self.sent += frames as u64;
         }
+        self.control.written.store(now, Ordering::Relaxed);
     }
 }
 
@@ -305,11 +316,7 @@ impl Output {
         let available = self.rx.slots();
         let frames = out.len() / 2;
         if self.buffering {
-            if self
-                .rx
-                .peek()
-                .is_ok_and(|frame| now.saturating_sub(frame.at) > STALE_MS)
-            {
+            if self.rx.peek().is_ok_and(|frame| frame.stale(now)) {
                 self.control.stop();
                 return;
             }
@@ -642,28 +649,99 @@ mod tests {
         }
         let mut batch = vec![];
         input.read_recorder(&mut batch).unwrap();
-        assert_eq!(input.largest_callback, 80);
-        feed.push_buffered(FORMAT, ROUTE, &batch, input.largest_callback);
+        assert_eq!(input.timing.largest_callback, 80);
+        feed.push_buffered(FORMAT, ROUTE, &batch, &input.timing);
         assert_eq!(output.rx.slots(), 1600);
         let mut block = [0_f32; 320];
         output.render(&mut block, feed.control.clock());
         assert!(!output.buffering && !feed.control.stopped());
         assert!(block.chunks_exact(2).all(|x| x[0] > 0. && x[1] < 0.));
-        feed.push_buffered(FORMAT, ROUTE, &batch, 80);
+        feed.push_buffered(FORMAT, ROUTE, &batch, &input.timing);
         assert!(feed.control.stopped());
         for stale in [false, true] {
             let (mut feed, mut output) = pair(FORMAT, ROUTE);
             feed.control.enable();
             if stale {
-                feed.push_buffered(FORMAT, ROUTE, &batch, 80);
+                feed.push_buffered(FORMAT, ROUTE, &batch, &input.timing);
                 output.render(&mut block, feed.control.clock() + STALE_MS + 1);
                 assert_eq!(block, [0.; 320]);
             } else {
-                feed.push_buffered(FORMAT, ROUTE, &[0.25, -0.25].repeat(1761), 80);
+                feed.push_buffered(FORMAT, ROUTE, &[0.25, -0.25].repeat(1761), &input.timing);
                 assert_eq!(output.rx.slots(), 0);
             }
             assert!(feed.control.stopped());
         }
+    }
+
+    #[test]
+    fn portable_programme_preserves_age_and_size_of_individual_input_callbacks() {
+        for (callbacks, delay) in [(16, 0), (14, 150)] {
+            let (mut input, mut source) = crate::Input::synthetic(FORMAT.rate, 2, None).unwrap();
+            let (control, mut mixer) = crate::programme::programme();
+            let mut programme = Vec::new();
+            mixer
+                .read_device(&mut input, &mut programme, false, None)
+                .unwrap();
+            let (feed, mut output) = pair(FORMAT, ROUTE);
+            feed.control.enable();
+            control.attach_monitor(feed).unwrap();
+            let audio = [0.25, -0.25].repeat(80);
+            for _ in 0..callbacks {
+                source.push_f32(&audio);
+            }
+            mixer
+                .read_device(&mut input, &mut programme, true, None)
+                .unwrap();
+            assert_eq!(programme, audio.repeat(callbacks));
+            let mut block = [1_f32; 160];
+            output.render(&mut block, output.control.clock() + delay);
+            if delay == 0 {
+                // Sixteen 10 ms callbacks are individually safe to play.
+                assert!(!output.control.stopped());
+                assert!(block.chunks_exact(2).all(|x| x[0] > 0. && x[1] < 0.));
+            } else {
+                // 140 ms in the capture ring plus 150 ms at playback.
+                assert!(output.control.stopped());
+                assert_eq!(block, [0.; 160]);
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_monitor_counts_capture_age_but_allows_continuous_playback() {
+        let (mut input, mut source) = crate::Input::synthetic(FORMAT.rate, 2, None).unwrap();
+        for _ in 0..20 {
+            source.push_f32(&[0.5, -0.5].repeat(80));
+        }
+        let mut batch = Vec::new();
+        input.read_recorder(&mut batch).unwrap();
+        assert!(input.timing.started.unwrap().elapsed() >= Duration::from_millis(200));
+        for delayed in [false, true] {
+            let (mut feed, mut output) = pair(FORMAT, ROUTE);
+            feed.control.enable();
+            feed.push_buffered(FORMAT, ROUTE, &batch, &input.timing);
+            let now = feed.control.clock();
+            let mut block = [1_f32; 160];
+            if delayed {
+                // Newly enqueued samples can already be 200 ms old. A
+                // further 60 ms exceeds the 250 ms stale limit.
+                output.render(&mut block, now + 60);
+                assert!(feed.control.stopped());
+                assert_eq!(block, [0.; 160]);
+            } else {
+                for tick in 0..18 {
+                    output.render(&mut block, now + tick * 10);
+                    assert!(!feed.control.stopped());
+                    assert!(block.chunks_exact(2).all(|x| x[0] > 0. && x[1] < 0.));
+                }
+            }
+        }
+        input.timing.started = Some(Instant::now() - Duration::from_millis(STALE_MS + 1));
+        let (mut feed, output) = pair(FORMAT, ROUTE);
+        feed.control.enable();
+        feed.push_buffered(FORMAT, ROUTE, &batch, &input.timing);
+        assert!(feed.control.stopped());
+        assert_eq!(output.rx.slots(), 0);
     }
 
     #[test]
