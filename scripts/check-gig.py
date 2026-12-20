@@ -1,5 +1,6 @@
 """Endurance check. Only generated sources, isolated TLS and native Sapflow on loopback."""
 import concurrent.futures
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,15 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
     pauses = [17 + lead + (12 if outage else 0)]
     offset = int(os.environ.get("STUDIO_TEST_CUT_OFFSET_MS", 0))
     assert 0 <= offset < 1000
+    blackout = int(os.environ.get("STUDIO_TEST_BLACKOUT_SECONDS", "7"))
+    assert 7 <= blackout <= 10
     drops = [5 + lead + offset / 1000]
+    drain_cut = "STUDIO_TEST_DRAIN_CUT" in os.environ
+    if drain_cut:
+        assert outage == "--retained" and duration >= 75 and not lead
+        # Throttle the resumed connection then cut it again while the
+        # retained music is still draining. The spare must remain untouched.
+        drops.append(14.25)
     if duration >= 600:
         drops.extend([duration // 2, duration - 90])
         pauses.append(duration - 65)
@@ -70,7 +79,7 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
                         drops.pop(0)
                         if outage and count == 1:
                             if outage in ("--blackout", "--retained", "--slow"):
-                                blackout_until = time.monotonic() + 7
+                                blackout_until = time.monotonic() + blackout
                             elif outage == "--late":
                                 delay_handshake = True
                             else:
@@ -88,7 +97,7 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
                             raise EOFError
                         # Meter the first eight seconds of upstream RTMP
                         # payload on the resumed connection at 512 kb/s.
-                        if outage == "--slow" and count == 2 and source is peer and time.monotonic() - limited < 8:
+                        if (outage == "--slow" or drain_cut) and count == 2 and source is peer and time.monotonic() - limited < 8:
                             sent += len(block)
                             done.wait(max(0, limited + sent / 64000 - time.monotonic()))
                         (origin if source is peer else peer).sendall(block)
@@ -101,10 +110,10 @@ def forward(sock, context, rtmp, done, duration, outage, lead):
 
 def report(path):
     info = json.loads(subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels,sample_rate,bit_rate,duration",
+        "ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels,sample_rate,bit_rate,duration,time_base",
         "-of", "json", path], timeout=20))["streams"]
     audio = next(s for s in info if s["codec_name"] == "aac")
-    assert (audio["channels"], audio["sample_rate"]) == (2, "48000")
+    assert (audio["channels"], audio["sample_rate"], audio["time_base"]) == (2, "48000", "1/48000")
     return info
 
 
@@ -145,8 +154,17 @@ def listen(root, http, seen):
     return next((name for _, name in reversed(names) if name), None)
 
 
+def memory_sample(*processes):
+    # Keep the samples with this set only. PID order avoids confusing
+    # identically named primary and spare servers.
+    rows = subprocess.check_output(["ps", "-o", "pid=,rss=", "-p",
+        ",".join(str(proc.pid) for proc in processes)], text=True, timeout=5)
+    rss = dict(tuple(map(int, row.split())) for row in rows.splitlines() if row.strip())
+    return tuple(rss[proc.pid] for proc in processes)
+
+
 def run(exe, server, duration, root, outage=False, audience=None):
-    assert (55 if outage else 40) <= duration <= 5400
+    assert (55 if outage else 40) <= duration <= 43200
     assert shutil.disk_usage(root).free > (duration * 3_000_000 + (2 << 30))
     http, rtmp = port(), port()
     password = secrets.token_hex(16)
@@ -159,13 +177,32 @@ def run(exe, server, duration, root, outage=False, audience=None):
                     SAPFLOW_RTMP_ADDR=f"{host}:{rtmp}", SAPFLOW_SRT_ADDR=f"{host}:{port(socket.SOCK_DGRAM)}",
                     SAPFLOW_RECORDINGS=str(root / "recordings"), SAPFLOW_RECONNECT_GRACE=str(grace),
                     SAPFLOW_PUBLISH_USER="studio", SAPFLOW_PUBLISH_PASS=password)
-    with socket.socket() as sock, (root/"server.log").open("wb") as log:
+    trace = root / "encoded.log"
+    audit = "STUDIO_AUDIT_AAC" in os.environ
+    with ExitStack() as scope, trace.open("wb") as diagnostics, socket.socket() as sock, (root/"server.log").open("wb") as log:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
         sock.bind((host, 0))
         sock.listen(3)
         client = dict(os.environ, STUDIO_CHECK_KEY="event-studio?user=studio&pass="+password,
                       STUDIO_VIEWER_PORT=str(http), STUDIO_CHECK_PORT=str(sock.getsockname()[1]), SSL_CERT_FILE=str(root/"ca.pem"),
                       STUDIO_STRESS_PATTERN="1", STUDIO_TEST_ENCODER="1")
+        if audit:
+            srt, secondary_http = port(socket.SOCK_DGRAM), port()
+            secret = secrets.token_hex(24)
+            secondary = subprocess.Popen([server], cwd=root, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=dict(SAPFLOW_OPEN_PUBLISH="1",
+                SAPFLOW_HTTP_ADDR=f"{host}:{secondary_http}", SAPFLOW_HTTP_THREADS="2",
+                SAPFLOW_RTMP_ADDR="off", SAPFLOW_SRT_ADDR=f"{host}:{srt}",
+                SAPFLOW_SRT_PASSPHRASE=secret, SAPFLOW_SRT_ENCRYPTION="required",
+                SAPFLOW_RECONNECT_GRACE="1", SAPFLOW_RECORDINGS=str(root / "spare")))
+            scope.callback(stop, secondary)
+            def spare_ready():
+                assert secondary.poll() is None
+                with socket.create_connection((host, secondary_http), timeout=.3):
+                    return True
+            stream["wait_for"](spare_ready)
+            client.update(STUDIO_TEST_SECONDARY_PORT=str(srt),
+                          STUDIO_TEST_SECONDARY_PASSPHRASE=secret)
         if audience:
             client["STUDIO_TEST_MARKERS"] = "1"
         # Only the timed seven-second failures guarantee five seconds
@@ -188,10 +225,13 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 work = pool.submit(forward, sock, context, rtmp, done, duration, outage, lead)
                 start = time.monotonic()
                 seen, previous, updated, gap = {}, None, start, 0
+                memory = []
+                next_sample = 30
                 next_report = 300
                 bursts = [15 + lead + (12 if outage else 0)] + ([duration//2-3, duration-67] if duration >= 600 else [])
                 try:
-                    publisher = subprocess.Popen([exe, root, "--secure", "--gig", f"--seconds={duration}"], env=client)
+                    publisher = subprocess.Popen([exe, root, "--secure", "--gig", f"--seconds={duration}"], env=client,
+                                                 stderr=diagnostics if audit else None)
                     try:
                         while publisher.poll() is None:
                             now = time.monotonic()
@@ -204,7 +244,13 @@ def run(exe, server, duration, root, outage=False, audience=None):
                                 for _ in range(4):
                                     pressure.append(subprocess.Popen([sys.executable, "-c",
                                         "import time; end=time.monotonic()+8\nwhile time.monotonic()<end: pass"]))
+                            if audit:
+                                assert secondary.poll() is None
+                                if now-start >= next_sample:
+                                    memory.append(memory_sample(publisher, receiver, secondary))
+                                    next_sample += 30
                             if now-start >= next_report:
+                                assert shutil.disk_usage(root).free > 2 << 30
                                 next_report += 300
                                 print(f"{now-start:.1f}s, previous HLS segment {previous}, peak update interval {gap:.2f}s", flush=True)
                             segment = listen(root, http, seen)
@@ -216,13 +262,23 @@ def run(exe, server, duration, root, outage=False, audience=None):
                             time.sleep(.45)
                     finally:
                         stop(publisher)
+                        if audit and publisher.returncode:
+                            with trace.open("rb") as log:
+                                log.seek(max(0, trace.stat().st_size - 4096))
+                                for line in log:
+                                    if not line.startswith(b"SFAAC "):
+                                        print(line.decode(errors="replace").replace(password, "<redacted>"))
+                            print(f"Publisher exited {publisher.returncode}")
                 finally:
                     done.set()
                 print(f"Elapsed {time.monotonic()-start:.2f}s, longest observed interval between fresh segments {gap:.2f}s", flush=True)
-                work.result()
-                assert publisher.returncode == 0
-                assert 1 in seen.values() and list(seen.values())[-1] == 2
-                assert updated-start > duration-5
+                fault_result = work.exception()
+                if fault_result:
+                    print(f"Fault schedule incomplete: {fault_result!r}", flush=True)
+                if memory:
+                    for label, sizes in zip(("Studio", "Sapflow", "Spare"), zip(*memory)):
+                        print(f"{label} RSS KiB, {len(sizes)} readings, "
+                              f"first {sizes[0]}, max {max(sizes)}, last {sizes[-1]}", flush=True)
                 if audience:
                     audience.finish()
             time.sleep(grace + 1)
@@ -234,6 +290,12 @@ def run(exe, server, duration, root, outage=False, audience=None):
             subprocess.run([verify, *wav], check=True, timeout=120, env=client)
             print("Local movie", report(take/"Video.mp4"), flush=True)
             recordings = sorted(root.glob("recordings/live/event-studio/*.mp4"))
+            if audit:
+                verify_packets = runpy.run_path(str(Path(__file__).with_name("check-packets.py")))["verify"]
+                [spare] = (root / "spare/live/event-backup").glob("*.mp4")
+                print("Independent encrypted backup", report(spare), flush=True)
+                check_pilots(verify, spare)
+                verify_packets(trace, [spare], sum(frames))
             received = 0
             for path in recordings:
                 info = report(path)
@@ -245,6 +307,13 @@ def run(exe, server, duration, root, outage=False, audience=None):
                 received += int(count) * 1024
                 check_pilots(verify, path)
             print(f"Received {received} AAC samples per channel, {(sum(frames)-received)/48000:.3f}s shorter than WAV including codec padding", flush=True)
+            if audit:
+                print("Primary across all faults", flush=True)
+                verify_packets(trace, recordings, sum(frames))
+            work.result()
+            assert publisher.returncode == 0
+            assert 1 in seen.values() and list(seen.values())[-1] == 2
+            assert updated-start > duration-5
             tolerance = 5 if duration >= 600 else .25
             assert abs(sum(frames)-received) < tolerance * 48000
             assert recordings and password.encode() not in (take/"Cues.jsonl").read_bytes()
@@ -256,6 +325,8 @@ def run(exe, server, duration, root, outage=False, audience=None):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O so validation remains enabled")
     if len(sys.argv) not in (4, 5) or sys.argv[4:] not in ([], ["--outage"], ["--blackout"], ["--retained"], ["--slow"], ["--late"]):
         sys.exit("Usage: check-gig.py MOVIE_CHECK SAPFLOW SECONDS [--outage|--blackout|--retained|--slow|--late]")
     with tempfile.TemporaryDirectory(prefix="studio-gig-") as scratch:
