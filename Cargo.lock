@@ -1399,6 +1399,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "fmp4-kit"
+version = "0.2.0"
+source = "git+https://github.com/forgesworn/fmp4-kit.git?tag=v0.2.0#bd8bb6a492eaa3607a74740b34d6b6ae618b9ee5"
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3622,6 +3627,7 @@ dependencies = [
 name = "studio-stream"
 version = "0.5.0"
 dependencies = [
+ "fmp4-kit",
  "mp4-atom",
  "rustls",
  "rustls-native-certs",

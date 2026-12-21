@@ -3,7 +3,7 @@
 mod programme;
 
 use crate::{AacRate, Endpoint, Result};
-use mp4_atom::{Codec, Decode, Ftyp, Mdat, Moof, Moov};
+use fmp4_kit::read::{TrackCodec, parse_fragment, parse_init};
 use sapflow_hls::{
     fmp4::AUDIO_TRACK,
     playlist::{Chunk, MEDIA_PLAYLIST, parse_chunk},
@@ -321,43 +321,35 @@ impl Reader {
     }
 }
 
-fn config(mut init: &[u8]) -> Option<[u8; 2]> {
-    Ftyp::decode(&mut init).ok()?;
-    let moov = Moov::decode(&mut init).ok()?;
-    let track = moov.trak.iter().find(|t| t.tkhd.track_id == AUDIO_TRACK)?;
-    let [Codec::Mp4a(audio)] = track.mdia.minf.stbl.stsd.codecs.as_slice() else {
+fn config(init: &[u8]) -> Option<[u8; 2]> {
+    let parsed = parse_init(init).ok()?;
+    let track = parsed.track(AUDIO_TRACK)?;
+    let TrackCodec::Aac(audio) = track.codec else {
         return None;
     };
-    let raw = &audio.esds.es_desc.dec_config.dec_specific.as_ref()?.raw;
-    let expected = AacRate::from_hz(track.mdia.mdhd.timescale).ok()?.config();
-    (raw.as_slice() == expected).then_some(expected)
+    let expected = AacRate::from_hz(track.timescale).ok()?.config();
+    (audio.audio_specific_config == expected).then_some(expected)
 }
 
-fn decode(asc: [u8; 2], mut part: &[u8]) -> Option<ListenState> {
-    let size = part.len();
-    let moof = Moof::decode(&mut part).ok()?;
-    let header = size - part.len() + 8;
-    let data = Mdat::decode(&mut part).ok()?.data;
-    let audio = moof.traf.iter().find(|t| t.tfhd.track_id == AUDIO_TRACK)?;
-    let [run] = audio.trun.as_slice() else {
-        return None;
-    };
-    if !part.is_empty() || !(2..=128).contains(&run.entries.len()) {
+fn decode(asc: [u8; 2], part: &[u8]) -> Option<ListenState> {
+    let parsed = parse_fragment(part).ok()?;
+    let audio = parsed.track(AUDIO_TRACK)?;
+    if audio.trun_count() != 1 {
         return None;
     }
-    let mut offset = usize::try_from(run.data_offset?)
-        .ok()?
-        .checked_sub(header)?;
+    let run = audio.truns().next()?;
+    if !(2..=128).contains(&(run.sample_count as usize)) {
+        return None;
+    }
+    let slices = parsed.sample_slices(audio, run, None).ok()?;
     let mut params = CodecParameters::new();
     params
         .for_codec(CODEC_TYPE_AAC)
         .with_extra_data(Box::new(asc));
     let mut decoder = AacDecoder::try_new(&params, &Default::default()).ok()?;
     let mut signal = [false; 2];
-    for (i, entry) in run.entries.iter().enumerate() {
-        let end = offset.checked_add(entry.size? as usize)?;
-        let packet =
-            Packet::new_from_slice(AUDIO_TRACK, i as u64 * 1024, 1024, data.get(offset..end)?);
+    for (i, (_, sample_bytes)) in slices.enumerate() {
+        let packet = Packet::new_from_slice(AUDIO_TRACK, i as u64 * 1024, 1024, sample_bytes);
         let AudioBufferRef::F32(pcm) = decoder.decode(&packet).ok()? else {
             return None;
         };
@@ -373,7 +365,6 @@ fn decode(asc: [u8; 2], mut part: &[u8]) -> Option<ListenState> {
                     .any(|v| v.is_finite() && v.abs() > 0.001);
             }
         }
-        offset = end;
     }
     Some(match signal {
         [true, true] => ListenState::Stereo,
@@ -472,6 +463,55 @@ mod tests {
             );
             assert_eq!(decode(asc, &part), Some(ListenState::Quiet));
             assert_eq!(decode(asc, &part[..part.len() - 1]), None);
+            let mut trailing = part.to_vec();
+            trailing.push(0);
+            assert_eq!(decode(asc, &trailing), None);
         }
+
+        // Single-sample and oversized runs, truncated init and trailing init bytes are rejected.
+        let aac = AacConfig {
+            object_type: 2,
+            sample_rate_index: 3,
+            sample_rate: 48000,
+            channels: 2,
+        };
+        let init = fmp4::init_segment_for_tracks(None, Some(&aac), Duration::ZERO).unwrap();
+        assert!(config(&init[..init.len() - 1]).is_none());
+        let mut init_trailing = init.to_vec();
+        init_trailing.push(0);
+        assert!(config(&init_trailing).is_none());
+
+        let mut opus_buf = [0u8; 1024];
+        let opus_init = fmp4_kit::Init::with_opus(None, 2, fmp4_kit::Presentation::Live)
+            .unwrap()
+            .write_into(&mut opus_buf)
+            .unwrap();
+        assert!(config(opus_init).is_none());
+
+        let unit = fmp4::Sample {
+            duration: 1024,
+            cts: 0,
+            sync: true,
+            data: vec![0x21, 0x10, 4, 0x60, 0x8c, 0x1c].into(),
+        };
+        let one_sample = fmp4::encode_part(
+            1,
+            &[fmp4::TrackRun {
+                track_id: AUDIO_TRACK,
+                base_time: 0,
+                samples: std::slice::from_ref(&unit),
+            }],
+        );
+        assert_eq!(decode([0x11, 0x90], &one_sample), None);
+        let too_many = vec![unit; 129];
+        let oversized = fmp4::encode_part(
+            2,
+            &[fmp4::TrackRun {
+                track_id: AUDIO_TRACK,
+                base_time: 0,
+                samples: &too_many,
+            }],
+        );
+        assert_eq!(decode([0x11, 0x90], &oversized), None);
     }
 }
