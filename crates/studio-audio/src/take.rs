@@ -52,7 +52,7 @@ fn take_directory(parent: &Path, tone: bool) -> io::Result<PathBuf> {
     unique_dir(parent, name)
 }
 
-pub(crate) fn unique_dir(parent: &Path, name: String) -> io::Result<PathBuf> {
+pub(crate) fn private_directory() -> fs::DirBuilder {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -61,6 +61,11 @@ pub(crate) fn unique_dir(parent: &Path, name: String) -> io::Result<PathBuf> {
         private.mode(0o700);
         private
     };
+    builder
+}
+
+pub(crate) fn unique_dir(parent: &Path, name: String) -> io::Result<PathBuf> {
+    let builder = private_directory();
     for n in 1..=99 {
         let dir = parent.join(if n == 1 {
             name.clone()
@@ -76,7 +81,17 @@ pub(crate) fn unique_dir(parent: &Path, name: String) -> io::Result<PathBuf> {
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
+// Test fixtures own an individual writer. No environment switches or global
+// state can affect real captures or concurrent test writers.
+#[cfg(test)]
+pub(crate) enum DiskFault {
+    FullAfter(usize),
+    Stall(std::sync::mpsc::Receiver<()>),
+}
+
 struct Part {
+    #[cfg(test)]
+    fault: Option<DiskFault>,
     file: File,
     frames: u64,
     saved: u64,
@@ -88,10 +103,33 @@ impl Part {
         file.write_all(&format.header(0))?;
         file.sync_all()?;
         Ok(Self {
+            #[cfg(test)]
+            fault: None,
             file,
             frames: 0,
             saved: 0,
         })
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        match self.fault.take() {
+            Some(DiskFault::FullAfter(left)) if left < bytes.len() => {
+                self.file.write_all(&bytes[..left])?;
+                #[cfg(unix)]
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                #[cfg(not(unix))]
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Some(DiskFault::FullAfter(left)) => {
+                self.fault = Some(DiskFault::FullAfter(left - bytes.len()));
+            }
+            Some(DiskFault::Stall(gate)) => gate
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| io::ErrorKind::TimedOut)?,
+            None => (),
+        }
+        self.file.write_all(bytes)
     }
 
     fn checkpoint(&mut self, format: Format) -> io::Result<()> {
@@ -100,14 +138,14 @@ impl Part {
         }
         let size = (self.frames * u64::from(format.stride())) as u32;
         if size % 2 == 1 {
-            self.file.write_all(&[0])?;
+            self.write_bytes(&[0])?;
         }
         // Do not advertise a longer prefix before its samples are on disk.
         self.file.sync_data()?;
         let header = format.header(size);
         for offset in [56, 4] {
             self.file.seek(SeekFrom::Start(offset as u64))?;
-            self.file.write_all(&header[offset..offset + 4])?;
+            self.write_bytes(&header[offset..offset + 4])?;
         }
         // The next sample overwrites any previous mono padding byte.
         self.file
@@ -129,6 +167,9 @@ pub struct WavWriter {
     part: Part,
     pcm: Vec<u8>,
     watch: crate::alerts::Watch,
+    // A short write can leave the cursor inside a frame or either size
+    // field. Never append or checkpoint this part again after an I/O error.
+    failed: Option<io::ErrorKind>,
 }
 
 /// Pack interleaved samples identically for the master and movie tracks.
@@ -154,12 +195,23 @@ impl WavWriter {
             total: 0,
             pcm: Vec::new(),
             watch: Default::default(),
+            failed: None,
             part_frames: u64::from(format.rate) * PART_SECONDS,
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject(&mut self, fault: DiskFault) {
+        self.part.fault = Some(fault);
+    }
+
     pub fn checkpoint(&mut self) -> io::Result<()> {
-        self.part.checkpoint(self.format)
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
+        self.part
+            .checkpoint(self.format)
+            .inspect_err(|e| self.failed = Some(e.kind()))
     }
 
     pub fn alerts(&self) -> crate::Alerts {
@@ -179,11 +231,32 @@ impl WavWriter {
         Ok(())
     }
 
-    pub fn write(&mut self, mut samples: &[f32]) -> io::Result<()> {
-        let channels = usize::from(self.format.channels);
-        if !samples.len().is_multiple_of(channels) {
+    pub fn write(&mut self, samples: &[f32]) -> io::Result<()> {
+        self.append(samples, true)
+    }
+
+    /// Only a bounded, already captured preview may defer the periodic
+    /// checkpoints. Live masters, backups and dry channels always keep them.
+    pub(crate) fn write_preview(&mut self, samples: &[f32]) -> io::Result<()> {
+        self.append(samples, false)
+    }
+
+    fn append(&mut self, samples: &[f32], live: bool) -> io::Result<()> {
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
+        if !samples
+            .len()
+            .is_multiple_of(usize::from(self.format.channels))
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.write_frames(samples, live)
+            .inspect_err(|e| self.failed = Some(e.kind()))
+    }
+
+    fn write_frames(&mut self, mut samples: &[f32], live: bool) -> io::Result<()> {
+        let channels = usize::from(self.format.channels);
         while !samples.is_empty() {
             if self.part.frames == self.part_frames {
                 self.part.checkpoint(self.format)?;
@@ -194,18 +267,26 @@ impl WavWriter {
                 .len()
                 .min((self.part_frames - self.part.frames) as usize * channels);
             pcm24(&samples[..count], &mut self.pcm);
-            self.part.file.write_all(&self.pcm)?;
+            self.part.write_bytes(&self.pcm)?;
             self.watch.observe(self.format, &samples[..count]);
             let frames = (count / channels) as u64;
             self.part.frames += frames;
             self.total += frames;
-            if self.part.frames - self.part.saved >= u64::from(self.format.rate) {
+            if live && self.part.frames - self.part.saved >= u64::from(self.format.rate) {
                 self.part.checkpoint(self.format)?;
             }
             samples = &samples[count..];
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TakeMeta {
+    pub input_channels: u16,
+    pub route: Option<crate::ChannelRoute>,
+    pub preroll: crate::PreRoll,
+    pub preroll_frames: u64,
 }
 
 pub(crate) struct Take {
@@ -215,15 +296,30 @@ pub(crate) struct Take {
 }
 
 impl Take {
+    #[cfg(test)]
     pub fn create(parent: &Path, format: Format, tone: bool) -> io::Result<Self> {
+        Self::create_with_meta(parent, format, tone, TakeMeta::default())
+    }
+
+    pub(crate) fn create_with_meta(
+        parent: &Path,
+        format: Format,
+        tone: bool,
+        meta: TakeMeta,
+    ) -> io::Result<Self> {
         if !format.valid() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let dir = take_directory(parent, tone)?;
-        Self::with_log(&dir, format, tone)
+        Self::with_log_meta(&dir, format, tone, meta)
     }
 
-    pub(crate) fn with_log(dir: &Path, format: Format, tone: bool) -> io::Result<Self> {
+    pub(crate) fn with_log_meta(
+        dir: &Path,
+        format: Format,
+        tone: bool,
+        meta: TakeMeta,
+    ) -> io::Result<Self> {
         let log = new_file(&dir.join("Cues.jsonl"))?;
 
         let mut take = Self {
@@ -231,10 +327,26 @@ impl Take {
             log: Some(log),
             log_error: false,
         };
-        take.event(
-            json!({"event":"start", "rate":format.rate, "channels":format.channels,
-            "bits":24, "test_tone":tone, "part_frames":take.wav.part_frames}),
-        )?;
+        let mut start = json!({
+            "event": "start",
+            "rate": format.rate,
+            "channels": format.channels,
+            "bits": 24,
+            "test_tone": tone,
+            "part_frames": take.wav.part_frames,
+        });
+        if let Some(route) = meta.route
+            && meta.input_channels > 0
+        {
+            start["input_channels"] = meta.input_channels.into();
+            start["route"] = route.channels_vec().into();
+        }
+        if meta.preroll.enabled() {
+            start["preroll_seconds"] = meta.preroll.seconds().into();
+            start["preroll_frames"] = meta.preroll_frames.into();
+            start["preroll_ms"] = (meta.preroll_frames * 1000 / u64::from(format.rate)).into();
+        }
+        take.event(start)?;
         Ok(take)
     }
 
@@ -337,3 +449,108 @@ pub fn recover(source: &Path, destination: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+    use crate::{ChannelRoute, PreRoll};
+
+    #[test]
+    fn private_preview_defers_checkpoint_until_finish_but_live_wav_does_not() {
+        let format = Format {
+            rate: 8000,
+            channels: 2,
+        };
+        let audio = vec![0.25; 16000];
+        for preview in [true, false] {
+            let dir = unique_dir(
+                &std::env::temp_dir(),
+                format!("studio-preview-sync-{}-{preview}", std::process::id()),
+            )
+            .unwrap();
+            let mut writer = WavWriter::new(&dir, format).unwrap();
+            for second in 1..=3 {
+                if preview {
+                    writer.write_preview(&audio).unwrap();
+                } else {
+                    writer.write(&audio).unwrap();
+                }
+                assert_eq!(writer.part.saved, if preview { 0 } else { second * 8000 });
+            }
+            writer.finish().unwrap();
+            assert_eq!(writer.part.saved, 24000);
+            drop(writer);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn start_event_records_routing_and_preroll_metadata_without_changing_event_shape() {
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+        };
+        let meta = TakeMeta {
+            input_channels: 16,
+            route: Some(ChannelRoute::pair(9, 10).unwrap()),
+            preroll: PreRoll::Seconds30,
+            preroll_frames: 720_000,
+        };
+        let mut take = Take::create_with_meta(&std::env::temp_dir(), format, true, meta).unwrap();
+        let dir = take.wav.dir.clone();
+        take.wav.write(&[0.25, -0.25, 0.5, -0.5]).unwrap();
+        take.cue("Intro", "Stage", Some(150)).unwrap();
+        take.finish(false).unwrap();
+
+        let entries: Vec<Value> = fs::read_to_string(dir.join("Cues.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["event"], "start");
+        assert_eq!(entries[0]["input_channels"], 16);
+        assert_eq!(entries[0]["route"], json!([9, 10]));
+        assert_eq!(entries[0]["preroll_seconds"], 30);
+        assert_eq!(entries[0]["preroll_frames"], 720_000);
+        assert_eq!(entries[0]["preroll_ms"], 15_000);
+        assert_eq!(entries[1]["event"], "cue");
+        assert_eq!(entries[2]["event"], "stop");
+    }
+
+    #[test]
+    fn start_event_omits_preroll_fields_when_preroll_is_off() {
+        let format = Format {
+            rate: 48000,
+            channels: 1,
+        };
+        let meta = TakeMeta {
+            input_channels: 8,
+            route: Some(ChannelRoute::mono(4).unwrap()),
+            preroll: PreRoll::Off,
+            preroll_frames: 0,
+        };
+        let mut take = Take::create_with_meta(&std::env::temp_dir(), format, true, meta).unwrap();
+        let dir = take.wav.dir.clone();
+        take.wav.write(&[0.25]).unwrap();
+        take.finish(false).unwrap();
+
+        let first: Value = serde_json::from_str(
+            fs::read_to_string(dir.join("Cues.jsonl"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(first["input_channels"], 8);
+        assert_eq!(first["route"], json!([4]));
+        assert!(first.get("preroll_seconds").is_none());
+        assert!(first.get("preroll_frames").is_none());
+        assert!(first.get("preroll_ms").is_none());
+    }
+}

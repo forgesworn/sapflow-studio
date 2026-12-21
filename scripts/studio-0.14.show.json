@@ -1,0 +1,62 @@
+{
+  "format": "sapflow-show/1",
+  "title": "Riverside Sessions",
+  "scenes": [
+    {
+      "name": "Holding",
+      "layers": [
+        {
+          "name": "Background",
+          "kind": "Colour",
+          "visible": true
+        }
+      ]
+    },
+    {
+      "name": "Main stage",
+      "layers": [
+        {
+          "name": "Missing camera",
+          "kind": "Missing",
+          "visible": true
+        },
+        {
+          "name": "Effect",
+          "kind": "Other",
+          "visible": true
+        },
+        {
+          "name": "Titles",
+          "kind": "Browser",
+          "visible": false
+        },
+        {
+          "name": "Wide camera",
+          "kind": "Camera",
+          "visible": true
+        }
+      ]
+    },
+    {
+      "name": "Interview",
+      "layers": [
+        {
+          "name": "Titles",
+          "kind": "Browser",
+          "visible": true
+        },
+        {
+          "name": "Wide camera",
+          "kind": "Camera",
+          "visible": true
+        }
+      ]
+    },
+    {
+      "name": "Encore",
+      "layers": []
+    }
+  ],
+  "programme": 2,
+  "preview": 3
+}

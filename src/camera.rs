@@ -2,17 +2,54 @@
 //! cards, the independent WAV recorder and the OBS control connection.
 use super::*;
 use studio_video::{Device, Input, MasterStatus, PREVIEW_BYTES, PREVIEW_SIZE, Session, Status};
+mod cards;
+mod connections;
+mod continuity;
 mod gig;
+mod mix;
 mod output;
+#[cfg(target_os = "macos")]
+#[path = "remote.rs"]
+mod remote;
 mod soundcheck;
+#[cfg(target_os = "macos")]
+mod sources;
+#[cfg(target_os = "macos")]
+mod titles;
+mod venue;
 use output::ServerForm;
 use studio_video::{LocalServer, Stream, StreamStatus};
+pub use venue::Mode;
 
 pub const VIDEO_LABEL: &str = "Video & stream…";
 pub const VIDEO_HINT: &str =
     "Record video or rehearse a stream with Sapflow. Finish any WAV first.";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Discard {
+    Leave,
+    ChangeInputs,
+}
+
+// A queued change can begin retaining audio before the next repaint.
+fn custom_programme(status: studio_audio::programme::Status) -> bool {
+    status.pending
+        || status.preroll_frames > 0
+        || status
+            .mix
+            .is_some_and(|mix| studio_audio::programme::Mix::new(status.input_channels) != Ok(mix))
+}
+
 pub struct Camera {
+    #[cfg(target_os = "macos")]
+    remote: remote::Remote,
+    #[cfg(target_os = "macos")]
+    titles: titles::Titles,
+    mode: Mode,
+    cards: cards::Cards,
+    incidents: continuity::Incidents,
+    venue_note: Option<&'static str>,
+    offer_check: bool,
     cameras: Vec<Device>,
     mics: Vec<Device>,
     video: Option<usize>,
@@ -21,6 +58,7 @@ pub struct Camera {
     backup: backup::Backup,
     status: Status,
     health: soundcheck::Monitor,
+    audio_mix: mix::Panel,
     frame: Option<TextureHandle>,
     pixels: Vec<u8>,
     cue: String,
@@ -29,6 +67,7 @@ pub struct Camera {
     recovered_ms: Option<u64>,
     message: Option<&'static str>,
     confirm: bool,
+    discard: Option<Discard>,
     gig: Option<gig::Gig>,
     server: Option<ServerForm>,
     destination: Option<String>,
@@ -39,9 +78,19 @@ pub struct Camera {
     #[cfg(target_os = "macos")]
     playback_note: Option<(&'static str, Color32)>,
     last_image: Instant,
+    demo_setup: bool,
+    demo_mix: bool,
+    demo_long: bool,
 }
 
 impl Camera {
+    pub fn for_mode(mode: Mode) -> Self {
+        Self {
+            mode,
+            ..Self::new(false)
+        }
+    }
+
     pub fn new(demo: bool) -> Self {
         let (mics, cameras): (Vec<_>, Vec<_>) = if demo {
             (vec![], vec![])
@@ -49,6 +98,15 @@ impl Camera {
             studio_video::devices().into_iter().partition(|d| d.audio)
         };
         let mut desk = Self {
+            #[cfg(target_os = "macos")]
+            remote: Default::default(),
+            #[cfg(target_os = "macos")]
+            titles: Default::default(),
+            mode: Mode::Camera,
+            cards: Default::default(),
+            incidents: Default::default(),
+            venue_note: None,
+            offer_check: false,
             video: (!cameras.is_empty()).then_some(0),
             cameras,
             mics,
@@ -57,6 +115,7 @@ impl Camera {
             backup: Default::default(),
             status: Status::default(),
             health: soundcheck::Monitor::default(),
+            audio_mix: Default::default(),
             frame: None,
             pixels: vec![0; PREVIEW_BYTES],
             cue: String::new(),
@@ -65,6 +124,7 @@ impl Camera {
             recovered_ms: None,
             message: None,
             confirm: false,
+            discard: None,
             gig: None,
             server: None,
             destination: None,
@@ -75,9 +135,17 @@ impl Camera {
             #[cfg(target_os = "macos")]
             playback_note: None,
             last_image: Instant::now(),
+            demo_setup: demo && std::env::var_os("STUDIO_DEMO_SETUP").is_some(),
+            demo_mix: demo && std::env::var_os("STUDIO_DEMO_MIX").is_some(),
+            demo_long: demo && std::env::var_os("STUDIO_DEMO_LONG").is_some(),
         };
-        if demo {
+        if desk.demo_setup {
+            desk.mode = Mode::Broadcast;
+        } else if demo {
             desk.start();
+            if std::env::var_os("STUDIO_DEMO_CARDS").is_some() {
+                desk.cards.demo();
+            }
             if std::env::var_os("STUDIO_DEMO_GIG").is_some() {
                 desk.gig = Some(gig::Gig::default());
             } else if std::env::var_os("STUDIO_DEMO_OUTPUT").is_some() {
@@ -98,26 +166,49 @@ impl Camera {
         self.message = None;
         self.recovered_ms = None;
         match Session::open(source) {
-            Ok(s) => self.session = Some(s),
+            Ok(s) => {
+                self.session = Some(s);
+                self.offer_check = self.mode != Mode::Camera;
+            }
             Err(e) => self.message = Some(e),
         }
     }
 
     fn reset(&mut self) {
+        self.discard = None;
         self.backup = Default::default();
         self.health.next(self.status, self.session.as_ref());
+        if self.session.as_ref().is_some_and(|s| {
+            let status = s.mix_status();
+            status.mix.is_some_and(|mix| {
+                mix.route
+                    != studio_audio::ChannelRoute::default_for(status.input_channels)
+                        .unwrap_or(mix.route)
+                    || mix.tracks.active()
+            })
+        }) {
+            // A new preview starts on the first input pair. Never carry
+            // rehearsal credit across an explicit programme change.
+            self.health.rehearsal = None;
+        }
+        self.cards.finish();
+        self.audio_mix = Default::default();
         self.session = None;
         self.status = Status::default();
         self.frame = None;
         self.pixels.fill(0);
         self.cue.clear();
         self.marks.clear();
+        self.incidents = Default::default();
         #[cfg(target_os = "macos")]
         {
+            self.remote = Default::default();
+            self.titles = Default::default();
             self.playback = None;
             self.playback_note = None;
         }
         self.gig = None;
+        self.offer_check = false;
         self.server = None;
         self.destination = None;
         self.viewer = None;
@@ -218,6 +309,8 @@ impl Camera {
             }
         }
         if self.status.finished() {
+            self.cards.finish();
+            self.audio_mix = Default::default();
             self.frame = None;
             self.pixels.fill(0);
             self.confirm = false;
@@ -244,11 +337,12 @@ impl Camera {
     }
 
     pub fn demo_ready(&self) -> bool {
-        self.video.is_none()
-            && self.status.preview >= 6
-            && self.status.soundcheck.frames >= 16000
-            && self.frame.is_some()
-            && !self.has_take()
+        self.demo_setup
+            || self.video.is_none()
+                && self.status.preview >= 6
+                && self.status.soundcheck.frames >= 16000
+                && self.frame.is_some()
+                && !self.has_take()
     }
 
     fn has_take(&self) -> bool {
@@ -266,11 +360,53 @@ impl Camera {
             && !self.stopping()
     }
 
+    // The native switch can be preparing before the holding picture is
+    // visible. Check both stages, including after returning from a picker.
+    fn camera_ready(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(session) = self.session.as_mut() {
+            let state = session.camera_switch();
+            let changed = !matches!(
+                state,
+                studio_video::CameraSwitch::Idle | studio_video::CameraSwitch::Stayed { .. }
+            );
+            return self.switch_ready(
+                self.status.camera_switching(),
+                state.is_switching(),
+                changed || self.status.camera_absent(),
+            );
+        }
+        true
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn switch_ready(&mut self, holding_switch: bool, pending: bool, changed: bool) -> bool {
+        if holding_switch || pending || changed {
+            self.health.rehearsal = None;
+        }
+        !holding_switch && !pending
+    }
+
     fn source_name(&self) -> &str {
+        #[cfg(target_os = "macos")]
+        if !self.status.finished() {
+            if self.status.camera_switching() {
+                return "Holding picture · switching camera";
+            }
+            if self.status.camera_absent() {
+                return "Holding picture · camera unavailable";
+            }
+        }
+        if self.demo_long {
+            return "Test pattern · stage left · wide camera · unobstructed audience return · festival control";
+        }
         self.video
             .map_or("Test pattern", |idx| self.cameras[idx].name.as_str())
     }
     fn audio_name(&self) -> &str {
+        if self.demo_long {
+            return "Test tone · front of house · main stereo matrix · USB audio interface · channels 31 and 32";
+        }
         if self.video.is_none() {
             "Test tone"
         } else {
@@ -305,7 +441,8 @@ impl Camera {
             return;
         }
         let before = (self.video, self.sound);
-        ui.heading("Camera setup");
+        ui.heading(format!("{} setup", self.mode.name()));
+        self.venue_controls(ui);
         ui.add_space(12.);
         ui.strong("Picture");
         ComboBox::from_id_salt("video")
@@ -317,7 +454,10 @@ impl Camera {
                     ui.selectable_value(&mut self.video, Some(i), &d.name);
                 }
                 ui.selectable_value(&mut self.video, None, "Test pattern");
-            });
+            })
+            .response
+            .spoken("Picture input")
+            .on_hover_text(self.source_name());
         ui.add_space(7.);
         ui.strong("Sound");
         if self.video.is_some() {
@@ -330,7 +470,10 @@ impl Camera {
                     for (i, d) in self.mics.iter().enumerate() {
                         ui.selectable_value(&mut self.sound, Some(i), &d.name);
                     }
-                });
+                })
+                .response
+                .spoken("Sound input")
+                .on_hover_text(self.audio_name());
             ui.label(RichText::new("Preview opens only the selected devices. No file is saved until you start recording.").color(DIM));
         } else {
             ui.label("Test tone");
@@ -345,11 +488,15 @@ impl Camera {
         if before != (self.video, self.sound) {
             self.health.rehearsal = None;
         }
-        if primary(ui, "Start preview", true).clicked() {
+        let needs_mixer = self.mode == Mode::Gig && self.video.is_some() && self.sound.is_none();
+        if needs_mixer {
+            ui.colored_label(GOLD, "Select your mixer for Gig mode.");
+        }
+        if primary(ui, "Start preview", !needs_mixer).clicked() {
             self.start();
         }
         if ui.button("Refresh inputs").clicked() {
-            *self = Self::new(false);
+            self.refresh_inputs();
         }
         ui.add_space(8.);
         ui.separator();
@@ -388,12 +535,19 @@ impl Camera {
     }
 
     fn start_take(&mut self, parent: &std::path::Path, stream: Option<Stream>) {
+        if !self.camera_ready() {
+            self.message = Some("Wait for the camera switch to finish before recording.");
+            return;
+        }
         self.message = self
             .session
             .as_mut()
             .unwrap()
             .record_take(parent, stream, self.backup.folder.as_ref())
             .err();
+        if self.message.is_none() {
+            self.audio_mix.lock_for_take();
+        }
     }
 
     fn meters(&self, ui: &mut Ui) {
@@ -458,17 +612,22 @@ impl Camera {
     fn viewer_sound(&self, ui: &mut Ui) {
         if let Some(listener) = &self.listener {
             use studio_video::ListenState::*;
-            let (colour, text) = match listener.state() {
-                Checking => (DIM, "Checking audience sound…"),
-                Unavailable => (GOLD, "Viewer audio unavailable"),
-                Stalled => (GOLD, "No fresh viewer audio"),
-                Quiet => (GOLD, "Viewer · both channels quiet"),
-                LeftQuiet => (GOLD, "Viewer · left channel quiet"),
-                RightQuiet => (GOLD, "Viewer · right channel quiet"),
-                Stereo => (TEAL, "Viewer · sound on L and R"),
+            let source = if listener.is_public_programme() {
+                "Public programme"
+            } else {
+                "Source return"
             };
-            ui.colored_label(colour, text).on_hover_text(
-                "Samples the viewer playlist on this laptop. Check the mix on headphones.",
+            let (colour, text) = match listener.state() {
+                Checking => (DIM, "checking…"),
+                Unavailable => (GOLD, "unavailable"),
+                Stalled => (GOLD, "no fresh audio"),
+                Quiet => (GOLD, "both quiet"),
+                LeftQuiet => (GOLD, "left quiet"),
+                RightQuiet => (GOLD, "right quiet"),
+                Stereo => (TEAL, "sound on L and R"),
+            };
+            ui.colored_label(colour, format!("{source} · {text}")).on_hover_text(
+                "Samples the selected playlist here. This cannot confirm uninterrupted playback on other devices.",
             );
         }
     }
@@ -481,6 +640,43 @@ impl Camera {
             return;
         };
         ui.add_space(3.);
+        let delivery = session.stream_delivery();
+        let missing = delivery.expired.saturating_add(delivery.outside_tail);
+        if missing > 0 {
+            ui.colored_label(
+                GOLD,
+                format!(
+                    "Primary audio gap · {} encoded frames per channel",
+                    missing.saturating_mul(1024)
+                ),
+            );
+        }
+        if delivery.unverified > 0 {
+            ui.colored_label(
+                GOLD,
+                format!("Unverified audio handovers · {}", delivery.unverified),
+            );
+        }
+        if delivery.report_failed {
+            ui.colored_label(GOLD, "Could not save the stream check.");
+        }
+        if let Some(extra) = session.secondary_status() {
+            let (colour, label) = match extra {
+                StreamStatus::Starting => (DIM, "SRT audio · connecting"),
+                StreamStatus::AudioOnly => (TEAL, "SRT audio · receiver acknowledged"),
+                StreamStatus::Failed(msg) => (GOLD, msg),
+                StreamStatus::Stopping => (DIM, "SRT audio · stopping"),
+                _ => (DIM, "SRT audio · stopped"),
+            };
+            ui.colored_label(colour, label);
+            if status.finished()
+                && !extra.finished()
+                && !self.stopping()
+                && ui.button("Stop SRT audio").clicked()
+            {
+                session.stop_sending();
+            }
+        }
         match status {
             StreamStatus::Starting => {
                 ui.colored_label(DIM, "Starting stream…");
@@ -502,7 +698,7 @@ impl Camera {
                     format!("Reconnecting {kind} · try {attempt} of {limit}"),
                 );
                 self.viewer_sound(ui);
-                if self.health.wav_running() {
+                if self.main_running() {
                     ui.label("Local WAV recording continues.");
                 }
                 if !self.stopping() && ui.button("Stop sending only").clicked() {
@@ -519,7 +715,13 @@ impl Camera {
                 self.viewer_sound(ui);
                 if status == StreamStatus::AudioOnly {
                     ui.colored_label(GOLD, "Audio only · 320 kb/s target");
-                    if !self.stopping()
+                    let wait = session.restore_wait();
+                    if !wait.is_zero() {
+                        ui.label(format!(
+                            "Restore in {} s · protecting recording",
+                            wait.as_secs_f32().ceil() as u64
+                        ));
+                    } else if !self.stopping()
                         && ui
                             .button("Restore video")
                             .on_hover_text("Reconnect with a picture. Sound may pause briefly.")
@@ -608,14 +810,7 @@ impl Camera {
             }
             StreamStatus::Failed(reason) => {
                 ui.colored_label(GOLD, reason);
-                if self.can_mark()
-                    && self.status.error().is_none()
-                    && self
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.master_status() == Some(MasterStatus::Writing))
-                    && self.health.wav_running()
-                {
+                if self.can_mark() && self.status.error().is_none() && self.main_running() {
                     ui.label("Local WAV recording continues.");
                 }
             }
@@ -630,15 +825,20 @@ impl Camera {
         let finished = status.finished();
         let take = self.has_take();
         let stale = self.last_image.elapsed() > Duration::from_secs(1);
-        let failed_wav = matches!(
-            self.session.as_ref().and_then(Session::master_status),
-            Some(MasterStatus::Failed(_))
-        );
+        #[cfg(target_os = "macos")]
+        if let Some(warning) = status.camera_notice() {
+            ui.colored_label(GOLD, warning);
+        }
+        let failed_wav = self.main_failed();
         let copy = self.session.as_ref().and_then(Session::backup);
         let failed_backup = copy
             .as_ref()
             .is_some_and(|b| b.failed() || finished && !b.saved());
-        let label = if finished && (failed_wav || failed_backup || status.movie_error().is_some()) {
+        let check_audio =
+            self.audio_review().is_some() || copy.as_ref().is_some_and(|b| b.check_timing);
+        let label = if finished
+            && (failed_wav || failed_backup || check_audio || status.movie_error().is_some())
+        {
             "CHECK FILES"
         } else if finished && (status.error().is_some() || status.frames == 0) {
             "INTERRUPTED"
@@ -672,6 +872,7 @@ impl Camera {
                 ui,
                 label,
                 if failed_wav
+                    || check_audio
                     || failed_backup
                     || status.movie_error().is_some()
                     || status.error().is_some()
@@ -702,9 +903,15 @@ impl Camera {
         .on_hover_text(self.audio_name());
         if !finished && status.has_audio() && status.preview > 0 {
             self.meters(ui);
+            #[cfg(target_os = "macos")]
+            self.switcher(ui);
         }
         if finished && status.has_audio() {
             self.held_peaks(ui);
+        }
+        if status.has_audio() && status.preview > 0 {
+            self.audio_mix
+                .summary(ui, self.session.as_ref().unwrap(), finished);
         }
         if let Some(master) = self.session.as_ref().and_then(Session::master_status) {
             match master {
@@ -719,7 +926,9 @@ impl Camera {
                     if let Some(b) = &copy
                         && !failed_backup
                     {
-                        let detail = if b.saved() {
+                        let detail = if b.check_timing && b.saved() {
+                            "Main WAV incomplete. Check backup timing before use."
+                        } else if b.saved() {
                             "Main WAV incomplete. Backup saved."
                         } else {
                             "Main WAV incomplete. Watch the backup indicator."
@@ -748,6 +957,12 @@ impl Camera {
                 };
                 ui.colored_label(GOLD, detail);
             }
+            if finished && b.saved() && b.check_timing {
+                ui.colored_label(
+                    GOLD,
+                    "Backup WAV saved. Check its timing report and listen through the take.",
+                );
+            }
             if finished
                 && ui
                     .button("Copy backup folder path")
@@ -761,7 +976,7 @@ impl Camera {
         {
             if !finished && let Some(e) = status.video_error {
                 ui.colored_label(GOLD, e);
-                if self.health.wav_running() {
+                if self.main_running() {
                     ui.strong("WAV recording continues");
                 }
             }
@@ -774,6 +989,23 @@ impl Camera {
             }
         }
         ui.separator();
+        if take
+            && status.has_audio()
+            && let Some(session) = self.session.as_ref()
+        {
+            let measurement = session.measurements();
+            if measurement.true_peak_dbtp.is_some() {
+                let colour = if measurement.mono_warning
+                    || measurement.true_peak_dbtp.is_some_and(|v| v >= 0.)
+                {
+                    GOLD
+                } else {
+                    DIM
+                };
+                ui.colored_label(colour, audio::loudness(measurement))
+                   .on_hover_text("WAV estimates · momentary, short-term, integrated loudness and maximum true peak");
+            }
+        }
         self.stream_info(ui);
         if self.session.as_ref().is_some_and(Session::cue_error) {
             ui.colored_label(
@@ -809,15 +1041,12 @@ impl Camera {
                 self.reset();
                 return;
             }
-        } else if take {
-            if ui
-                .add_enabled(!self.stopping(), Button::new("Stop recording…"))
-                .clicked()
-            {
-                self.confirm = true;
-            }
-        } else {
-            let ready = self.frame.is_some() && !stale;
+        } else if !take {
+            let audio = self.session.as_ref().unwrap().mix_status();
+            let ready = self.camera_ready()
+                && self.frame.is_some()
+                && !stale
+                && soundcheck::programme_ready(status.has_audio(), audio);
             #[cfg(target_os = "macos")]
             let (record, issue) = ("Record MP4…", None::<&str>);
             #[cfg(not(target_os = "macos"))]
@@ -829,7 +1058,6 @@ impl Camera {
             }
             #[cfg(not(target_os = "macos"))]
             ui.colored_label(DIM, "Motion JPEG files can be large.");
-            ui.add_space(9.);
             if let Some(reason) = issue {
                 ui.colored_label(GOLD, reason);
             }
@@ -840,21 +1068,20 @@ impl Camera {
             {
                 self.choose_folder(true);
             }
-            ui.colored_label(
-                DIM,
-                "Private on this computer. Save both copies for comparison.",
-            );
-            ui.add_space(5.);
+            ui.colored_label(DIM, "Private · saves both copies here.");
             if ui
                 .add_enabled(can_stream, Button::new("Stream to server…"))
                 .clicked()
             {
                 self.server = Some(ServerForm::default());
             }
-            ui.add_space(6.);
             ui.separator();
             if ui.button("Change inputs").clicked() {
-                self.reset();
+                if self.protected_mix() {
+                    self.discard = Some(Discard::ChangeInputs);
+                } else {
+                    self.reset();
+                }
                 return;
             }
         }
@@ -878,21 +1105,12 @@ impl Camera {
             ui.separator();
             ui.strong("Take cues");
             if self.can_mark() {
-                let mut submit = false;
-                ui.horizontal(|ui| {
-                    let entry = ui.add(
-                        TextEdit::singleline(&mut self.cue)
-                            .desired_width(ui.available_width() - 88.)
-                            .hint_text("Act or cue name")
-                            .char_limit(128),
-                    );
-                    submit = entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.button("Mark   M").clicked() {
-                        submit = true;
+                #[cfg(target_os = "macos")]
+                {
+                    if !self.cards.on_card() {
+                        self.titles.controls(ui, self.session.as_ref().unwrap());
                     }
-                });
-                if submit {
-                    self.mark();
+                    self.remote.controls(ui);
                 }
                 if self.marks.is_empty() {
                     ui.label(RichText::new("Press M to mark the current take time.").color(DIM));
@@ -909,14 +1127,75 @@ impl Camera {
         }
     }
 
-    // True returns to the rehearsal desk. Never discard a writing session.
-    pub fn update(&mut self, ctx: &Context) -> bool {
-        self.refresh(ctx);
-        if self.busy() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.confirm = self.has_take() && !self.stopping();
+    fn take_actions(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.add_enabled_ui(self.can_mark(), |ui| {
+            ui.horizontal(|ui| {
+                let entry = ui
+                    .add(
+                        TextEdit::singleline(&mut self.cue)
+                            .desired_width(ui.available_width() - 88.)
+                            .hint_text("Act or cue name")
+                            .char_limit(128),
+                    )
+                    .spoken("Act or cue name");
+                let submit = ui.is_enabled()
+                    && entry.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.button("Mark   M").clicked() || submit {
+                    self.mark();
+                }
+            });
+        });
+        if ui
+            .add_enabled(!self.stopping(), Button::new("Stop recording…"))
+            .clicked()
+        {
+            self.confirm = true;
         }
-        if !self.confirm
+    }
+
+    fn protected_mix(&self) -> bool {
+        !self.has_take()
+            && !self.status.finished()
+            && (self.audio_mix.open() || custom_programme(self.programme()))
+    }
+
+    pub fn has_preview_work(&self) -> bool {
+        self.protected_mix() || self.cards.has_work()
+    }
+
+    #[cfg(test)]
+    fn update(&mut self, ctx: &Context) -> bool {
+        self.show(ctx, false)
+    }
+
+    // True returns to the rehearsal desk. Never discard a writing session.
+    pub fn show(&mut self, ctx: &Context, covered: bool) -> bool {
+        let close = ctx.input(|i| i.viewport().close_requested());
+        // A worker can finish during refresh, after the outer window has
+        // deferred this close to us. Never let that event bypass both guards.
+        let busy_close = close && self.busy();
+        if busy_close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        self.refresh(ctx);
+        if self.demo_mix
+            && let Some(mix) = self.session.as_ref().and_then(|s| s.mix_status().mix)
+        {
+            self.audio_mix.demo(mix);
+            self.demo_mix = false;
+        }
+        let camera_ready = self.camera_ready();
+        self.note_incidents();
+        if busy_close {
+            self.confirm = self.busy() && self.has_take() && !self.stopping();
+        }
+        #[cfg(target_os = "macos")]
+        self.poll_remote();
+        let blocked = covered || close || self.confirm || self.discard.is_some();
+        if !blocked
+            && !self.cards.open
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| {
                 i.key_pressed(Key::M)
@@ -944,10 +1223,13 @@ impl Camera {
             .exact_height(56.)
             .frame(band)
             .show(ctx, |ui| {
+                if blocked {
+                    ui.disable();
+                }
                 ui.horizontal_centered(|ui| {
                     logo(ui);
                     ui.label(RichText::new("Sapflow Studio").size(20.).strong());
-                    tag(ui, "CAMERA", BLUE);
+                    tag(ui, &self.mode.name().to_uppercase(), BLUE);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         leave = ui
                             .add_enabled(!self.busy(), Button::new("Back to desk"))
@@ -956,11 +1238,15 @@ impl Camera {
                             && !self.has_take()
                             && !self.status.finished()
                             && ui
-                                .add_enabled(self.frame.is_some(), Button::new("Gig check…"))
+                                .add_enabled(
+                                    camera_ready && self.frame.is_some(),
+                                    Button::new("Gig check…"),
+                                )
                                 .clicked()
                         {
                             self.gig = Some(gig::Gig::default());
                         }
+                        self.cards_header(ui);
                     });
                 });
             });
@@ -968,6 +1254,9 @@ impl Camera {
             .exact_height(35.)
             .frame(band)
             .show(ctx, |ui| {
+                if blocked {
+                    ui.disable();
+                }
                 ui.horizontal_centered(|ui| {
                     if let Some(e) = self.message.filter(|_| !self.has_take()) {
                         ui.colored_label(GOLD, e);
@@ -986,9 +1275,9 @@ impl Camera {
                             let ms = self.health.wav_ms(format);
                             let stalled = self.health.stalled() && !self.stopping();
                             if !self.status.finished()
-                                && !stalled
                                 && let Some(s) = &self.session
-                                && s.master_status() == Some(MasterStatus::Writing)
+                                && (s.drive().overflow
+                                    || !stalled && s.master_status() == Some(MasterStatus::Writing))
                                 && alerts::drive(ui, s.drive())
                             {
                                 return;
@@ -1054,19 +1343,46 @@ impl Camera {
             .resizable(false)
             .frame(Frame::NONE.fill(PANEL).inner_margin(15))
             .show(ctx, |ui| {
+                if blocked {
+                    ui.disable();
+                }
+                if ui.ctx().content_rect().height() < 640. {
+                    ui.spacing_mut().item_spacing.y = 4.;
+                }
+                // Opening a title or adding a warning must never push Stop
+                // or the current cue field below the scrollable panel.
+                let live = self.has_take() && !self.status.finished();
+                let mut height = ui.available_height();
+                if live {
+                    ui.spacing_mut().scroll = style::ScrollStyle {
+                        foreground_color: true,
+                        ..style::ScrollStyle::solid()
+                    };
+                    let spacing = ui.spacing();
+                    height -= 2. * spacing.interact_size.y + 3. * spacing.item_spacing.y + 6.;
+                }
                 ScrollArea::vertical()
                     .id_salt("camera-controls")
+                    .max_height(height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.controls(ui));
+                if live {
+                    self.take_actions(ui);
+                }
             });
         CentralPanel::default()
             .frame(Frame::NONE.fill(INK).inner_margin(15))
             .show(ctx, |ui| {
                 let mut area = ui.available_rect_before_wrap();
                 if self.session.is_some() && (self.status.preview > 0 || self.has_take()) {
-                    let top = area.bottom() - 96.;
+                    let top = area.bottom() - if self.has_take() { 148. } else { 118. };
                     let panel = Rect::from_min_max(pos2(area.left(), top), area.right_bottom());
-                    ui.scope_builder(UiBuilder::new().max_rect(panel), |ui| self.check_panel(ui));
+                    ui.scope_builder(UiBuilder::new().max_rect(panel), |ui| {
+                        if blocked {
+                            ui.disable();
+                        }
+                        self.check_panel(ui);
+                    });
                     area.max.y = top - 10.;
                 }
                 let width = area.width().min(area.height() * 16. / 9.);
@@ -1083,14 +1399,28 @@ impl Camera {
                     "Check the selected inputs"
                 } else if checking {
                     "Checking stream copy…"
+                } else if self.status.finished() && self.audio_review().is_some() {
+                    "Check take audio"
                 } else if self.status.finished() {
                     "Take finished"
                 } else if self.session.is_some() {
                     "Opening preview…"
                 } else {
-                    "Select your inputs and start preview"
+                    self.mode.guidance()
                 };
                 picture(ui, self.frame.as_ref(), label, DIM, screen);
+                if self.cards.on_card() {
+                    let pos = screen.left_top() + vec2(9., 9.);
+                    ui.painter()
+                        .rect_filled(Rect::from_min_size(pos, vec2(158., 24.)), 3., INK);
+                    ui.painter().text(
+                        pos + vec2(8., 12.),
+                        Align2::LEFT_CENTER,
+                        "CAMERA PREVIEW",
+                        FontId::monospace(14.),
+                        GOLD,
+                    );
+                }
                 if self.status.finished() && self.frame.is_some() {
                     ui.painter().text(
                         screen.left_top() - vec2(0., 7.),
@@ -1103,20 +1433,81 @@ impl Camera {
                 ui.painter()
                     .rect_stroke(screen, 4, Stroke::new(1., EDGE), StrokeKind::Inside);
             });
-        if self.gig.is_some() {
-            self.gig_dialog(ctx);
-        } else {
-            self.server_dialog(ctx);
+        // An outer exit confirmation owns Escape and all backdrop clicks.
+        // Keep the underlying draft and its transient credentials intact.
+        if covered || (close && !self.confirm) {
+            return false;
         }
-        if self.confirm {
+        if leave && self.has_preview_work() {
+            self.discard = Some(Discard::Leave);
+        }
+        if let Some(action) = self.discard {
+            if self.busy() {
+                self.discard = None;
+                return false;
+            }
+            let mut accept = false;
+            let mut cancel = false;
+            let modal = Modal::new(Id::new("discard-preview")).show(ctx, |ui| {
+                ui.set_width(360.);
+                if action == Discard::Leave {
+                    ui.heading("Return to the desk?");
+                    ui.label("Any preview mix changes, private pre-roll and local programme cards will be lost.");
+                } else {
+                    ui.heading("Change inputs?");
+                    ui.label("This resets the programme mix and discards private pre-roll. Programme cards stay on this desk.");
+                }
+                ui.horizontal(|ui| {
+                    cancel = primary(ui, "Keep preview", true).clicked();
+                    accept = ui.button(if action == Discard::Leave { "Discard and return" } else { "Discard and change" }).clicked();
+                });
+            });
+            if accept || cancel || modal.should_close() {
+                self.discard = None;
+            }
+            if accept && action == Discard::ChangeInputs {
+                self.reset();
+            }
+            return accept && action == Discard::Leave;
+        }
+        if self.offer_check
+            && !self.cards.open
+            && !self.audio_mix.open()
+            && self.session.is_some()
+            && self.frame.is_some()
+            && !self.has_take()
+            && !self.status.finished()
+            && self.gig.is_none()
+            && self.server.is_none()
+            && (!self.status.has_audio() || self.status.soundcheck.frames >= 48000)
+        {
+            self.offer_check = false;
+            match self.mode {
+                Mode::Gig => self.gig = Some(gig::Gig::default()),
+                Mode::Broadcast => self.server = Some(ServerForm::default()),
+                Mode::Camera => (),
+            }
+        }
+        if !self.confirm {
+            if self.cards.open {
+                self.cards_dialog(ctx);
+            } else if self.audio_mix.open() {
+                self.mix_dialog(ctx);
+            } else if self.gig.is_some() {
+                self.gig_dialog(ctx);
+            } else {
+                self.server_dialog(ctx);
+            }
+        } else {
             let modal = Modal::new(Id::new("finish-movie")).show(ctx, |ui| {
                 ui.set_width(340.);
                 ui.heading("Finish recording?");
-                let sending = self
-                    .session
-                    .as_ref()
-                    .and_then(Session::stream_status)
-                    .is_some_and(|s| !s.finished());
+                let sending = self.session.as_ref().is_some_and(|s| {
+                    [s.stream_status(), s.secondary_status()]
+                        .into_iter()
+                        .flatten()
+                        .any(|state| !state.finished())
+                });
                 if sending {
                     ui.label("End the stream, save the recording and close the inputs.");
                 } else {
@@ -1143,6 +1534,149 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_mix_or_configuration_without_frames_needs_confirmation() {
+        use studio_audio::{
+            ChannelRoute, PreRoll,
+            programme::{Mix, Status as MixStatus},
+        };
+        let initial = Mix::new(4).unwrap();
+        let mut status = MixStatus {
+            input_channels: 4,
+            mix: Some(initial),
+            ..Default::default()
+        };
+        assert!(!custom_programme(status));
+        status.pending = true;
+        assert!(custom_programme(status));
+        status.pending = false;
+        status.mix.as_mut().unwrap().preroll = PreRoll::Seconds15;
+        assert!(custom_programme(status));
+        status.mix = Some(initial);
+        status.mix.as_mut().unwrap().tracks.dry[0] = 3;
+        assert!(custom_programme(status));
+        status.mix = Some(initial);
+        status.mix.as_mut().unwrap().route = ChannelRoute::Mono(4);
+        assert!(custom_programme(status));
+    }
+
+    #[test]
+    fn close_blocks_same_frame_controls_but_preview_and_busy_workers_survive() {
+        use eframe::App;
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx);
+        app.dialog = None;
+        app.dirty = true;
+        app.camera = Some(Camera::new(true));
+        let step = |app: &mut Studio, events, close| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(930., 580.))),
+                events,
+                ..Default::default()
+            };
+            if close {
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(ViewportEvent::Close);
+            }
+            ctx.run(input, |ctx| {
+                app.update(ctx, &mut eframe::Frame::_new_kittest())
+            })
+        };
+        let click = |app: &mut Studio, name: &str, close| {
+            for _ in 0..3 {
+                step(app, vec![], false);
+            }
+            let output = step(app, vec![], false);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    (text.galley.text() == name)
+                        .then(|| Rect::from_min_size(text.pos, text.galley.size()).center())
+                })
+                .unwrap_or_else(|| panic!("Missing {name}"));
+            let press = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            step(app, press(true), false);
+            step(app, press(false), close)
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !app.camera.as_ref().unwrap().demo_ready() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+            step(&mut app, vec![], false);
+        }
+        let out = click(&mut app, "Gig check…", true);
+        assert!(
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.dialog, Some(Dialog::Exit)));
+        assert!(app.camera.as_ref().unwrap().gig.is_none());
+        let first = app.camera.as_ref().unwrap().status.preview;
+        while app.camera.as_ref().unwrap().status.preview == first {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+            step(&mut app, vec![], false);
+        }
+        // Simulate a busy job appearing after the dialog opened.
+        let camera = app.camera.as_mut().unwrap();
+        camera.reset();
+        let (tx, rx) = std::sync::mpsc::channel();
+        camera.recovery = Some(std::thread::spawn(move || rx.recv().unwrap()));
+        let out = click(&mut app, "Discard and exit", false);
+        assert!(
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        );
+        assert!(!app.closing && app.dialog.is_none() && app.camera.as_ref().unwrap().busy());
+        tx.send(Ok(1000)).unwrap();
+        // A close coinciding with the final refresh is still cancelled.
+        let camera = app.camera.as_mut().unwrap();
+        while !camera.recovery.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        close(&ctx, camera);
+        assert!(!camera.busy() && camera.recovered_ms == Some(1000));
+    }
+
+    #[test]
+    fn switches_block_record_before_and_during_holding_and_invalidate_old_rehearsals() {
+        let mut desk = Camera::new(true);
+        for (holding_switch, pending, changed, ready) in [
+            (false, true, false, false),
+            (true, false, false, false),
+            (false, false, true, true),
+            (false, false, false, true),
+        ] {
+            desk.health.rehearsal = Some(studio_audio::Format {
+                rate: 48000,
+                channels: 2,
+            });
+            assert_eq!(desk.switch_ready(holding_switch, pending, changed), ready);
+            assert_eq!(desk.health.rehearsal.is_some(), ready && !changed);
+        }
+    }
 
     fn frame(ctx: &Context, desk: &mut Camera, input: RawInput) -> FullOutput {
         ctx.run(input, |ctx| assert!(!desk.update(ctx)))
@@ -1318,8 +1852,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[ignore = "requires a hardware H.264 encoder on macOS"]
     fn private_rehearsal_shows_received_frame_after_stop() {
+        use crate::accesskit_tests::{MIN_VIEWPORT, button, field, within};
+
         let ctx = Context::default();
+        let _style = Studio::new(&ctx);
+        ctx.enable_accesskit();
         let mut desk = Camera::new(true);
+        desk.demo_long = true;
         let end = Instant::now() + Duration::from_secs(14);
         let wait = |desk: &mut Camera, ready: fn(&Camera) -> bool| {
             while !ready(desk) {
@@ -1338,11 +1877,68 @@ mod tests {
         wait(&mut desk, |d| d.status.milliseconds >= 3200);
         assert!(desk.health.wav_running());
         assert!(!desk.rehearsed());
+        let screen = Rect::from_min_size(Pos2::ZERO, MIN_VIEWPORT);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let paint = |desk: &mut Camera, events| {
+            frame(
+                &ctx,
+                desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+            )
+        };
+        desk.cue = "Encore".into();
+        let click = |desk: &mut Camera, label: &str| {
+            paint(desk, vec![]);
+            let pos = paint(desk, vec![])
+                .shapes
+                .into_iter()
+                .find_map(|shape| {
+                    let Shape::Text(text) = shape.shape else {
+                        return None;
+                    };
+                    let bounds = text.visual_bounding_rect();
+                    (text.galley.text() == label
+                        && screen.intersect(shape.clip_rect).contains_rect(bounds))
+                    .then(|| bounds.center())
+                })
+                .unwrap_or_else(|| panic!("Missing or clipped {label}"));
+            for pressed in [true, false] {
+                paint(
+                    desk,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut desk, "Programme title…");
+        paint(&mut desk, vec![]);
+        let live = paint(&mut desk, vec![]);
+        click(&mut desk, "Mark   M");
+        assert_eq!(desk.marks.last().unwrap().1, "Encore");
+        click(&mut desk, "Stop recording…");
+        assert!(desk.confirm && !desk.stopping());
         let received = desk.session.as_ref().unwrap().stream_status();
-        desk.session.as_mut().unwrap().stop();
+        click(&mut desk, "Stop and save");
         wait(&mut desk, |d| d.status.finished() && d.playback.is_none());
         let status = desk.session.as_ref().unwrap().stream_status();
         std::fs::remove_dir_all(dir).unwrap();
+        let tree = live.platform_output.accesskit_update.unwrap();
+        field(&tree, "Artist or speaker", "");
+        field(&tree, "Act or cue name", "Encore");
+        for label in ["Stop recording…", "Mark   M"] {
+            within(button(&tree, label, true), MIN_VIEWPORT, label);
+        }
         assert!(matches!(received, Some(StreamStatus::Receiving(_))));
         assert!(matches!(status, Some(StreamStatus::Saved(_))));
         assert!(desk.frame.is_some() && !desk.busy());
@@ -1435,7 +2031,7 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 CentralPanel::default()
                     .frame(Frame::NONE)
-                    .show(ctx, |ui| app.transport(ui));
+                    .show(ctx, |ui| app.transport(ui, false));
             });
         };
         render(vec![Event::PointerMoved(pos)]);

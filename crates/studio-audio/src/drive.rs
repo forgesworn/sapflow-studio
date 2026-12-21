@@ -10,12 +10,32 @@ const RESERVE_SECONDS: u64 = 15 * 60;
 pub struct Drive {
     pub pending_ms: u64,
     pub overflow: bool,
+    /// This writer cannot accept more samples. A second WAV may still be live.
+    pub failed: bool,
     /// Estimated WAV time after leaving headroom for outstanding writes.
     /// Only reported near the reserve. None also covers an unavailable probe.
     pub low_seconds: Option<u64>,
 }
 
 impl Drive {
+    pub(crate) fn protect_master(self) -> bool {
+        self.dry_stop_reason().is_some()
+    }
+
+    pub(crate) fn dry_stop_reason(self) -> Option<&'static str> {
+        if self.overflow {
+            Some("master_overflow")
+        } else if self.failed {
+            Some("master_failed")
+        } else if self.low_seconds.is_some() {
+            Some("master_low_space")
+        } else if self.pending_ms >= 1000 {
+            Some("master_backlog")
+        } else {
+            None
+        }
+    }
+
     pub fn slow(self) -> bool {
         self.pending_ms >= 5000
     }

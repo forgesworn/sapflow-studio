@@ -4,17 +4,21 @@ resolver = "3"
 
 [package]
 name = "sapflow-studio"
-version = "0.13.0"
+version = "0.15.0-rc.1"
 edition = "2024"
 publish = false
 default-run = "sapflow-studio"
+
+[package.metadata.studio]
+build = 17
+bundle-id = "studio.sapflow.rehearsal"
 
 [profile.dev]
 debug = 0
 
 [dependencies]
 studio-core = { path = "crates/studio-core" }
-eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
 rfd = "0.16"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"

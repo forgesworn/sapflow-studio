@@ -1,6 +1,6 @@
 //! A single producer queues whole blocks and ordered cues. Only the writer
 //! touches the files. Stop drains accepted blocks before reporting completion.
-use crate::{Alerts, Drive, Format, drive, take::Take};
+use crate::{Alerts, Drive, Format, Measurements, drive, measurement::Meter, take::Take};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -31,6 +31,7 @@ struct State {
     overflow: AtomicBool,
     cue_error: AtomicBool,
     alerts: Mutex<Alerts>,
+    measurements: Mutex<Measurements>,
     result: OnceLock<Result<u64, &'static str>>,
 }
 
@@ -42,6 +43,8 @@ pub struct BackupStatus {
     pub result: Option<Result<u64, &'static str>>,
     pub clean: bool,
     pub cue_error: bool,
+    /// The WAV result and the video capture clock are separate evidence.
+    pub check_timing: bool,
 }
 
 impl BackupStatus {
@@ -72,6 +75,7 @@ impl WavProgress {
             result: b.result(),
             clean: b.clean(),
             cue_error: b.state.cue_error.load(Relaxed),
+            check_timing: false,
         })
     }
 
@@ -99,6 +103,16 @@ impl WavProgress {
             return *b.state.alerts.lock().unwrap();
         }
         *self.state.alerts.lock().unwrap()
+    }
+
+    /// Follow the same surviving WAV as the frame counter and quiet alerts.
+    pub fn measurements(&self) -> Measurements {
+        if self.failed()
+            && let Some(b) = &self.backup
+        {
+            return b.measurements();
+        }
+        *self.state.measurements.lock().unwrap()
     }
 
     pub fn drive(&self) -> Drive {
@@ -137,8 +151,10 @@ impl State {
             .load(Relaxed)
             .saturating_sub(self.written.load(Relaxed));
         let low = self.low.load(Relaxed);
+        let overflow = self.overflow.load(Relaxed);
         Drive {
-            overflow: self.overflow.load(Relaxed),
+            overflow,
+            failed: overflow || self.result.get().is_some_and(Result::is_err),
             pending_ms: if self.result.get().is_some() {
                 0
             } else {
@@ -236,6 +252,17 @@ impl WavQueue {
         ))
     }
 
+    /// A burst collected before either writer existed is not evidence of
+    /// a slow writer, even when split by cues. Keep the full space, failure
+    /// and overflow checks. Only discount those initial frames for backlog.
+    pub(crate) fn dry_stop_after(&self, opening_frames: u64) -> Option<&'static str> {
+        let rate = u64::from(self.format.rate);
+        let mut drive = self.state.drive(rate);
+        let live_ms = self.total.saturating_sub(opening_frames.min(2 * rate)) * 1000 / rate;
+        drive.pending_ms = drive.pending_ms.min(live_ms);
+        drive.dry_stop_reason()
+    }
+
     pub fn push(&mut self, samples: Vec<f32>) -> Result<Drive, &'static str> {
         // Both sinks see the same immutable block. Only pressure on the
         // primary may retire video. Keep accepting audio while either lives.
@@ -244,7 +271,13 @@ impl WavQueue {
             .as_mut()
             .is_some_and(|b| b.tx.is_some() && b.offer(samples.clone()).is_ok());
         match self.offer(samples) {
-            Err(_) if second => Ok(Drive::default()),
+            // Do not spend the failed drive's remaining bandwidth on dry
+            // channels. Its pressure must never retire a healthy backup.
+            Err(_) if second => Ok(Drive {
+                failed: true,
+                low_seconds: self.state.drive(u64::from(self.format.rate)).low_seconds,
+                ..Drive::default()
+            }),
             result => result,
         }
     }
@@ -318,6 +351,17 @@ fn write(
     let mut next_probe = 0;
     let mut stalled = false;
     let mut published = Alerts::default();
+    let mut meter = Meter::new(format);
+    let disk_error = |e: io::Error| {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ) {
+            // A write can exhaust a volume between free-space probes.
+            state.low.store(0, Relaxed);
+        }
+        DISK
+    };
     for item in rx {
         match item {
             Item::Samples(samples) => {
@@ -328,9 +372,14 @@ fn write(
                 if take.wav.total >= 2 * rate && fixture == Some("failed") {
                     return Err(DISK);
                 }
-                take.wav.write(&samples).map_err(|_| DISK)?;
+                take.wav.write(&samples).map_err(disk_error)?;
                 let frames = take.wav.total;
                 state.written.store(frames, Relaxed);
+                if meter.observe(&samples)
+                    && let Ok(mut snapshot) = state.measurements.try_lock()
+                {
+                    *snapshot = meter.readings;
+                }
                 if take.wav.alerts() != published
                     && let Ok(mut alerts) = state.alerts.try_lock()
                 {
@@ -350,16 +399,17 @@ fn write(
             Item::Cue(title, scene, obs_ms) => {
                 // A failed WAV checkpoint can leave the file cursor in the
                 // header. Only a separate cue-log error is safe to ignore.
-                take.cue(&title, &scene, obs_ms).map_err(|_| DISK)?;
+                take.cue(&title, &scene, obs_ms).map_err(disk_error)?;
             }
         }
     }
     let overflow = state.overflow.load(Relaxed);
     let clean = state.clean.load(Relaxed) && !overflow;
     take.finish(!clean || take.wav.total == 0)
-        .map_err(|_| DISK)?;
+        .map_err(disk_error)?;
     state.cue_error.fetch_or(take.log_error, Relaxed);
     *state.alerts.lock().unwrap() = take.wav.alerts();
+    *state.measurements.lock().unwrap() = meter.finish();
     if overflow {
         Err(FULL)
     } else {
@@ -422,6 +472,39 @@ mod tests {
     }
 
     #[test]
+    fn measurements_follow_the_surviving_writer_through_stop() {
+        let format = Format {
+            rate: 8000,
+            channels: 2,
+        };
+        let take = || Take::create(&env::temp_dir(), format, true).unwrap();
+        let (mut queue, progress) = WavQueue::start(take(), format, false, Some(take())).unwrap();
+        let main = progress.directory.clone();
+        let backup = progress.backup().unwrap().directory;
+        assert_eq!(progress.measurements(), Measurements::default());
+        // Reject an incomplete frame on the main queue only. The next full
+        // second of inverted stereo must still reach the backup and desk.
+        assert_eq!(queue.offer(vec![0.]), Err(FULL));
+        queue.push([0.25, -0.25, -0.25, 0.25].repeat(4000)).unwrap();
+        queue.close(true);
+        let start = std::time::Instant::now();
+        while !progress.finished() {
+            assert!(start.elapsed().as_secs() < 10);
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let m = progress.measurements();
+        let frames = progress.frames();
+        let saved = progress.wait().0;
+        fs::remove_dir_all(main).unwrap();
+        fs::remove_dir_all(backup).unwrap();
+        assert_eq!(saved, Err(FULL));
+        assert_eq!(frames, 8000);
+        assert_eq!(m.correlation, Some(-1.));
+        assert!(m.had_mono_warning);
+        assert!(m.integrated_lufs.is_some() && m.true_peak_dbtp.is_some());
+    }
+
+    #[test]
     fn both_writers_keep_the_same_samples_and_cue_positions() {
         let format = Format {
             rate: 48000,
@@ -469,6 +552,17 @@ mod tests {
             let drive = queue.push(vec![i as f32 / 32.; 8000]).unwrap();
             assert_eq!(drive.pending_ms, i * 1000);
             assert_eq!(drive.slow(), i >= 5);
+            assert_eq!(queue.dry_stop_after(0), Some("master_backlog"));
+            assert_eq!(
+                queue.dry_stop_after(16000),
+                (i >= 3).then_some("master_backlog")
+            );
+            assert_eq!(queue.dry_stop_after(u64::MAX), queue.dry_stop_after(16000));
+            if i == 1 {
+                state.low.store(10, Relaxed);
+                assert_eq!(queue.dry_stop_after(16000), Some("master_low_space"));
+                state.low.store(UNKNOWN, Relaxed);
+            }
             if i == 8 {
                 queue.cue("Bridge".into(), "Wide".into(), None);
             }
@@ -530,3 +624,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod disk_tests;

@@ -2,16 +2,41 @@
 
 A laptop rehearsal desk, recorder and local OBS companion. Use the Preview and Programme controls you already know, mark each act with **M** and keep the cues alongside the take. Record a camera with a separate 24-bit audio master on Mac, Linux and Windows. On all three, rehearse privately or send to your own streaming server. These controls work with OBS closed.
 
+See the [private concert candidate notes](CONCERT.md) for upgrades, rehearsals and remaining venue checks.
+
+## Choose a session
+
+Open **Start a session**. **Gig** opens the camera and mixer checks.
+**Podcast** opens the independent [audio desk](AUDIO-DESK.md) with
+optional pre-roll, dry channels, audience blend and headphone monitoring.
+**Broadcast** leads to the destination review after preview. **Repair WAV…**
+[compares stopped recordings](REPAIR.md). The camera desk and independent
+audio desk each own their input. In preview, use **Programme mix…** for
+[channel routing, audience mic, monitoring and private pre-roll](AUDIO-DESK.md).
+Keep the private lead-in out of the release. The same guide covers live
+programme cards and isolated mono tracks.
+
+**Save venue…** records the mode, camera name and mixer name in a new file.
+**Open venue…** requires exactly one match for each name. Recheck the cables
+and start preview yourself. In **Programme mix…**, choose **Save applied mix…**
+to keep the routing separately. **Load mix…** opens a draft. Review the
+programme pair, room mic, dry tracks and private pre-roll before applying.
+Keep both files private. They omit keys and folders.
+To connect a V4V show, choose **Download Sapflow Studio setup** in the
+organiser view, then **Import V4V event…** in Stream setup. Check both
+addresses and enter the stream key separately. For a second receiver, see
+[Send a second feed](SECONDARY.md). Check both feeds before going live.
+
 ## Soundcheck before a gig
 
 1. Choose **Video & stream…**, your camera and your mixer under **Sound**, then **Start preview → Gig check…**. This opens the checks without recording or connecting to a server. **No audio** makes a silent take. **Test pattern** uses generated tones and leaves your mixer untested.
 2. Send sound down the left cable, then the right. Check **L** and **R** against the mixer. Play the loudest passage with both channels up. If Studio reports a quiet side, check the cable, pan and routing. Matching channels may be intentional mono. If sound may cancel, check polarity and listen in mono.
 3. Leave room for louder passages. Held peaks turn amber at −3 dBFS. A full-scale sample shows **CLIP** on the affected side. Lower the mixer gain, then use **Reset peaks** in Gig check or **Check again** on the desk to clear the preview readings. Starting a take resets them automatically. Clips stay visible throughout the take.
 4. Select **Choose main folder…**. For a second copy, select **Back up WAV…** and choose a separate drive. Look for **Write passed** for each folder. Allow room for video on the main drive.
-5. Choose **Rehearse privately**. Play for at least five seconds and stop. Listen to the WAV and received `Stream.mp4` on headphones. Check stereo placement, the opening note and sync against a clap. For the same inputs and audio format, **New take → Start preview** shows **Last rehearsal** after Studio saved the WAV, received the private stream and detected sustained signal on each selected channel without clipping or a quiet passage warning.
+5. Choose **Rehearse privately**. Play for at least five seconds and stop. Listen to the WAV and received `Stream.mp4` on headphones. Check stereo placement, the opening note and sync against a clap. For the same inputs and audio format, **New take → Start preview** shows **Last rehearsal** after Studio saved the WAV, received the private stream and detected sustained signal on each selected channel without clipping or a quiet passage warning. Changing the routing clears that check. Extra channels need a fresh manual rehearsal.
 6. For a real broadcast, use **Stream setup…** in Gig check or **Stream to server…** on the desk. Check the destination, live sound, drives, rehearsal and connection before choosing **Send and record**. Monitor the receiver independently.
 
-Studio writes, syncs and removes a 4 KiB test file in a temporary subfolder on each selected volume. This happens in the background. After a minute, use **Recheck drives** to refresh the reading. A short write cannot establish sustained speed or reserve space. A failed write, a backup on the main volume or a known low main WAV budget prevents starting from Gig check. Low backup space gives a warning. Change the backup drive or use **Remove** to proceed with one copy.
+Studio writes, syncs and removes a 4 KiB test file in a temporary subfolder on each selected volume. This happens in the background. After a minute, refresh the reading with **Recheck drives** or **Recheck first**. Confirm the results and choose the action again. Rechecking alone cannot start a rehearsal or broadcast. A short write cannot establish sustained speed or reserve space. A failed write, a backup on the main volume or 15 minutes or less of estimated WAV space on either selected drive prevents starting from Gig check. Change the backup drive or use **Remove** to proceed with one copy.
 
 The meters show sample peaks. They cannot detect distortion earlier in the signal chain. Studio checks for sustained sound in 100 ms windows over the last two seconds. It looks for nearly identical or opposite channels over a full second. The checks give advice and leave the sound unchanged.
 
@@ -63,7 +88,7 @@ The list is written only at the end of a take with a detected loss, after the WA
 ## Record a gig on Linux or Windows
 
 1. Finish any standalone WAV take, disconnect Studio from OBS and choose **Video & stream…**. Select a camera offering **1280 × 720 Motion JPEG**. Linux uses V4L2 and Windows uses Media Foundation. Some Linux devices also list a metadata entry. If preview fails, try the other entry for that camera. For a private rehearsal without using any devices, select **Test pattern**.
-2. **Sound** starts at **No audio**. For a gig, select the mixer, choose **Start preview** and check its rate and channel count along the bottom. Studio keeps the system input rate and the first two channels or a single mono channel. If you expect stereo and see **Mono**, check the mixer's system settings. Send a signal to each channel separately and rehearse the loudest passage. Reduce gain at the source if it clips.
+2. **Sound** starts at **No audio**. For a gig, select the mixer, choose **Start preview** and check its rate and channel count along the bottom. Studio keeps the system input rate. The first two channels or a single mono channel are the default. Use the mix controls to select channels from that input. If you expect stereo and see **Mono**, check the mixer's system settings. Send a signal to each channel separately and rehearse the loudest passage. Reduce gain at the source if it clips.
 3. Choose **Record MKV…** and select a private folder. Watch for **RECORDING**, an advancing clock and **Recording** beside **24-bit WAV** with sound selected. The MKV rate estimate appears after a few seconds. Camera JPEGs go straight into the movie. They can take much more space than H.264. Allow extra room for the separate WAV, about 1.04 GB per hour at 48 kHz stereo. Test with the actual camera and lighting before a long set.
 4. Type an act name and press Enter or use **M** for a numbered cue. Choose **Stop recording… → Stop and save** and wait for **SAVED**. **Copy folder path** helps locate the take. Open `Video.mkv` in a player that supports Motion JPEG and PCM in Matroska. Check the stereo image, beginning and end against `Audio-001.wav`. Cues are in `Cues.jsonl`.
 
@@ -71,7 +96,7 @@ With a mixer selected, sound drives the clock. Both the MKV soundtrack and separ
 
 ## Rehearse a stream on Linux or Windows
 
-1. In **Video & stream…**, start preview with **Test pattern** or your camera and mixer. Choose **48 kHz** or **44.1 kHz** on the mixer for streaming. Studio keeps the input rate. A mono input goes to both stream channels and stays mono on disk. With **No audio** the stream is silent.
+1. In **Video & stream…**, start preview with **Test pattern** or your camera and mixer. Choose **48 kHz** or **44.1 kHz** on the mixer for streaming. Studio keeps the input rate. A mono input feeds both programme channels. To keep an additional isolated mono file, choose a dry channel. With **No audio** the stream is silent.
 2. Choose **Rehearse stream…** and a private folder. This uses a Sapflow receiver on the same computer. No stream key or internet connection is needed. Watch for the segment count to advance and check both meters. Give it at least five seconds. Stop and save.
 3. Look for **Received stream**, then use **Copy folder path** and open `Stream.mp4` in your player. Listen to the opening and ending, the stereo image and a visible clap. Compare with `Video.mkv` and the WAV. **SAVED** refers to the local recording. A failed stream can leave a partial copy.
 4. For a real destination, start a new preview, choose **Stream to server…** and follow the server steps below. For local recording only, use **Record MKV…**. MP4 recovery is available on Mac only.
@@ -84,7 +109,7 @@ Allow about **1.04 GB per hour extra** for the WAV plus space for each video. Fo
 
 With sound selected, every Mac video take saves **Audio-001.wav** from the captured mix before AAC encoding. This is 48 kHz stereo 24-bit PCM with a new numbered part every 30 minutes. Capture requests interleaved 32-bit float from the system. Actual detail depends on the mixer, input and driver. There is no automatic gain, limiter or loudness processing in Studio.
 
-The Mac stream keeps one AAC packet for decoder overlap so the opening note comes through at full level. The opening picture holds for an extra 21 ms to keep later pictures in sync. This affects streamed video with sound only.
+The Mac stream keeps one AAC packet for decoder overlap so the opening note comes through at full level. RTMP can send the opening keyframe for decoding before it is due on screen. Its presentation time follows the music, including after a reconnect. A player may show a blank or hold the last picture while early audio plays.
 
 The MP4 and stream each target 320 kb/s stereo AAC-LC. Quiet or simple material can use fewer bits. When an external stream backs up, Studio reduces its video target and picture detail first, then steps the picture back up after sustained recovery. The local movie keeps its own video encoder. A prolonged stall or very poor uplink can still interrupt the stream. The WAV and local video keep recording while the inputs, encoders and disk are healthy.
 
@@ -109,7 +134,7 @@ The opening check only samples the received file. It cannot confirm lip-sync, lo
 
 ### When the link struggles
 
-Once the receiver has accepted media, Studio retries a broken connection to the same destination with the same key. It makes up to nine attempts, or thirteen with sound and audio-only fallback enabled. Both schedules allow about 40 seconds of waiting, plus connection time. The extra attempts come early, while Studio can still send the queued music. The retry count resets after ten healthy seconds. A refused key, failed certificate check or initial connection failure stops sending. **Stop sending only** cancels retries and keeps the local take going. Ending the take also cancels retries.
+Once the receiver has accepted media, Studio retries a broken connection to the same destination with the same key. It makes up to nine attempts, or seventeen with sound and audio-only fallback enabled. Both schedules allow about 40 seconds of waiting, plus connection time. The extra attempts come early, while Studio can still send the queued music. The retry count resets after ten healthy seconds. A refused key, failed certificate check or initial connection failure stops sending. **Stop sending only** cancels retries and keeps the local take going. Ending the take also cancels retries.
 
 Studio reduces video before touching sound. If you enabled audio-only fallback and the send queue falls about 1.65 seconds behind, Studio opens an audio-only connection. It keeps the 320 kb/s stereo AAC target. The picture continues to record locally. When the link is stable, choose **Restore video**. Studio waits for a fresh keyframe before switching back. Each switch requires a new connection and can cause a short pause. Test this with the receiving service and its players before a gig.
 
@@ -117,9 +142,44 @@ With audio-only fallback enabled, Studio keeps up to 12 seconds of the newest un
 
 On a quick first reconnect Studio asks for a fresh keyframe. You may see a still picture for up to 750 ms while the queued music plays. The next picture returns to the original timing. If the link or picture takes too long, Studio tries an audio-only connection. Choose **Restore video** once the link settles.
 
-Listeners can still hear a pause during the outage. A player that plays the recovered music can stay several seconds behind the stage. Other players may skip ahead. Studio cannot tell which bytes were already received at the cut and does not resend an uncertain write. An extended outage, a slow return or leaving fallback disabled can lose live sound. The receiver can split a show into several files when the tracks change. Check the local WAV and movie separately and keep them for the replay.
+Listeners can still hear a pause during the outage. A player that plays the recovered music can stay several seconds behind the stage. Other players may skip ahead. Sapflow can confirm the number of AAC packets sealed into its programme at a reconnect. A planned server stop can also return a final count. Studio retains up to 576 packets or 1 MiB for this check. It requeues only a confirmed missing suffix that still fits. A new receiver after a crash, an absent receipt or a contradictory count can leave delivery unverified. Never infer a successful recording or audience playback from these counts. An extended outage, a slow return or leaving fallback disabled can lose live sound. The receiver can split a show into several files when the tracks change. Check the local WAV and movie separately and keep them for the replay.
+
+A missing camera can also trigger the opted-in audio rescue if the video
+queue stops progressing. After three quick restore requests, the desk
+allows one more every two minutes until its reserve recovers. This limits
+recording splits. It never prevents a retreat to audio. Watch the input,
+main WAV, backup, stream and return separately. Studio logs incidents and
+recoveries in the cue file, limiting repeated alerts to protect manual cues.
+
+### Check a recovered broadcast
+
+After an interruption with audio rescue enabled, look in the main take
+for `Stream-check.json`. Keep it with the WAV, movie and `Cues.jsonl`.
+It covers reconnects on the primary feed. It contains no credentials.
+
+- `reconciled_handoffs` counts receiver replies that could be matched.
+  `requeued_units` counts attempted retries. Verify delivery at the receiver.
+- `expired_units` counts the packets that could no longer fit in the
+  reconnect queue. The earliest and latest expiry fields use the stream
+  clock in milliseconds. They can cover several separate gaps.
+- `outside_tail_units` counts a confirmed shortfall too large to retry safely.
+  Each unit represents 1,024 encoded frames per channel at `sample_rate`.
+  Encoder priming and padding affect alignment to the WAV.
+- `unverified_handoffs` means that Studio could not establish a safe
+  resend point. A crashed sender or a failed disk can leave no report.
+  Don't use a missing report or a normal sender exit as proof of playback.
+
+If any check fails, keep both drives and the separate receiver files.
+Inspect the suspected interval against the local master, including the
+music before and after the cut. Repair only a working copy. Review the
+whole result and all private cuts before approving any publication.
 
 ### What can the audience hear?
+
+For a V4V public show, use the HTTPS address ending in
+`/live-programme/<event>/stereo.m3u8`. Studio samples the audience stereo
+rendition. A private slate should show quiet even with a healthy venue feed.
+For a direct check use the ingest receiver instead.
 
 Use the public Sapflow low-latency HLS URL ending in `index.m3u8` or `stream.m3u8`. Studio checks the playlist when sending begins. It samples the latest part on this laptop, decodes stereo AAC silently and reports sound on each side, even while the publisher reconnects. It checks for advancing parts before reporting sound. A channel below approximately −60 dBFS in the sample is marked quiet. After five seconds without fresh decoded audio the indicator warns you. An unavailable check does not interrupt sending or recording.
 
@@ -135,11 +195,39 @@ Remote compatibility requires a server offering the simple RTMP handshake over T
 4. Choose **Record MP4…** and select a folder. Check for **RECORDING**, an advancing clock and **Hardware H.264**. Type an act name and press **Enter** or press **M** outside the text field for a numbered cue. The movie has its own cues, separate from the rehearsal desk.
 5. Choose **Stop recording… → Stop and save**. Wait for **SAVED**, then **Show in Finder**. Play the beginning and end and check the cue times. If an input stops, the disk falls behind or Studio reports dropped frames, check the file before using it.
 
-Each new take folder contains `Video.mp4`, `Cues.jsonl` and the numbered WAV parts when sound is selected. The preview is a reduced picture. The MP4 contains 1280 × 720 H.264 at the source cadence, with optional 48 kHz stereo AAC. The encoder targets 4 Mbit/s for video and requires hardware support. Each cue has a `title`, the take time in `movie_ms` and the local picture count in `frames_written`. If the local movie stops early, the time continues while that count stays fixed. A cue can reach disk before the corresponding movie fragment. Check it against the recording.
+Each new take folder contains `Video.mp4`, `Cues.jsonl` and the numbered WAV parts when sound is selected. The preview is a reduced picture. The MP4 contains 1280 × 720 H.264 at the source cadence, with optional 48 kHz stereo AAC. The encoder targets 4 Mbit/s for video and requires hardware support. With sound selected, locate cues on the programme WAV using `master_frame` and `sample_rate`. Private pre-roll is separate. Each cue also records the `title`, `movie_ms`, `frames_written` and whether the picture is still pending in `video_pending`. If the local movie stops early, the time continues while that count stays fixed. A cue can reach disk before the corresponding movie fragment. Check it against the recording.
+
+### During a Mac take
+
+See [Live controls](LIVE-CONTROLS.md) for a rehearsal with live titles, interval cards, headphones and separate checks of each output.
+
+With sound selected, a lost picture triggers a neutral holding card while
+audio keeps the clock. Studio retries the selected camera. Under **Switch
+camera**, refresh the list for a newly attached camera or an available
+Continuity Camera. Select the device and switch deliberately. Studio tries to keep
+the current picture live until a usable frame arrives on the second input.
+When the device cannot run alongside the first, expect a holding picture
+while the new session opens. If that fails, Studio tries to reopen the old
+camera. Confirm the selected picture and the return before the next cut.
+The microphone stays selected throughout. If the disconnected device also
+feeds the sound, an independent recording is essential.
+
+Under **Take cues**, **Programme title…** adds an artist and optional
+second line to both outgoing and locally recorded pictures. The preview
+stays clean. Use **Hide title** before the next act. Check the return,
+as the compositor can skip an overlay when buffers are scarce.
+
+For hands-free cues choose **USB MIDI remote…**, select the controller
+by name and ID, optionally allow video restore, then arm for this take.
+Group 1 channel 1 notes 60 to 63 or controllers 20 to 23 correspond to
+mark, numbered set, numbered song and restore video. Controller values
+of 64 and above press the button. Release before repeating. Only the
+Apple USB class driver is accepted. Confirming a stop, disarming or
+changing controllers closes the input. The remote cannot go live.
 
 ### After an interruption
 
-Wait for recording to stop. Keep the entire take folder. If sound was recorded, check the WAV alongside the picture. Use **Record audio… → Recover WAV…** for the last interrupted WAV part. A short leading delay of up to 250 ms is padded with silence to align the first complete buffer. If incoming sound later drifts by more than 20 ms against the sample count, Studio continues writing the available samples and flags the WAV for a sync check at the end. Missing audio cannot be reconstructed.
+Wait for recording to stop. Keep the entire take folder. If sound was recorded, check the WAV alongside the picture. Use **Record audio… → Recover WAV…** for the last interrupted WAV part. A short leading delay of up to 250 ms is padded with silence to align the first complete buffer. On Mac, even a one-frame timestamp jump triggers a timing review. Studio keeps writing each available block exactly once. See the [master clock review](AUDIO-DESK.md#check-the-mac-master-clock). Missing audio cannot be reconstructed from timing alone.
 
 Choose **Video & stream… → Recover MP4…**, select the interrupted Studio MP4 and choose a new file name. Studio copies the playable portion up to the end shared by the saved tracks without re-encoding. It leaves the original and all cues in place. The original may contain extra sound. A very short take can lack a complete fragment and the last few seconds may be lost. Check the recovered copy and disregard cues beyond its end.
 
@@ -178,9 +266,13 @@ Wait until the writer has stopped. Keep the original folder. Select **Record aud
 - Import reads the ordered scene and source names, source categories, visibility and current scene choices. It resolves source identifiers before falling back to names on older items. Groups and nested scenes are labels. Device bindings, positions, filters, media, browser contents, audio routing, hotkeys, output profiles and plugin state remain in OBS. Scene collections up to 8 MiB, 256 scenes and 4,096 items fit this preview.
 - Connected pictures are sampled JPEG stills, roughly one refresh per second. The preview is local to Studio. The programme still represents the current OBS scene, not a decoded stream or audience check. Monitor audio, transitions and sync in OBS. Switch support requires scene UUIDs. Confirmations recheck the collection, source scene and destination before asking OBS to switch. Concurrent operator changes can still race the request. Check the picture before trying again.
 - Cue time starts at the first mark. The log stays open across show changes and disconnects until cleared. Use a fresh log per performance. JSON contains `elapsed_ms`, `title`, `scene` and `recording_ms`. OBS may pause or reset its clock between files. Recording times are sampled and unsuitable for frame-accurate edits. A growing clock alone cannot verify a saved recording.
-- The separate WAV recorder can run alongside the OBS companion. The camera recorder takes over the desk while active. Studio does not yet mix multiple sources, broadcast the rehearsal cards or repair OBS media. OBS continues to own its outputs.
+- The separate WAV recorder can run alongside the OBS companion. The camera recorder takes over the desk while active. Studio can mix channels from one audio input. The camera programme has its own cards. The OBS rehearsal plan stays separate and Studio cannot repair OBS media. OBS continues to own its outputs.
 
 ## Build and test
+
+See [Private Studio candidates](PACKAGING.md) for reproducible archives,
+the Mac preview, the Linux desktop libraries, Windows and upgrade checks.
+The Mac preview uses Python 3.11 or later.
 
 Use Rust 1.94 or a compatible toolchain with the native development tools for your platform. The desktop uses eframe with OpenGL, Wayland and X11 support. Linux builds need pkg-config and the ALSA development package (libasound2-dev on Debian). The Linux capture adapter also needs the kernel userspace headers (linux-libc-dev on Debian). The file picker uses the desktop portal. Windows needs Media Foundation. Linux and Windows builds need a C++ toolchain to build OpenH264 from source. Install NASM before building on x86-64 to enable its assembly optimisations. Use a release build for streaming. The scene and cue model lives under `crates/studio-core`. The independent recorder under `crates/studio-audio` uses CPAL for device access and a bounded ring buffer between the input callback and file worker.
 
@@ -189,7 +281,8 @@ cargo run --locked
 ./scripts/verify.sh
 # Optional checks with the target toolchains and Linux ALSA pkg-config sysroot
 ./scripts/verify.sh x86_64-unknown-linux-gnu x86_64-pc-windows-gnu
-# On macOS, produce a private ad-hoc signed local preview
+# On Apple Silicon, produce a private ad-hoc signed local preview
+cargo fetch --locked --target aarch64-apple-darwin
 ./scripts/package-mac.sh
 ```
 
@@ -330,6 +423,9 @@ The generator supplies 720p30 pictures, flashes, different stereo tones and a sy
 For sustained private testing, create a fresh folder and run the movie example with the folder path, `--rehearse` and `--seconds=120`. Set `STUDIO_STRESS_PATTERN=1` for extra movement and broadband sound on Mac. The tool accepts 6 to 5400 seconds for local takes and private rehearsals. Check free space before a long run. This command leaves the files in the chosen folder.
 
 For a 90-minute Mac check, use the `check-gig.py` command above with `5400` seconds. Allow at least 19 GB of free temporary space and extra time for decoding. It requires a C compiler, OpenSSL, ffprobe and FFmpeg for independent verification. The fixture uses local TLS, generated sound and pictures, a native Sapflow receiver, short bursts of CPU work and controlled network interruptions. It compares every local WAV sample with the generated source, checks live HLS and counts and decodes the receiver's AAC packets. For each recording it measures the left and right pilot tones in 50 ms windows, skipping the first and last two windows for codec overlap and padding. The difference in duration includes codec padding. It cannot measure an individual listener's playback gap. Generated media is deleted on exit. Save the console output if needed.
+
+For the combined Mac desk test, including a mounted second volume and
+clocked picture decoding, follow the [concert rehearsal](CONCERT.md).
 
 ## Operator control and privacy
 

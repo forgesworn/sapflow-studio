@@ -12,6 +12,38 @@ const DISK: &str = "Cannot write the stream copy. Check free space.";
 const SHORT: &str = "No complete stream segment. Record for at least five seconds.";
 pub(super) type Receiver = thread::JoinHandle<Result<u64>>;
 
+// A receiver stuck in the filesystem owns only its private copy and
+// socket. Never claim it was saved, or keep the desk waiting on sync_all.
+pub(super) fn saved(handle: Receiver, deadline: Instant) -> Result<u64> {
+    while !handle.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Timed out saving the rehearsal stream. Check the local master.");
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    handle.join().map_err(|_| CONNECTION)?
+}
+
+#[test]
+fn blocked_receiver_cannot_claim_a_saved_copy() {
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let writer = thread::spawn(move || {
+        let _ = blocked.recv_timeout(Duration::from_secs(2));
+        Ok(5)
+    });
+    assert!(
+        saved(writer, Instant::now())
+            .unwrap_err()
+            .contains("Timed out")
+    );
+    drop(release);
+    assert_eq!(
+        saved(thread::spawn(|| Ok(7)), Instant::now() + DRAIN_TIMEOUT),
+        Ok(7)
+    );
+}
+
 fn pair() -> io::Result<(TcpStream, TcpStream)> {
     // Bind before connecting. Only our own socket pair ever exchanges bytes.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -40,16 +72,37 @@ fn pair() -> io::Result<(TcpStream, TcpStream)> {
     Ok((client, server))
 }
 
+// A timed-out filesystem syscall may outlive its UI session. Bound
+// the number of workers even if an operator retries on a wedged disk.
+static WRITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct WriterPermit;
+impl WriterPermit {
+    fn acquire() -> Result<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        WRITERS
+            .fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1))
+            .map(|_| Self)
+            .map_err(|_| "Private stream copies are still closing. Check storage.")
+    }
+}
+impl Drop for WriterPermit {
+    fn drop(&mut self) {
+        WRITERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(super) fn start(
     path: PathBuf,
     progress: Progress,
     audio: bool,
 ) -> Result<(TcpStream, Receiver)> {
+    let permit = WriterPermit::acquire()?;
     let (client, server) =
         pair().map_err(|_| "Could not start the private receiver. Try another take.")?;
     let receiver = thread::Builder::new()
         .name("Sapflow receiver".into())
         .spawn(move || {
+            let _permit = permit;
             let result = receive(server, path, &progress, audio);
             if let Err(reason) = result {
                 progress.fail(reason);

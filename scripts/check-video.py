@@ -23,10 +23,20 @@ def check(root, interrupted=False, silent=False, skipped=()):
     path = str(root / "Recovered.mp4" if interrupted else directory / "Video.mp4")
     [cue] = [json.loads(line) for line in (directory / "Cues.jsonl").read_text().splitlines()]
     assert cue["title"]=="Test cue" and 1200<=cue["movie_ms"]<=2000, cue
-    assert abs((cue["frames_written"]-1)/30 - cue["movie_ms"]/1000)<.001
+    # This fixture delivers one 1600-sample audio block and one picture
+    # per tick. The async VideoToolbox callback can still be in flight.
+    assert 0 <= cue["video_pending"] <= 16 and cue["frames_written"] > 0, cue
+    if silent:
+        slot = cue["frames_written"] - 1
+        assert "master_frame" not in cue and "sample_rate" not in cue
+    else:
+        slot = cue["frames_written"] + cue["video_pending"] - 1
+        assert cue["sample_rate"] == 48000 and cue["master_frame"] == slot * 1600, cue
+    assert abs(slot/30 - cue["movie_ms"]/1000)<.001, cue
     count = measure(path, "Interrupted prefix" if interrupted else "Finished MP4",
                    60 if interrupted else 165, silent, cue["movie_ms"], skipped=skipped)
 
+    assert count > slot and slot not in skipped, (slot, count)
     if silent:
         assert not list(directory.glob("*.wav"))
     else:
@@ -115,14 +125,20 @@ def measure(path, label, minimum, silent=False, cue=None, stream=False, skipped=
     times = [float(f["best_effort_timestamp_time"]) for f in json.loads(decode(
         "ffprobe","-v","error","-select_streams","v:0","-show_frames",
         "-show_entries","frame=best_effort_timestamp_time","-of","json",path))["frames"]]
-    # Only the initial stream picture spans the decoder overlap packet.
-    lead = .021 if stream and not silent else 0.
+    # Studio preserves 1,088 samples of Apple overlap and priming.
+    # The first picture has DTS zero but *all* presentation timestamps
+    # carry the same compensation. Check the first offset separately.
+    lead = 1088/48000 if stream and not silent else 0.
     # Every expected picture must land in its original slot, including the
     # first picture after a deliberately busy hardware encoder.
     count = len(times) + len(skipped)
     slots = [i for i in range(count) if i not in skipped]
     assert len(slots) == len(times) and count >= minimum, (label, count)
-    assert all(abs(t-times[0]-i/30-lead)<.0011 for i,t in zip(slots, times) if i), label
+    worst = max(abs(t-times[0]-i/30) for i,t in zip(slots, times))
+    assert worst < .0011, (label, times[:3], worst)
+    if cue is not None:
+        slot = round(cue * 30 / 1000)
+        assert abs(times[slots.index(slot)] - times[0] - cue / 1000) < .001, (label, cue)
     if skipped:
         print(f"{label} held the picture for slots {skipped[0]}–{skipped[-1]} and resumed on time")
     cmd = ["ffmpeg","-nostdin","-v","error","-i",path]
@@ -137,6 +153,8 @@ def measure(path, label, minimum, silent=False, cue=None, stream=False, skipped=
     packets = json.loads(decode("ffprobe","-v","error","-select_streams","a:0",
         "-show_entries","packet=pts_time","-of","json",path))["packets"]
     at = [float(p["pts_time"]) for p in packets]
+    if stream:
+        assert abs(times[0]-at[0]-lead)<.0011, (label, times[:3], at[:3], lead)
     # RTMP rounds 1024 samples to integer milliseconds. Neither an individual
     # lost AAC packet nor accumulated timestamp drift may go unnoticed.
     assert all(abs((t-at[0])-i*1024/48000)<.0011 for i,t in enumerate(at)), label

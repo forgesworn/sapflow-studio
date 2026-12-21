@@ -591,3 +591,54 @@ the pause and its short delivery window. It still requires all three
 sustained losses in order and a final return to stereo. Three runs passed.
 The independent WAV alarm reported exactly the three sustained losses.
 The local check verified 240 channel windows and 566 consecutive AAC packets.
+
+## 0.14.0 · Concert continuity preview
+
+Generated sources on the M4, 20 December 2026. Studio changes based on
+`0b4a944`, with the Studio client libraries pinned to `f76e970` and the
+native Sapflow receiver built from the concert changes on `bcc1085`.
+Run from this checkout. Use a local Sapflow release binary for `$SERVER`.
+
+```sh
+cargo test --release --locked --workspace -j4
+cargo clippy --release --locked --workspace --all-targets -j4 -- -D warnings
+cargo build --release --locked -p studio-video --example movie-check -j4
+MOVIE=target/release/examples/movie-check
+python3 -B scripts/check-camera-loss.py "$MOVIE"
+python3 -B scripts/check-secondary.py "$MOVIE" "$SERVER"
+python3 -B scripts/check-gig.py "$MOVIE" "$SERVER" 600 --retained
+```
+
+- The Mac release suite passed 160 tests with six ignored. The Linux
+  arm64 container passed 161 with three ignored. Both passed strict Clippy.
+- The generated camera stopped at the opening and during the performance
+  in separate 12-second takes. Both yielded 576,000 stereo WAV frames.
+  The MP4 and received stream contained the holding picture and restored
+  video. The lower third appeared and cleared in both files. All three
+  audio decodes had no interior quiet runs. This checks synthetic loss and
+  encoding, with no camera driver, phone, USB controller or microphone.
+- A refused primary and a disconnected primary each left 566 consecutive
+  stereo AAC packets on a separate encrypted SRT path. The first 10 ms
+  matched the WAV on both channels. The secondary contained 896 samples
+  of codec padding. This used a loopback receiver.
+- The ten-minute stress take used hardware encoding, CPU pressure, repeated
+  uplink stalls, a seven-second blackout and a twelve-second reconnect
+  allowance. It recorded 28,801,600 stereo WAV frames, eight recoveries,
+  and seven receiver files. Both pilots passed the checked windows in
+  each file. The aggregate receiver count was 28,794,880 AAC samples per
+  channel, 140 ms shorter than the master including padding. Peak interval
+  between new HLS segments was 7.29 s. The master remains the reference.
+  This run preceded the opening-camera-loss fix and exercised an intact
+  generated camera with busy encoders.
+- A separate headless Chrome run using `check-audience.py` against direct
+  Sapflow with `--retained` paused for 4.50 s during the blackout. Both
+  tones returned, source seconds 10 through 58 played in order and video
+  resumed. This does not measure the separate public programme delay modes.
+
+### Before a venue trial
+
+Check an actual mixer, two volumes, headphones, long thermal load and clock
+drift. Pull a camera, switch to a second one and back, and unplug the USB
+remote while armed. Verify title changes at the audience output, silence
+during a private hold, restored picture and the final song on each drive.
+Keep a separate recorder and test the real uplinks before relying on them.

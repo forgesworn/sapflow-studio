@@ -1,5 +1,7 @@
 //! An independent, muted sample of the audience path. Only the operator's
 //! explicit viewer URL reaches this worker. It never sees the publish key.
+mod programme;
+
 use crate::{AacRate, Endpoint, Result};
 use mp4_atom::{Codec, Decode, Ftyp, Mdat, Moof, Moov};
 use sapflow_hls::{
@@ -18,7 +20,7 @@ use symphonia_core::{
     formats::Packet,
 };
 
-const ADDRESS: &str = "Use a Sapflow HTTPS playlist without a key or query.";
+const ADDRESS: &str = "Use a Sapflow or public stereo HTTPS playlist without a key or query.";
 const STALE: Duration = Duration::from_secs(5);
 
 pub struct Viewer(String);
@@ -29,7 +31,7 @@ impl Viewer {
             return Err(ADDRESS);
         }
         let (base, name) = value.rsplit_once('/').ok_or(ADDRESS)?;
-        if !matches!(name, "index.m3u8" | MEDIA_PLAYLIST) {
+        if !matches!(name, "index.m3u8" | MEDIA_PLAYLIST | programme::PLAYLIST) {
             return Err(ADDRESS);
         }
         let (scheme, rest) = base.split_once("://").ok_or(ADDRESS)?;
@@ -41,6 +43,20 @@ impl Viewer {
             return Err(ADDRESS);
         }
         Endpoint::parse(&format!("rtmps://{authority}/live")).map_err(|_| ADDRESS)?;
+        if name == programme::PLAYLIST {
+            let (Some("live-programme"), Some(event), None) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(ADDRESS);
+            };
+            if !(1..=120).contains(&event.len())
+                || !event
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            {
+                return Err(ADDRESS);
+            }
+        }
         for dir in parts {
             if matches!(dir, "" | "." | "..")
                 || !dir
@@ -53,7 +69,12 @@ impl Viewer {
         Ok(Self(value.to_owned()))
     }
 
+    pub fn is_public_programme(&self) -> bool {
+        self.0.rsplit('/').next() == Some(programme::PLAYLIST)
+    }
+
     pub fn start(self) -> Result<Listener> {
+        let public_programme = self.is_public_programme();
         let (cancel, stop) = mpsc::channel();
         let health = Arc::new(Mutex::new(Health::default()));
         let indicator = health.clone();
@@ -62,11 +83,12 @@ impl Viewer {
             .spawn(move || {
                 let mut reader = Reader::new(self);
                 while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    let started = Instant::now();
                     let sample = reader.check(&stop);
                     indicator
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .update(sample, Instant::now());
+                        .update(sample, started);
                     // Confirm that a new playlist is advancing promptly.
                     // A full poll interval here can hide a missing channel
                     // at the start of a performance or after reconnecting.
@@ -84,6 +106,7 @@ impl Viewer {
             })
             .map_err(|_| "Cannot start the audience check.")?;
         Ok(Listener {
+            public_programme,
             _cancel: cancel,
             health,
         })
@@ -91,11 +114,16 @@ impl Viewer {
 }
 
 pub struct Listener {
+    public_programme: bool,
     _cancel: mpsc::Sender<()>,
     health: Arc<Mutex<Health>>,
 }
 
 impl Listener {
+    pub fn is_public_programme(&self) -> bool {
+        self.public_programme
+    }
+
     pub fn state(&self) -> ListenState {
         self.health
             .lock()
@@ -201,6 +229,7 @@ struct Reader {
     agent: ureq::Agent,
     url: String,
     last: Option<(String, u64)>,
+    programme: programme::Probe,
     init: Option<(String, [u8; 2])>,
 }
 
@@ -225,6 +254,7 @@ impl Reader {
             agent,
             url: viewer.0,
             last: None,
+            programme: programme::Probe::default(),
             init: None,
         }
     }
@@ -247,6 +277,13 @@ impl Reader {
         };
         let (base, name) = self.url.rsplit_once('/')?;
         let first = get(&self.url, 128 << 10)?;
+        if name == programme::PLAYLIST {
+            return self
+                .programme
+                .check(std::str::from_utf8(&first).ok()?, |segment| {
+                    get(&format!("{base}/{segment}"), 96 << 10)
+                });
+        }
         let playlist = if name == "index.m3u8" {
             if !std::str::from_utf8(&first)
                 .ok()?

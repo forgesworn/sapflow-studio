@@ -121,6 +121,8 @@ pub(super) struct Picture {
     key: u64,
     last: Option<u64>,
     attempted: u64,
+    fresh: Option<u64>,
+    slate: bool,
     yuv: YUVBuffer,
     scratch: Vec<u8>,
 }
@@ -175,6 +177,8 @@ impl Picture {
             key: 0,
             last: None,
             attempted: 0,
+            fresh: None,
+            slate: false,
             yuv: YUVBuffer::new(1280, 720),
             scratch: Vec::new(),
         })
@@ -197,6 +201,11 @@ impl Picture {
             }
         }
         self.yuv.read_rgb8(RgbSliceU8::new(&rgb, (1280, 720)));
+        if self.slate {
+            self.request_keyframe();
+        }
+        self.slate = false;
+        self.fresh = Some(ms);
         self.compress(ms, rate)
     }
 
@@ -204,9 +213,20 @@ impl Picture {
     // briefly stalls, advance that clock with the most recent image. Reuse
     // the converted pixels, never replay a compressed reference frame.
     pub fn hold(&mut self, ms: u64) -> Result<Option<Packet>> {
-        if ms <= self.attempted || self.last.is_none_or(|last| ms - last < 180) {
+        if ms <= self.attempted || self.last.is_some_and(|last| ms.saturating_sub(last) < 180) {
             return Ok(None);
         }
+        if self.last.is_none() && ms < 500 {
+            return Ok(None);
+        }
+        if !self.slate && ms.saturating_sub(self.fresh.unwrap_or(0)) >= 500 {
+            let pixels = vec![22; 1280 * 720 * 3];
+            self.yuv.read_rgb8(RgbSliceU8::new(&pixels, (1280, 720)));
+            self.request_keyframe();
+            self.slate = true;
+        }
+        // Even the first slate is presented at this AAC timestamp. Only
+        // the publisher moves its decode time to the start of the stream.
         self.compress(ms, self.rate)
     }
 
@@ -275,6 +295,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn holds_then_uses_neutral_picture_and_returns_at_a_keyframe() {
+        let mut encoder = Picture::new(4_000_000).unwrap();
+        let frame = crate::portable::picture::Pattern::new().frame(0).unwrap();
+        assert!(encoder.hold(490).unwrap().is_none());
+        assert!(matches!(
+            encoder.hold(512).unwrap(),
+            Some(Packet::Picture { avcc: Some(_), .. })
+        ));
+        assert!(encoder.slate);
+        // The first slate was sent at 512 ms. The next AAC packet must
+        // respect the same 180 ms hold interval as later packets.
+        assert!(encoder.hold(533).unwrap().is_none());
+        assert!(encoder.hold(691).unwrap().is_none());
+        assert!(matches!(
+            encoder.encode(&frame.jpeg, 720, 4_000_000).unwrap(),
+            Some(Packet::Picture { avcc: Some(_), .. })
+        ));
+        assert!(!encoder.slate);
+        encoder.hold(910).unwrap();
+        assert!(!encoder.slate);
+        encoder.hold(1320).unwrap();
+        assert!(encoder.slate);
+    }
+
+    #[test]
     fn raw_aac_timing_covers_every_input_sample_including_a_partial_tail() {
         for (channels, rate) in [(1, 44100), (1, 48000), (2, 44100), (2, 48000)] {
             let mut music = Music::new(Format { channels, rate }).unwrap();
@@ -325,6 +370,7 @@ mod tests {
             .map(|i| (i as f32 * std::f32::consts::TAU * 440. / 44100.).sin() * 0.3)
             .collect();
         for ms in (0..2000).step_by(200) {
+            let ms = ms + sound.lead_ms();
             stream
                 .push(
                     ms,

@@ -24,13 +24,19 @@ pub(super) fn review(alerts: Alerts) -> String {
 
 /// Keep storage advice in the same fixed strip as the sound warnings.
 pub(super) fn drive(ui: &mut Ui, drive: studio_audio::Drive) -> bool {
-    let message = if drive.overflow {
-        "WAV buffer full   ·   Recording incomplete   ·   Keep Studio open to save earlier audio"
-            .into()
+    let (message, short) = if drive.overflow {
+        (
+            "WAV buffer full   ·   Recording incomplete   ·   Keep Studio open to save earlier audio"
+                .to_owned(),
+            "Buffer full · WAV incomplete · Keep Studio open".to_owned(),
+        )
     } else if drive.pending_ms >= 1000 {
-        format!(
-            "WAV buffering   ·   {:.1} s waiting for the drive   ·   Keep Studio open",
-            drive.pending_ms as f64 / 1000.
+        let seconds = drive.pending_ms as f64 / 1000.;
+        (
+            format!(
+                "WAV buffering   ·   {seconds:.1} s waiting for the drive   ·   Keep Studio open"
+            ),
+            format!("WAV {seconds:.1} s behind · Keep Studio open"),
         )
     } else if let Some(seconds) = drive.low_seconds {
         let time = if seconds < 60 {
@@ -38,15 +44,21 @@ pub(super) fn drive(ui: &mut Ui, drive: studio_audio::Drive) -> bool {
         } else {
             format!("about {} min", seconds / 60)
         };
-        format!("Low space   ·   {time} of WAV left   ·   Check your backup recorder")
+        (
+            format!("Low space   ·   {time} of WAV left   ·   Check your backup recorder"),
+            format!("Low space · {time} of WAV left"),
+        )
     } else {
         return false;
     };
-    let area = ui.max_rect().expand2(vec2(15., 0.));
-    ui.painter().rect_filled(area, 0, GOLD);
-    ui.label(RichText::new("CHECK DRIVE").monospace().color(INK).strong());
-    ui.separator();
-    ui.label(RichText::new(message).color(INK).strong());
+    warning_strip(ui, "CHECK DRIVE");
+    let visible = if ui.available_width() < 560. {
+        &short
+    } else {
+        &message
+    };
+    ui.add(Label::new(RichText::new(visible).color(INK).strong()).truncate())
+        .on_hover_text(message);
     true
 }
 
@@ -70,17 +82,23 @@ impl Banner {
                 return false;
             }
             tag(ui, "REVIEW AUDIO", GOLD);
-            ui.label(review(alerts));
+            ui.add(Label::new(review(alerts)).truncate());
             return true;
         }
         if stalled {
-            return warning(ui, "Audio input stalled", "Check the mixer connection.");
+            return warning(
+                ui,
+                "Audio input stalled",
+                "Check the mixer connection.",
+                "Check mixer cable",
+            );
         }
         if alerts.waiting {
             return warning(
                 ui,
                 "No sound yet",
                 "Check the mixer if the set has started.",
+                "Check mixer",
             );
         }
         let Some(last) = alerts.latest else {
@@ -91,20 +109,28 @@ impl Banner {
                 return false;
             }
             tag(ui, "SOUND RETURNED", TEAL);
-            ui.label(format!(
+            let detail = format!(
                 "Review {:.1} s from {}",
                 end.saturating_sub(last.start_ms) as f64 / 1000.,
                 clock(last.start_ms)
-            ));
+            );
+            let visible = if ui.available_width() < 272. {
+                format!("From {}", clock(last.start_ms))
+            } else {
+                detail.clone()
+            };
+            ui.label(visible).on_hover_text(detail);
             if ui.small_button("Dismiss").clicked() {
                 self.dismissed = alerts.count;
             }
             return true;
         }
-        let action = match last.quiet {
-            Quiet::Left => "Check the left cable and pan.",
-            Quiet::Right => "Check the right cable and pan.",
-            Quiet::Both | Quiet::Mono => "Check the mixer output and mute.",
+        let (action, short) = match last.quiet {
+            Quiet::Left => ("Check the left cable and pan.", "Check cable and pan"),
+            Quiet::Right => ("Check the right cable and pan.", "Check cable and pan"),
+            Quiet::Both | Quiet::Mono => {
+                ("Check the mixer output and mute.", "Check mixer and mute")
+            }
         };
         warning(
             ui,
@@ -113,6 +139,7 @@ impl Banner {
                 "·   Warning for {} s   ·   {action}",
                 ms.saturating_sub(last.start_ms) / 1000
             ),
+            short,
         )
     }
 }
@@ -126,13 +153,32 @@ fn side(quiet: Quiet) -> &'static str {
     }
 }
 
-fn warning(ui: &mut Ui, title: &str, detail: &str) -> bool {
-    let area = ui.max_rect().expand2(vec2(15., 0.));
+/// The independent desk may already have painted the master, backup and
+/// channel states. Colour only the remaining strip, leaving those untouched.
+fn warning_strip(ui: &mut Ui, label: &str) {
+    let mut area = ui.max_rect().expand2(vec2(15., 0.));
+    let start = ui.available_rect_before_wrap().left();
+    if start > ui.max_rect().left() {
+        area.min.x = start;
+        ui.add_space(8.);
+    }
     ui.painter().rect_filled(area, 0, GOLD);
-    ui.label(RichText::new("CHECK AUDIO").monospace().color(INK).strong());
-    ui.separator();
+    if ui.available_width() >= 450. {
+        ui.label(RichText::new(label).monospace().color(INK).strong());
+        ui.separator();
+    }
+}
+
+fn warning(ui: &mut Ui, title: &str, detail: &str, short: &str) -> bool {
+    warning_strip(ui, "CHECK AUDIO");
     ui.label(RichText::new(title).size(16.).strong().color(INK));
-    ui.label(RichText::new(detail).color(INK));
+    let visible = if ui.available_width() < 365. {
+        short
+    } else {
+        detail
+    };
+    ui.add(Label::new(RichText::new(visible).color(INK)).truncate())
+        .on_hover_text(detail);
     true
 }
 
