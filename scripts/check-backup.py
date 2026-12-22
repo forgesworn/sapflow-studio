@@ -29,8 +29,9 @@ def check(root, backup, mode):
         assert 96000 <= len(prefix) // 6 < 100800 and pcm.startswith(prefix)
     else:
         assert (good / wav).read_bytes() == (other / wav).read_bytes()
-    portable = (folder / "Video.mkv").exists()
-    local = sound(folder / ("Video.mkv" if portable else "Video.mp4"))
+    portable = (folder / "Video-001.mkv").exists() or (folder / "Video.mkv").exists()
+    name = ("Video-001.mkv" if (folder / "Video-001.mkv").exists() else "Video.mkv") if portable else ("Video-001.mp4" if (folder / "Video-001.mp4").exists() else "Video.mp4")
+    local = sound(folder / name)
     assert abs(local - n) < 4096, (local, n)
     stream = folder / "Stream.mp4"
     received = sound(stream) - (1024 if portable else 1088)

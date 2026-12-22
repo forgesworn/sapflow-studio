@@ -391,16 +391,17 @@ def run(exe, server, duration, root, outage=False, audience=None):
             time.sleep(grace + 1)
             [take] = root.glob("Video test *")
             wav, frames = verify_master(take, verify, client, duration)
-            print("Local movie", report(take/"Video.mp4"), flush=True)
+            movie_path = take / ("Video-001.mp4" if (take / "Video-001.mp4").exists() else "Video.mp4")
+            print("Local movie", report(movie_path), flush=True)
             if audit:
-                verify_movie(root, take/"Video.mp4", wav)
+                verify_movie(root, movie_path, wav)
             if "STUDIO_TEST_DESK" in client:
                 # Decode the actual programme on both sides of the card.
                 levels = []
                 for at in [23, 25, 28]:
                     grey = subprocess.check_output([
                         "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-ss", str(at),
-                        "-i", take/"Video.mp4", "-an", "-frames:v", "1", "-vf", "scale=1:1,format=gray",
+                        "-i", movie_path, "-an", "-frames:v", "1", "-vf", "scale=1:1,format=gray",
                         "-f", "rawvideo", "-"], timeout=15)
                     assert len(grey) == 1
                     levels.append(grey[0])
@@ -436,7 +437,7 @@ def run(exe, server, duration, root, outage=False, audience=None):
                     trace, sum(frames), delivery)
                 if "STUDIO_TEST_PICTURE_CLOCK" in client:
                     runpy.run_path(str(Path(__file__).with_name("check-picture-clock.py")))["verify"](
-                        take / "Video.mp4", parts, sum(frames), delivery["encoded_audio"], "STUDIO_TEST_DESK" in client)
+                        movie_path, parts, sum(frames), delivery["encoded_audio"], "STUDIO_TEST_DESK" in client)
             assert delivery["sender_finished_normally"]
             assert delivery["expired_units"] == delivery["outside_tail_units"] == 0
             if outage == "--retained":

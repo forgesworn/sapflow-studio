@@ -185,7 +185,8 @@ def record(home, exe, seconds):
                 proc.wait()
     if proc.returncode or "Hardware H.264 confirmed" not in text:
         raise RuntimeError("Studio hardware capture failed")
-    [studio] = home.glob("Video test */Video.mp4")
+    files = list(home.glob("Video test */Video-001.mp4")) or list(home.glob("Video test */Video.mp4"))
+    [studio] = files
     print("Studio take complete", flush=True)
     return studio, obs_take(home, seconds)
 

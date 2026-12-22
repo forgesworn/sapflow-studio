@@ -36,7 +36,7 @@ def verify(root):
         "aac", "48000", 2, "1/48000"), track
     pts = [int(packet["pts"]) for packet in probe["packets"]]
     assert pts and all(b - a == 1024 for a, b in zip(pts, pts[1:])), "non-contiguous AAC"
-    if (master.parent / "Video.mp4").exists():
+    if (master.parent / "Video-001.mp4").exists() or (master.parent / "Video.mp4").exists():
         video["stream_length"](master, recording)
         video["attack"](master, recording)
         video["stereo"](recording)

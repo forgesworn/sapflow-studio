@@ -19,7 +19,7 @@ host = "127.0.0.1"
 
 
 def local_check(root, skipped=()):
-    if list(root.glob("Video test */Video.mkv")):
+    if list(root.glob("Video test */Video-001.mkv")) or list(root.glob("Video test */Video.mkv")):
         return portable["local"](root)
     return video["check"](root, skipped=skipped)
 
@@ -29,7 +29,7 @@ def check_private(exe, silent):
         root = Path(tmp)
         args = ["--silent"] if silent else ["--long"]
         subprocess.run([exe, tmp, "--rehearse", *args], check=True, timeout=25)
-        if list(root.glob("Video test */Video.mkv")):
+        if list(root.glob("Video test */Video-001.mkv")) or list(root.glob("Video test */Video.mkv")):
             return portable["rehearsal"](root, silent)
         frames = video["check"](root, silent=silent)
         [copy] = root.glob("Video test */Stream.mp4")
@@ -147,7 +147,7 @@ def check_server(exe, server, mode, secure=None):
                                     assert len(chunk) > 100
                                     output.write(chunk)
                             assert publisher.poll() is None
-                            if list(root.glob("Video test */Video.mkv")):
+                            if list(root.glob("Video test */Video-001.mkv")) or list(root.glob("Video test */Video.mkv")):
                                 assert not stream_gap, "Encoder test requires Mac hardware"
                                 portable["received"](root / "viewer.mp4", "HLS during send", minimum=3)
                             else:
@@ -169,7 +169,7 @@ def check_server(exe, server, mode, secure=None):
                     [wav] = root.glob("Video test */Audio-001.wav")
                     frames = (wav.stat().st_size - 60) // 6
                     assert frames >= 12 * 48000
-                    if list(root.glob("Video test */Video.mp4")):
+                    if list(root.glob("Video test */Video-001.mp4")) or list(root.glob("Video test */Video.mp4")):
                         frames //= 1600
                     assert b"After drive incident" in wav.with_name("Cues.jsonl").read_bytes()
                     print("Low space during server broadcast", flush=True)
@@ -182,7 +182,7 @@ def check_server(exe, server, mode, secure=None):
                     def recorded():
                         return list(root.glob("recordings/live/event-studio/*.mp4"))
                     [recording] = wait_for(recorded)
-                    if list(root.glob("Video test */Video.mkv")):
+                    if list(root.glob("Video test */Video-001.mkv")) or list(root.glob("Video test */Video.mkv")):
                         portable["received"](recording, "Sapflow recording", samples=frames, stopped=mode=="stop")
                         if secure and secure[2] == "pressure":
                             portable["pressure"](recording)
@@ -195,10 +195,11 @@ def check_server(exe, server, mode, secure=None):
                     video["attack"](master, recording)
                     assert received <= frames
                     if stream_gap or secure and secure[2]=="pressure":
-                        [original]=root.glob("Video test */Video.mp4")
+                        originals = list(root.glob("Video test */Video-001.mp4")) or list(root.glob("Video test */Video.mp4"))
+                        [original]=originals
                         def rates(path):
                             streams=json.loads(video["decode"]("ffprobe","-v","error","-show_streams","-of","json",path))["streams"]
-                            return {s["codec_name"]:int(s["bit_rate"]) for s in streams}
+                            return {s["codec_name"]:int(s["bit_rate"]) for s in streams if s.get("codec_type") in ("video","audio") and "bit_rate" in s}
                         local,remote=rates(original),rates(recording)
                         print("Measured local and received bitrates",local,remote,flush=True)
                         if stream_gap:

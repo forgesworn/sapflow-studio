@@ -15,7 +15,8 @@ decode = movie["decode"]
 
 
 def local(root, silent=False):
-    path, = root.glob("Video test */Video.mkv")
+    files = list(root.glob("Video test */Video-001.mkv")) or list(root.glob("Video test */Video.mkv"))
+    path, = files
     cue, = [json.loads(line) for line in path.with_name("Cues.jsonl").read_text().splitlines()]
     assert cue["title"] == "Test cue" and 1200 <= cue["movie_ms"] <= 2000, cue
     if silent:

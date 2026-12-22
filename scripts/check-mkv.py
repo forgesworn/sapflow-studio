@@ -79,7 +79,8 @@ def check(path):
 
 
 def check_pressure(folder):
-    path, = folder.glob("*/Video.mkv")
+    files = list(folder.glob("*/Video-001.mkv")) or list(folder.glob("*/Video.mkv"))
+    path, = files
     frames = probe(path, "-show_frames", "-select_streams", "v")["frames"]
     assert len(frames) == 6
     with wave.open(str(path.with_name("Audio-001.wav")), "rb") as wav:
@@ -93,7 +94,7 @@ def check_pressure(folder):
 
 
 if __name__ == "__main__":
-    files = list(Path(sys.argv[1]).glob("*/Video.mkv"))
+    files = list(Path(sys.argv[1]).glob("*/Video-001.mkv")) or list(Path(sys.argv[1]).glob("*/Video.mkv"))
     assert len(files) == 2, "Pass a fresh directory containing one movie-check run"
     assert sorted(check(path) for path in files) == [False, True]
     if len(sys.argv) > 2:
