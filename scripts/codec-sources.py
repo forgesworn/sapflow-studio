@@ -39,7 +39,7 @@ def collect(folder):
     (folder / "README.txt").write_text(
         "These are the exact codec source archives used for this private preview.\n"
         "Each .crate file is a gzip-compressed tar archive. Extract with tar -xzf followed by its name.\n"
-        "Sapflow includes the fmp4-kit writer under MIT. See fmp4-kit-LICENSE.txt.\n"
+        "Sapflow includes fmp4-kit, mpegts-kit and bitstream-kit under the same MIT licence. See fmp4-kit-LICENSE.txt.\n"
         "All platforms use Symphonia for the optional viewer sound check. The unmodified source code\n"
         "is here in symphonia-core and symphonia-codec-aac archives under MPL 2.0. See MPL-2.0.txt.\n"
         "Linux and Windows also use the following encoders.\n"

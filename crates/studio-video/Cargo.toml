@@ -27,4 +27,4 @@ windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation", "Win3
 cc = "1"
 
 [dev-dependencies]
-sapflow-rtmp = { git = "https://github.com/forgesworn/sapflow.git", rev = "f76e970e5f3c81bc9187a9858094ecafb834d50d" }
+sapflow-rtmp = { git = "https://github.com/forgesworn/sapflow.git", rev = "5600168435ba9fbf39b4a348bfe6b38af264dd4d" }

@@ -863,8 +863,8 @@ mod tests {
         // Plain RTMP address must remain strictly refused by Endpoint::parse even with HEVC enabled.
         assert!(Endpoint::parse("rtmp://example.invalid/live").is_err());
 
-        // Real sapflow-rtmp Connection does not advertise fourCcList: ["hvc1"].
-        // Broadcast must detect that cleanly and fall back to H.264.
+        // Sapflow offers hvc1, so take it out of the reply to stand in for a
+        // server that does not. Broadcast must fall back to H.264.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -872,6 +872,7 @@ mod tests {
             let mut saw_fallback_connect = false;
             let mut got_avc = false;
             let mut got_aac = false;
+            let mut withheld = 0;
             for attempt in 0..2 {
                 let (mut tcp, _) = listener.accept().unwrap();
                 tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -901,13 +902,17 @@ mod tests {
                             _ => {}
                         }
                     }
-                    let out = conn.take_output();
+                    let mut out = conn.take_output();
+                    while let Some(at) = out.windows(4).position(|w| w == b"hvc1") {
+                        out[at..at + 4].copy_from_slice(b"none");
+                        withheld += 1;
+                    }
                     if !out.is_empty() {
                         let _ = tcp.write_all(&out);
                     }
                 }
             }
-            (saw_fallback_connect, got_avc, got_aac)
+            (saw_fallback_connect, got_avc, got_aac, withheld)
         });
 
         let mut target = LocalServer::new(addr.port(), "fallback").unwrap();
@@ -938,7 +943,73 @@ mod tests {
             .unwrap();
         broadcast.finish().unwrap();
 
-        let (saw_fallback_connect, got_avc, got_aac) = server.join().unwrap();
+        let (saw_fallback_connect, got_avc, got_aac, withheld) = server.join().unwrap();
         assert!(saw_fallback_connect && got_avc && got_aac);
+        assert_eq!(withheld, 1, "the server's HEVC offer was not withheld");
+    }
+
+    #[test]
+    fn enhanced_rtmp_sends_hevc_to_sapflow() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut conn = Connection::new(1);
+            let mut buf = [0u8; 4096];
+            let mut pictures = Vec::new();
+            let mut finished = false;
+            while !finished {
+                let n = match tcp.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                conn.feed(&buf[..n]).unwrap();
+                while let Some(ev) = conn.poll().unwrap() {
+                    match ev {
+                        Event::Publish { .. } => conn.accept_publish(),
+                        Event::Video { data, .. } => pictures.push(data),
+                        Event::Finished => finished = true,
+                        _ => {}
+                    }
+                }
+                let _ = tcp.write_all(&conn.take_output());
+            }
+            pictures
+        });
+
+        let mut target = LocalServer::new(addr.port(), "hevc").unwrap();
+        target.video_codec = StreamCodec::Hevc;
+        let mut broadcast = Broadcast::open(
+            Destination::Local(target),
+            Some(AacRate::Hz48000),
+            Progress::default(),
+        )
+        .unwrap();
+        assert_eq!(broadcast.negotiated_codec(), StreamCodec::Hevc);
+        broadcast
+            .push(
+                0,
+                Packet::HevcPicture {
+                    hvcc: Some(vec![1, 2, 3, 4]),
+                    data: vec![0, 0, 0, 1, 0x26, 0x01],
+                },
+            )
+            .unwrap();
+        broadcast.push(0, Packet::Sound(vec![1, 2])).unwrap();
+        broadcast
+            .push(
+                33,
+                Packet::HevcPicture {
+                    hvcc: None,
+                    data: vec![0, 0, 0, 1, 0x02, 0x01],
+                },
+            )
+            .unwrap();
+        broadcast.finish().unwrap();
+
+        let pictures = server.join().unwrap();
+        assert!(!pictures.is_empty() && pictures.iter().all(|tag| &tag[1..5] == b"hvc1"));
     }
 }

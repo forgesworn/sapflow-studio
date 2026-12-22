@@ -146,7 +146,7 @@ def collect(folder, target, compiled):
     if not required <= names or names & portable != (set() if target == MAC else portable):
         raise ValueError("Unexpected target runtime graph")
     for notice in ("fmp4-kit-LICENSE.txt", "MPL-2.0.txt"):
-        add("Bundled fmp4-kit and Symphonia", notice, (LICENCES / notice).read_bytes())
+        add("Bundled fmp4-kit, mpegts-kit, bitstream-kit and Symphonia", notice, (LICENCES / notice).read_bytes())
     shutil.copyfile(standard_notices(target, add), folder / "Rust-library-COPYRIGHT.html")
     with (folder / "THIRD_PARTY_NOTICES.txt").open("wb") as out:
         for sha, text in texts.items():

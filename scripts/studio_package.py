@@ -205,7 +205,7 @@ def prepare(target, temp, dest):
         "Keep the previous version and recordings separate. Test with a copy of your show.\n"
         "Start with Guides/LIVE-CONTROLS.md for sound, picture and safety checks.\n"
         "See inventory.json for the frozen Cargo runtime graph, direct system imports and notices.\n"
-        "THIRD_PARTY_NOTICES.txt includes fmp4-kit and MPL 2.0 for Symphonia.\n"
+        "THIRD_PARTY_NOTICES.txt includes fmp4-kit, mpegts-kit, bitstream-kit and MPL 2.0 for Symphonia.\n"
         "Codec sources contains the unmodified .crate archives. Open these with tar -xzf.\n"
         + ("" if target == MAC else
            "This build uses OpenH264 built from source. The Rust port of FDK AAC is a Third-Party "
