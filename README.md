@@ -19,9 +19,15 @@ programme cards and isolated mono tracks.
 **Save venue…** records the mode, camera name and mixer name in a new file.
 **Open venue…** requires exactly one match for each name. Recheck the cables
 and start preview yourself. In **Programme mix…**, choose **Save applied mix…**
-to keep the routing separately. **Load mix…** opens a draft. Review the
-programme pair, room mic, dry tracks and private pre-roll before applying.
-Keep both files private. They omit keys and folders.
+to keep the routing separately (including any operator-named dry stems).
+**Load mix…** opens a draft. Review the programme pair, room mic, dry tracks
+and private pre-roll before applying. For multi-venue setups, **Import bundle…**
+and **Export bundle…** read and write a portable `studio-tour-bundle-1` JSON
+file holding venue device names, mix routing and dry stem names, and prepared
+interval cards (strictly omitting keys, passphrases, stream addresses, device
+IDs and local paths). Importing populates drafts only and never opens capture,
+applies a mix or cuts a card on air automatically.
+Keep all three file types private.
 To connect a V4V show, choose **Download Sapflow Studio setup** in the
 organiser view, then **Import V4V event…** in Stream setup. Check both
 addresses and enter the stream key separately. For a second receiver, see
@@ -32,8 +38,8 @@ addresses and enter the stream key separately. For a second receiver, see
 1. Choose **Video & stream…**, your camera and your mixer under **Sound**, then **Start preview → Gig check…**. This opens the checks without recording or connecting to a server. **No audio** makes a silent take. **Test pattern** uses generated tones and leaves your mixer untested.
 2. Send sound down the left cable, then the right. Check **L** and **R** against the mixer. Play the loudest passage with both channels up. If Studio reports a quiet side, check the cable, pan and routing. Matching channels may be intentional mono. If sound may cancel, check polarity and listen in mono.
 3. Leave room for louder passages. Held peaks turn amber at −3 dBFS. A full-scale sample shows **CLIP** on the affected side. Lower the mixer gain, then use **Reset peaks** in Gig check or **Check again** on the desk to clear the preview readings. Starting a take resets them automatically. Clips stay visible throughout the take.
-4. Select **Choose main folder…**. For a second copy, select **Back up WAV…** and choose a separate drive. Look for **Write passed** for each folder. Allow room for video on the main drive.
-5. Choose **Rehearse privately**. Play for at least five seconds and stop. Listen to the WAV and received `Stream.mp4` on headphones. Check stereo placement, the opening note and sync against a clap. For the same inputs and audio format, **New take → Start preview** shows **Last rehearsal** after Studio saved the WAV, received the private stream and detected sustained signal on each selected channel without clipping or a quiet passage warning. Changing the routing clears that check. Extra channels need a fresh manual rehearsal.
+4. Select **Choose main folder…**. Studio estimates combined video, WAV and dry-stem recording time from free space on the selected volume, and offers **Test card speed** (a 64 MB non-compressible probe removed immediately) reporting sustained MB/s and SD speed class (`V30` / `V60` / `V90`) against your chosen archive bitrate. For a second copy, select **Back up WAV…** (and optionally **Mirror video** for best-effort video mirroring) on a separate drive. Look for **Write passed** for each folder.
+5. Choose **Rehearse privately**. Play for at least five seconds and stop. Listen to the WAV and received `Stream.mp4` on headphones (tap **H** to toggle headphone mute safely without starting unconsented output). Check stereo placement, the opening note and sync against a clap or the built-in **Calibrate A/V sync** flash and pulse test, adjusting the pre-take **A/V sync offset** (`-500` to `+500 ms`) if needed before locking a take. For the same inputs and audio format, **New take → Start preview** shows **Last rehearsal** after Studio saved the WAV, received the private stream and detected sustained signal on each selected channel without clipping or a quiet passage warning. Changing the routing or video settings clears that check. Extra channels need a fresh manual rehearsal.
 6. For a real broadcast, use **Stream setup…** in Gig check or **Stream to server…** on the desk. Check the destination, live sound, drives, rehearsal and connection before choosing **Send and record**. Monitor the receiver independently.
 
 Studio writes, syncs and removes a 4 KiB test file in a temporary subfolder on each selected volume. This happens in the background. After a minute, refresh the reading with **Recheck drives** or **Recheck first**. Confirm the results and choose the action again. Rechecking alone cannot start a rehearsal or broadcast. A short write cannot establish sustained speed or reserve space. A failed write, a backup on the main volume or 15 minutes or less of estimated WAV space on either selected drive prevents starting from Gig check. Change the backup drive or use **Remove** to proceed with one copy.
@@ -44,19 +50,19 @@ During a take, watch **24-bit WAV** and **Stream** separately. After a second wi
 
 ## If the laptop struggles
 
-**Stream frames skipped** means Studio left pictures out of the stream. **Local frames skipped** on Mac refers to the movie. A private Mac rehearsal shares the movie encoder, so the same skipped pictures can show in both counts. The picture may hold briefly. Check that the WAV clock and receiver are still advancing. If the count keeps climbing, close other heavy apps and watch the receiver.
+**Stream frames skipped** means Studio left pictures out of the stream. **Local frames skipped** refers to the local movie encoder. A private Mac rehearsal shares the movie encoder when capture and stream profiles match, so the same skipped pictures can show in both counts. The picture may hold briefly. Check that the WAV clock and receiver are still advancing. If the count keeps climbing, close other heavy apps and watch the receiver.
 
-On Windows and Linux the stream encoder can queue up to three seconds of audio or 512 blocks, whichever comes first. At 48 kHz stereo that takes about 1.15 MB for the sound. As the queue fills, Studio spends less time refreshing the preview and skips older stream pictures before decoding them. On Mac a full hardware video queue skips incoming pictures. A separate server stream and the local movie can do this independently.
+On Linux and Windows, the stream encoder can queue up to three seconds of audio or 512 blocks, whichever comes first (about 1.15 MB at 48 kHz stereo). As the queue fills, Studio steps down stream resolution, frame rate and bitrate or drops stale stream frames rather than stalling the local 24-bit WAV. On Mac, hardware queues skip incoming pictures cleanly before blocking audio.
 
-The AAC target stays at 320 kb/s stereo. The WAV keeps its own 24-bit recording path. A sustained stall, encoder error, missing input or full drive can still interrupt a take. Check the individual results after saving and listen to both copies.
+The AAC target stays at 320 kb/s stereo by default, with an opt-in **Use 192 kb/s AAC for severe 4G links** mode when sending over constrained cellular uplinks. The WAV keeps its own 24-bit recording path. A sustained stall, encoder error, missing input or full drive can still interrupt a take. Check the individual results after saving and listen to both copies.
 
 ## Keep a second WAV on another drive
 
-Before the take, select **Back up WAV…** in the camera preview or **Record audio…**. Choose a folder on a separate drive, then choose the main recording folder as usual. Allow around 1.04 GB per hour on each drive for 48 kHz stereo WAV, plus video and stream files on the main drive. **Remove** switches back to one WAV. Choose again for each new take.
+Before the take, select **Back up WAV…** in the camera preview or **Record audio…**. Choose a folder on a separate drive, then choose the main recording folder as usual. Allow around 1.04 GB per hour on each drive for 48 kHz stereo WAV, plus video and stream files on the main drive. When **Back up WAV…** is active on the camera desk, you can also tick **Mirror video** for best-effort secondary video mirroring. **Remove** switches back to one destination. Choose again for each new take.
 
 Studio checks for different mounted volumes and checks the chosen backup volume again at start. If it cannot open the requested backup, it refuses to start recording or sending. Two volumes can still share the same physical disk. Use separate hardware and keep an independent recorder for an irreplaceable show.
 
-- The backup folder starts with `WAV backup -` and the main take name. It gets its own 24-bit WAV parts, timed cues and any audio check report. Both writers get the same input samples. Video and private stream files stay on the main drive.
+- The backup folder starts with `WAV backup -` and the main take name. It gets its own 24-bit WAV parts, timed cues and any audio check report (plus mirrored video parts only when **Mirror video** is enabled). Both WAV writers get the same input samples; **Mirror video** sheds frames rather than ever delaying the WAV or primary video.
 - Watch **Main WAV** and **Backup**. **Behind** means the backup has at least a second of audio queued. **Low space** on the backup calls for attention. The main recording and picture continue. Each writer has its own 30-second limit. If one stops accepting blocks, the other continues. A failed WAV cannot resume later in the take.
 - Wait for both results before disconnecting a drive. **Check files** can mean one complete WAV and one incomplete WAV. On the camera desk use **Copy backup folder path**. For audio alone, the save dialogue gives both results and **Record audio…** has **Copy backup path**. Check cue logs as well as listening to the end.
 - A second drive cannot compensate for lost input, a bad mix, a whole-machine failure or a filesystem call that never returns. A stuck drive can delay finishing even after the other WAV has saved.
@@ -87,21 +93,21 @@ The list is written only at the end of a take with a detected loss, after the WA
 
 ## Record a gig on Linux or Windows
 
-1. Finish any standalone WAV take, disconnect Studio from OBS and choose **Video & stream…**. Select a camera offering **1280 × 720 Motion JPEG**. Linux uses V4L2 and Windows uses Media Foundation. Some Linux devices also list a metadata entry. If preview fails, try the other entry for that camera. For a private rehearsal without using any devices, select **Test pattern**.
-2. **Sound** starts at **No audio**. For a gig, select the mixer, choose **Start preview** and check its rate and channel count along the bottom. Studio keeps the system input rate. The first two channels or a single mono channel are the default. Use the mix controls to select channels from that input. If you expect stereo and see **Mono**, check the mixer's system settings. Send a signal to each channel separately and rehearse the loudest passage. Reduce gain at the source if it clips.
-3. Choose **Record MKV…** and select a private folder. Watch for **RECORDING**, an advancing clock and **Recording** beside **24-bit WAV** with sound selected. The MKV rate estimate appears after a few seconds. Camera JPEGs go straight into the movie. They can take much more space than H.264. Allow extra room for the separate WAV, about 1.04 GB per hour at 48 kHz stereo. Test with the actual camera and lighting before a long set.
-4. Type an act name and press Enter or use **M** for a numbered cue. Choose **Stop recording… → Stop and save** and wait for **SAVED**. **Copy folder path** helps locate the take. Open `Video.mkv` in a player that supports Motion JPEG and PCM in Matroska. Check the stereo image, beginning and end against `Audio-001.wav`. Cues are in `Cues.jsonl`.
+1. Finish any standalone WAV take, disconnect Studio from OBS and choose **Video & stream…**. Select a camera and choose a **Video format** from `720p · 30 fps` up to `4K UHD · 60 fps` or `DCI 4K · 60 fps`, requesting native `NV12`, `P010` (10-bit HLG/PQ HDR), `YUYV` or `UYVY` with `MJPEG` fallback where needed. Linux uses V4L2 with bounded non-blocking device teardown, and Windows uses Media Foundation. Some Linux devices also list a metadata entry; if preview fails, try the other entry for that camera. For a private rehearsal without using any devices, select **Test pattern**.
+2. **Sound** starts at **No audio**. For a gig, select the mixer, choose **Start preview** and check its rate and channel count along the bottom. Studio keeps the system input rate and supports PipeWire-safe capture and monitoring alongside direct ALSA `hw:` endpoints on Linux, keeping device teardown off the UI thread. The first two channels or a single mono channel are the default. Use **Programme mix…** to select channels, custom dry-stem names, room mic blend, pre-roll and monitoring.
+3. Choose an **Archive codec** (`H.264`, `HEVC (8-bit)` or `HEVC (10-bit)`) independent of **Stream output** and **Stream preset**, then choose **Record MKV…** and a private folder. Studio writes rolling parts (`Video-001.mkv`, at most 3.5 GiB per part) using hardware VAAPI/NVENC on Linux or Media Foundation/NVENC/QSV/AMF on Windows when available, falling back to MJPEG or OpenH264 only where needed. Watch for **RECORDING**, an advancing clock and **Recording** beside **24-bit WAV** with sound selected. Check SD card speed with **Test card speed** before recording high-bitrate 4K onto removable media.
+4. During the take, press **M** for numbered cues, **1**–**3** to cut to prepared interval cards A–C, **0** to return to camera, **H** to toggle headphone mute, or open **Programme title…** for lower thirds. Choose **Stop recording… → Stop and save** and wait for **SAVED**. Both MKV and fMP4 parts embed SMPTE timecode metadata, and **Export chapters…** exports cue sheets and chaptered media copies from `Cues.jsonl`. Use **Recover video…** on an interrupted MKV or fragmented MP4 part.
 
-With a mixer selected, sound drives the clock. Both the MKV soundtrack and separate WAV use the same uncompressed 24-bit PCM conversion. The WAV changes part every 30 minutes. Actual detail depends on the input and driver. A slow movie writer can skip pictures while keeping sound. If the camera stops or the movie queue fills, Studio flags the interruption and keeps the WAV running until you stop, provided the sound input and disk are still working. Subsequent cue times follow the WAV even after the movie ends. A failed input, an exhausted disk or a long stall can still cost audio. Check the files after any interruption and use **Recover WAV…** for an unfinished WAV part.
+With a mixer selected, sound drives the clock and Studio writes `Clock-check.jsonl` across Mac, Linux and Windows takes. Both the MKV soundtrack and separate WAV use the same uncompressed 24-bit PCM conversion. The WAV changes part every 30 minutes while video parts roll cleanly every 3.5 GiB. A bounded RAM write queue shields SD wear-levelling stalls; if backlog reaches the threshold or free space tightens against the combined video + WAV + stem budget, Studio sheds local video first while keeping the WAV running until you stop cleanly or on `SIGTERM`/`SIGINT`/Windows console shutdown.
 
 ## Rehearse a stream on Linux or Windows
 
-1. In **Video & stream…**, start preview with **Test pattern** or your camera and mixer. Choose **48 kHz** or **44.1 kHz** on the mixer for streaming. Studio keeps the input rate. A mono input feeds both programme channels. To keep an additional isolated mono file, choose a dry channel. With **No audio** the stream is silent.
+1. In **Video & stream…**, start preview with **Test pattern** or your camera and mixer. Choose **48 kHz** or **44.1 kHz** on the mixer for streaming. Studio keeps the input rate. A mono input feeds both programme channels. To keep additional isolated mono files with custom names, choose dry channels in **Programme mix…**. With **No audio** the stream is silent.
 2. Choose **Rehearse stream…** and a private folder. This uses a Sapflow receiver on the same computer. No stream key or internet connection is needed. Watch for the segment count to advance and check both meters. Give it at least five seconds. Stop and save.
-3. Look for **Received stream**, then use **Copy folder path** and open `Stream.mp4` in your player. Listen to the opening and ending, the stereo image and a visible clap. Compare with `Video.mkv` and the WAV. **SAVED** refers to the local recording. A failed stream can leave a partial copy.
-4. For a real destination, start a new preview, choose **Stream to server…** and follow the server steps below. For local recording only, use **Record MKV…**. MP4 recovery is available on Mac only.
+3. Look for **Received stream**, then use **Copy folder path** and open `Stream.mp4` in your player. Listen to the opening and ending, the stereo image and a visible clap (or calibrate pre-take **A/V sync offset** with **Calibrate A/V sync**). Compare with `Video-001.mkv` and `Audio-001.wav`. **SAVED** refers to the local recording. A failed stream can leave a partial copy.
+4. For a real destination, start a new preview, choose **Stream to server…** and follow the server steps below. For local recording only, use **Record MKV…**. **Recover video…** handles both fragmented `.mp4`/`.mov` and `.mkv` takes across all three platforms.
 
-The portable stream uses software H.264 and targets 320 kb/s stereo AAC-LC. The AAC encoder takes 16-bit samples. The independent 24-bit WAV and MKV soundtracks come straight from the captured samples. There is no automatic gain, compression of the dynamics or speech filtering. When the laptop gets busy, Studio skips stream pictures before encoding. During a short camera delay the stream can hold the latest picture while the sound continues. When the network slows, Studio lowers the video target. Neither changes the sound target. A sustained stall can end the stream. Check the local recording and warning messages before trying again.
+The portable stream prefers hardware H.264/HEVC encoding (VAAPI/NVENC on Linux; Media Foundation HW / NVENC / QSV / AMF on Windows) with low-resolution OpenH264 software H.264 fallback, and targets 320 kb/s stereo AAC-LC (or 192 kb/s AAC when opted in for severe 4G links). The independent 24-bit WAV and MKV soundtracks come straight from the captured samples. There is no automatic gain, compression of the dynamics or speech filtering. When the network slows, Studio steps smoothly down its resolution/fps/bitrate ladder (`4K60` down through `1080p`, `720p`, `480p` and `360p15` near 400 kb/s) cleanly before touching audio.
 
 ## Gig audio on Mac
 
@@ -128,8 +134,8 @@ The opening check only samples the received file. It cannot confirm lip-sync, lo
 1. From preview, choose **Stream to server…**. Use the same **Server** and **Stream key** fields as OBS. For a V4V gig, use the RTMPS details issued for the intended event. Keep any query parameters on the key.
 2. For **RTMPS**, enter an address such as `rtmps://stream.example.invalid/live` with your own host. Use a single application name, an optional port and no credentials in the address. The default port is 443. **Check connection** opens a TLS connection without sending the key, picture or sound. It checks reachability and the certificate. The result expires after two minutes. Only the stream itself can test publication and playback.
 3. For an existing server on this computer choose **Local RTMP** instead. Enter the port for its `live` application. This option uses unencrypted IPv4 loopback. Studio does not launch the server. Changing the destination clears the key.
-4. With sound selected, tick **Switch to audio only if the link struggles** if your receiver accepts AAC-only streams. This is off by default. You can also paste a Sapflow playback playlist in **Check audience sound**. Leave it blank to skip the check.
-5. Enter the key and select **Choose folder…** or **Review gig check** if you already chose a folder. Studio checks the drives again. Review the destination and inputs. **Back** returns to setup and **Cancel** clears the key. **Send and record** starts both outputs. The receiving server can distribute the feed immediately, retain it or replace a live stream. A test pattern sent this way can also go live.
+4. With sound selected, tick **Switch to audio only if the link struggles** if your receiver accepts AAC-only streams (off by default). Choose **Use 192 kb/s AAC for severe 4G links** only on tight cellular connections (320 kb/s remains default), and optionally tick **Prefer HEVC stream (Enhanced RTMP, H.264 fallback)** when sending to an Enhanced RTMP (`hvc1`) or HEVC SRT receiver. Studio falls back cleanly to H.264 if the server does not negotiate `hvc1` and never downgrades RTMPS to plain RTMP. You can also paste a Sapflow playback playlist in **Check audience sound**. Leave it blank to skip the check.
+5. Before starting preview or streaming, choose a **Stream preset** (**Pub / 4G**, **Venue / Fibre** or **Stadium / Master**) and optional independent **Stream output** profile (`Match capture`, `4K UHD · 60 fps`, `1080p · 60 fps`, `1080p · 30 fps`, or `720p · 30 fps`). Local archive encoding remains decoupled from stream bandwidth. Enter the key and select **Choose folder…** or **Review gig check** if you already chose a folder. Studio checks the drives again. Review the destination and inputs. **Back** returns to setup and **Cancel** clears the key. **Send and record** starts both outputs. The receiving server can distribute the feed immediately, retain it or replace a live stream. A test pattern sent this way can also go live.
 6. **Sending** means the server accepted publication and Studio wrote media to the connection. Check playback independently. **Cancel sending** during setup or **Stop sending only** during the stream leaves the local take running. End the take before trying a different destination. Studio never downgrades from RTMPS to plain RTMP.
 
 ### When the link struggles
@@ -168,6 +174,12 @@ It covers reconnects on the primary feed. It contains no credentials.
 - `unverified_handoffs` means that Studio could not establish a safe
   resend point. A crashed sender or a failed disk can leave no report.
   Don't use a missing report or a normal sender exit as proof of playback.
+- `stream_video` and `local_master` record the negotiated stream codec,
+  minimum rung reached on the adaptive ladder, capture dimensions/rate,
+  local `video_parts`, `audio_parts`, `cues_file`, `clock_check_file`,
+  and exact `outage_spans` mapped to master PCM frames so a throttled 4G
+  stream can be swapped cleanly against the intact local 4K + WAV master
+  after the show.
 
 If any check fails, keep both drives and the separate receiver files.
 Inspect the suspected interval against the local master, including the
@@ -185,51 +197,33 @@ Use the public Sapflow low-latency HLS URL ending in `index.m3u8` or `stream.m3u
 
 The check downloads short parts, which can also contain video. It can miss brief dropouts. Sound on both channels does not prove the mix is correct, identify the event or guarantee playback on another device. Listen on headphones at the venue and check a separate player before doors open.
 
-Remote compatibility requires a server offering the simple RTMP handshake over TLS. External streaming on Mac uses two hardware H.264 encoders. Linux and Windows use a separate software encoder for the stream. Studio targets 4 Mb/s for video, stepping down to 3, 2, 1.25 or 0.8 Mb/s based on the local send queue. These are targets. Actual bandwidth also includes audio, protocol overhead and bursts. The picture stays at 720p. Studio also softens picture detail before encoding during congestion. Check the receiving service’s limits before relying on the stream.
+Remote compatibility requires a server offering the simple RTMP handshake over TLS (or Enhanced RTMP `hvc1` for HEVC / encrypted SRT). External streaming uses hardware encoders where available across Mac, Linux and Windows, with OpenH264 low-resolution fallback on Linux and Windows. Rather than stalling audio at a fixed 720p, Studio adapts smoothly across its resolution, frame rate and bitrate ladder from 4K60 stadium fibre down through 1080p, 720p and 480p to 360p15 near 400 kb/s before switching to audio-only rescue if opted in. Check the receiving service's limits before relying on the stream.
 
 ## Record video on Mac
 
 1. Open the packaged app. On the local desk, choose **Video & stream…** below the pictures. Disconnect Studio from OBS and finish any independent WAV take first.
-2. Pick a camera under **Picture**. **Sound** starts at **No audio**. Select a microphone or mixer if you want sound. To rehearse without opening either device, pick **Test pattern**. It generates moving bars, separate left and right tones and a flash with a matching pulse every second. It stays silent at the speakers.
-3. Choose **Start preview**. Allow access to the selected inputs if asked. Check the picture, source names and sound level. **Change inputs** closes the preview. Use **Refresh inputs** after plugging in a device.
-4. Choose **Record MP4…** and select a folder. Check for **RECORDING**, an advancing clock and **Hardware H.264**. Type an act name and press **Enter** or press **M** outside the text field for a numbered cue. The movie has its own cues, separate from the rehearsal desk.
-5. Choose **Stop recording… → Stop and save**. Wait for **SAVED**, then **Show in Finder**. Play the beginning and end and check the cue times. If an input stops, the disk falls behind or Studio reports dropped frames, check the file before using it.
+2. Pick a camera under **Picture** and choose a **Video format** (`720p · 30 fps` through `4K UHD · 60 fps` / `DCI 4K · 60 fps`, SDR `NV12` or 10-bit `P010` Rec.2020 HLG/PQ) and an **Archive codec** (`H.264`, `HEVC (8-bit)`, `HEVC (10-bit)`, or Apple `ProRes 422` / `LT` / `Proxy`), independent of your **Stream output** and **Stream preset**. **Sound** starts at **No audio**. Select a microphone or mixer if you want sound. To rehearse without opening either device, pick **Test pattern**. It generates moving bars, separate left and right tones and a flash with a matching pulse every second. It stays silent at the speakers.
+3. Choose **Start preview**. Allow access to the selected inputs if asked. Check the picture, source names and sound level, and optionally run **Calibrate A/V sync** to set the pre-take **A/V sync offset** (`-500` to `+500 ms`). **Change inputs** closes the preview. Use **Refresh inputs** after plugging in a device.
+4. Choose **Record MP4…** (or **Record MOV…** for ProRes) and select a folder. Check for **RECORDING**, an advancing clock and your selected codec. Type an act name and press **Enter**, or press **M** outside text fields for a numbered cue, **1**–**3** to cut to interval cards A–C, **0** to return to camera, and **H** to toggle headphone mute.
+5. Choose **Stop recording… → Stop and save** (or send a clean `SIGTERM`/`SIGINT`). Wait for **SAVED**, then **Show in Finder** or **Export chapters…** (`Chapters.json`, `Chapters-YouTube.txt`, `Markers-Reaper.csv`, `Markers-Audacity.txt`, and chapter-embedded WAV/MP4/MOV/MKV copies). Play the beginning and end, verify the embedded SMPTE timecode track and check the cue times. If an input stops, the disk falls behind or Studio reports dropped frames, check the file before using it.
 
-Each new take folder contains `Video.mp4`, `Cues.jsonl` and the numbered WAV parts when sound is selected. The preview is a reduced picture. The MP4 contains 1280 × 720 H.264 at the source cadence, with optional 48 kHz stereo AAC. The encoder targets 4 Mbit/s for video and requires hardware support. With sound selected, locate cues on the programme WAV using `master_frame` and `sample_rate`. Private pre-roll is separate. Each cue also records the `title`, `movie_ms`, `frames_written` and whether the picture is still pending in `video_pending`. If the local movie stops early, the time continues while that count stays fixed. A cue can reach disk before the corresponding movie fragment. Check it against the recording.
+Each new take folder contains numbered rolling video parts (`Video-001.mp4` or `.mov` for ProRes, split cleanly at most every 3.5 GiB to remain safe on FAT32/exFAT SD cards and cap crash loss), `Cues.jsonl`, `Clock-check.jsonl` and the numbered `Audio-001.wav` parts (plus any named dry stems and separate `Pre-roll` when selected). The preview is scaled cleanly to 640 × 360 without affecting the local archive resolution. Hardware VideoToolbox / Media Engine encoders handle H.264, 8/10-bit HEVC and ProRes on Apple Silicon with native YUV (`NV12`/`P010`/`YUYV`/`UYVY`) capture and colour metadata tags preserved end to end. With sound selected, locate cues on the programme WAV using `master_frame` and `sample_rate`. Private pre-roll is separate. Each cue also records `title`, `movie_ms`, `frames_written` and `video_pending`. If the local movie stops early, audio and cue timing continue unchanged.
 
-### During a Mac take
+### During a take
 
-See [Live controls](LIVE-CONTROLS.md) for a rehearsal with live titles, interval cards, headphones and separate checks of each output.
+See [Live controls](LIVE-CONTROLS.md) for a rehearsal with live titles, interval cards, headphones, shortcuts and separate checks of each output.
 
-With sound selected, a lost picture triggers a neutral holding card while
-audio keeps the clock. Studio retries the selected camera. Under **Switch
-camera**, refresh the list for a newly attached camera or an available
-Continuity Camera. Select the device and switch deliberately. Studio tries to keep
-the current picture live until a usable frame arrives on the second input.
-When the device cannot run alongside the first, expect a holding picture
-while the new session opens. If that fails, Studio tries to reopen the old
-camera. Confirm the selected picture and the return before the next cut.
-The microphone stays selected throughout. If the disconnected device also
-feeds the sound, an independent recording is essential.
+With sound selected, a lost picture triggers a neutral holding card while audio keeps the clock across Mac, Linux and Windows. Under **Switch camera**, refresh the list for a newly attached camera (including a Mac Continuity Camera or V4L2/Media Foundation camera). Select the device and switch deliberately. Studio tries to keep the current picture live until a usable frame arrives on the second input, falling back cleanly if the driver cannot run two sessions concurrently. The microphone stays selected throughout.
 
-Under **Take cues**, **Programme title…** adds an artist and optional
-second line to both outgoing and locally recorded pictures. The preview
-stays clean. Use **Hide title** before the next act. Check the return,
-as the compositor can skip an overlay when buffers are scarce.
+Under **Take cues**, **Programme title…** adds an artist and optional second line to both outgoing and locally recorded pictures across all three platforms while keeping the local preview clean. Use **Hide title** before the next act.
 
-For hands-free cues choose **USB MIDI remote…**, select the controller
-by name and ID, optionally allow video restore, then arm for this take.
-Group 1 channel 1 notes 60 to 63 or controllers 20 to 23 correspond to
-mark, numbered set, numbered song and restore video. Controller values
-of 64 and above press the button. Release before repeating. Only the
-Apple USB class driver is accepted. Confirming a stop, disarming or
-changing controllers closes the input. The remote cannot go live.
+For hands-free control choose **USB MIDI remote…**, select a class-compliant USB MIDI controller by name and ID, optionally allow video restore, then arm for this take. Channel 1 notes 60–68 or controllers 20–28 trigger Mark (`60`/`20`), Set (`61`/`21`), Song (`62`/`22`), Restore video (`63`/`23`), Headphone mute (`64`/`24`), Cards A–C (`65–67`/`25–27`), and Return to camera (`68`/`28`). Confirming a stop, disarming or changing controllers closes the input.
 
 ### After an interruption
 
-Wait for recording to stop. Keep the entire take folder. If sound was recorded, check the WAV alongside the picture. Use **Record audio… → Recover WAV…** for the last interrupted WAV part. A short leading delay of up to 250 ms is padded with silence to align the first complete buffer. On Mac, even a one-frame timestamp jump triggers a timing review. Studio keeps writing each available block exactly once. See the [master clock review](AUDIO-DESK.md#check-the-mac-master-clock). Missing audio cannot be reconstructed from timing alone.
+Wait for recording to stop. Keep the entire take folder. If sound was recorded, check the WAV alongside the picture. Use **Record audio… → Recover WAV…** for the last interrupted WAV part. A short leading delay is padded cleanly on Mac, and `Clock-check.jsonl` logs any driver clock jump across Mac, Linux and Windows without altering saved WAV samples. Missing audio cannot be reconstructed from timing alone.
 
-Choose **Video & stream… → Recover MP4…**, select the interrupted Studio MP4 and choose a new file name. Studio copies the playable portion up to the end shared by the saved tracks without re-encoding. It leaves the original and all cues in place. The original may contain extra sound. A very short take can lack a complete fragment and the last few seconds may be lost. Check the recovered copy and disregard cues beyond its end.
+Choose **Video & stream… → Recover video…**, select the interrupted Studio `.mp4`, `.mov` or `.mkv` part and choose a new file name. Studio copies complete playable fragments or clusters without re-encoding and leaves the original and all cues in place. Very short interrupted takes may lose the trailing unfinalised fragment. Check the recovered copy and disregard cues beyond its end.
 
 ## Record audio
 

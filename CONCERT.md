@@ -163,3 +163,16 @@ record for the monitor, movie, each receiver and the public player. A good
 local master cannot prove an uninterrupted public stream. Preserve existing
 takes and use a fresh folder for repairs. See [live checks](LIVE-CONTROLS.md)
 and the [recovery guide](REPAIR.md).
+
+## 4K+ master, adaptive streaming and cross-platform status
+
+The 4K+ dynamic video profiles (`720p` through `4K+60` and 10-bit HLG/PQ HDR),
+VideoToolbox HEVC/ProRes rolling parts, SD card qualification, adaptive
+400 kb/s to 4K60 ladder, Enhanced RTMP/SRT HEVC, cross-platform Linux/Windows
+hardware encoding and parity controls, chapter/timecode exports, shutdown
+handlers, AccessKit checks, and touring bundles are verified by automated M1,
+Apple Silicon VideoToolbox (`m4`), Debian ARM64 Linux container, and Windows
+cross-compilation checks. Physical 4K60 capture cards, physical `V30`/`V60`/`V90`
+SD cards, live 4G uplinks, native Linux/Windows desktop GPU and screen-reader
+runs (VoiceOver/Orca), and matching-server `--quick` desk rehearsals remain
+separate acceptance gates before a live venue show.
