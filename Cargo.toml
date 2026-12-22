@@ -4,13 +4,13 @@ resolver = "3"
 
 [package]
 name = "sapflow-studio"
-version = "0.15.0-rc.1"
+version = "0.16.0-rc.1"
 edition = "2024"
 publish = false
 default-run = "sapflow-studio"
 
 [package.metadata.studio]
-build = 17
+build = 18
 bundle-id = "studio.sapflow.rehearsal"
 
 [profile.dev]

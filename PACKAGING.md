@@ -37,7 +37,7 @@ compare it with an existing bundle, run the following on a logged-in desktop.
 ```sh
 python3 -B scripts/studio_package.py archive aarch64-apple-darwin --repeat --smoke
 python3 -B scripts/studio_package.py upgrade Studio.local.zip \
-  target/Studio-0.15.0-rc.1-build17-aarch64-apple-darwin.local.zip
+  target/Studio-0.16.0-rc.1-build18-aarch64-apple-darwin.local.zip
 ```
 
 Use ARM64 Debian 13 with a C++ compiler, binutils, pkg-config, libasound2-dev,

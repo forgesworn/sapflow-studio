@@ -1,4 +1,4 @@
-# Studio 0.15.0-rc.1 · private rehearsal
+# Studio 0.16.0-rc.1 · private rehearsal
 
 Keep the previous app and open a copy of the show. Follow the
 [package and upgrade checks](PACKAGING.md). No operator needs to replace
