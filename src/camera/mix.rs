@@ -112,6 +112,23 @@ fn additional(ui: &mut Ui, tracks: &mut Tracks, inputs: u16) {
     ui.horizontal_wrapped(|ui| {
         for (i, slot) in tracks.dry.iter_mut().enumerate() {
             channel(ui, i + 3, slot, inputs, true);
+            if *slot == 0 {
+                tracks.dry_names[i] = studio_audio::StemName::EMPTY;
+            } else {
+                let mut text = tracks.dry_names[i].as_str().to_owned();
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut text)
+                            .desired_width(92.)
+                            .hint_text("Name")
+                            .char_limit(32),
+                    )
+                    .spoken("Dry stem name")
+                    .changed()
+                {
+                    tracks.dry_names[i] = studio_audio::StemName::from_lossy(&text);
+                }
+            }
         }
     });
     ui.colored_label(
@@ -132,6 +149,39 @@ impl Panel {
     }
     pub fn open(&self) -> bool {
         self.draft.is_some()
+    }
+
+    pub(super) fn toggle_headphone_mute(&mut self) -> Option<bool> {
+        self.phones.toggle_mute()
+    }
+
+    #[cfg(test)]
+    pub(super) fn headphones_muted(&self) -> bool {
+        self.phones.muted()
+    }
+
+    pub(super) fn encode_bundle_mix(mix: Mix, channels: u16, rate: u32) -> serde_json::Value {
+        profile::encode_mix_body(mix, channels, rate)
+    }
+
+    pub(super) fn decode_bundle_mix(
+        value: &serde_json::Value,
+    ) -> Result<(u16, u32, Mix), &'static str> {
+        profile::decode_mix_body(value)
+    }
+
+    pub(super) fn stage_bundle_mix(
+        &mut self,
+        camera: String,
+        mixer: String,
+        channels: u16,
+        rate: u32,
+        mix: Mix,
+    ) {
+        self.load_draft(
+            profile::Inputs::for_bundle(camera, mixer, channels, rate),
+            mix,
+        );
     }
 
     pub(super) fn lock_for_take(&mut self) {
@@ -190,8 +240,16 @@ impl Panel {
                 .tracks
                 .dry
                 .iter()
-                .filter(|&&n| n != 0)
-                .map(u16::to_string)
+                .enumerate()
+                .filter(|(_, n)| **n != 0)
+                .map(|(i, n)| {
+                    let name = mix.tracks.dry_names[i];
+                    if name.is_empty() {
+                        n.to_string()
+                    } else {
+                        format!("{n} ({})", name.as_str())
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             if finished {
@@ -616,6 +674,7 @@ mod tests {
             route: ChannelRoute::Mono(1),
             tracks: Tracks {
                 dry: [1, 2, 0, 0],
+                dry_names: [studio_audio::StemName::EMPTY; STEMS],
                 audience: Some(Audience {
                     channel: 2,
                     db: -12,

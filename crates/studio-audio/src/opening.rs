@@ -264,6 +264,7 @@ mod tests {
     const LIMIT: Duration = Duration::from_secs(5);
     const MIX: Tracks = Tracks {
         dry: [3, 0, 0, 0],
+        dry_names: [crate::StemName::EMPTY; crate::STEMS],
         audience: None,
     };
 

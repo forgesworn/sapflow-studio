@@ -275,21 +275,21 @@ impl Link<'_> {
             if matches!(packet, Packet::Sound(_)) {
                 held.push(ms, packet);
             } else {
-                if pictures.is_empty() && !matches!(packet, Packet::Picture { avcc: Some(_), .. }) {
+                if pictures.is_empty() && !packet.is_keyframe() {
                     continue;
                 }
                 bytes = bytes.saturating_add(size);
-                let avcc_changed = matches!(
-                    (pictures.first(), &packet),
+                let cfg_changed = matches!(
                     (
-                        Some((_, Packet::Picture { avcc: Some(old), .. })),
-                        Packet::Picture { avcc: Some(new), .. }
-                    ) if old != new
+                        pictures.first().and_then(|(_, p): &(_, Packet)| p.video_config()),
+                        packet.video_config(),
+                    ),
+                    (Some(old), Some(new)) if old != new
                 );
                 if pictures.len() >= MAX_OPENING_PICTURES - PICTURE_HEADROOM
                     || bytes > PICTURE_BYTES
                     || pictures.last().is_some_and(|(at, _)| ms <= *at)
-                    || avcc_changed
+                    || cfg_changed
                 {
                     return Ok(Restart::AudioOnly);
                 }
@@ -465,13 +465,11 @@ impl Epoch {
     }
 
     fn time(&mut self, audio_only: bool, at: Instant, ms: u64, packet: &Packet) -> Option<u64> {
-        if self.after.is_some_and(|cut| at < cut)
-            || audio_only && matches!(packet, Packet::Picture { .. })
-        {
+        if self.after.is_some_and(|cut| at < cut) || audio_only && packet.is_video() {
             return None;
         }
         if self.origin.is_none() {
-            if !audio_only && !matches!(packet, Packet::Picture { avcc: Some(_), .. }) {
+            if !audio_only && !packet.is_keyframe() {
                 return None;
             }
             self.origin = Some(ms);
@@ -575,6 +573,15 @@ pub(super) fn publish(
     // leaving pictures gated until an explicit restore.
     let audio_only = fallback && queue.gate.take_loss();
     let mut stream = Broadcast::open_tracks(dest.clone(), audio, audio_only, progress.clone())?;
+    let negotiated = stream.negotiated_codec();
+    queue.negotiated_codec.store(negotiated as u32, Relaxed);
+    if dest.prefers_hevc() && negotiated == StreamCodec::H264 {
+        queue.force_h264.store(true, Release);
+        queue.keyframe.store(true, Relaxed);
+    }
+    if audio_only {
+        progress.record_outage_start(OutageKind::AudioOnly, 0);
+    }
     let opened = Instant::now();
     let mut link = Link {
         dest,
@@ -609,6 +616,7 @@ pub(super) fn publish(
             return Err(INTERRUPTED);
         }
         let Message::Sample(at, ms, size, packet) = message else {
+            progress.record_outage_end(queue.sent.load(Relaxed));
             if let Some(confirmed) = empty_rescue {
                 return stream.finish_unused_restore(confirmed, budget.limit(true, Instant::now()));
             }
@@ -618,6 +626,10 @@ pub(super) fn publish(
             return budget.finish(stream);
         };
         queue.consumed(size, &packet);
+        if packet.is_hevc() && stream.negotiated_codec() == StreamCodec::H264 {
+            queue.sent.fetch_max(ms, Relaxed);
+            continue;
+        }
         let ending = progress.ending() || queue.ended.load(Acquire);
         if link.audio_only && progress.take_restore_request() && !ending {
             restoring = Some(Instant::now());
@@ -639,7 +651,7 @@ pub(super) fn publish(
         let candidate = restoring.is_some()
             && link.audio_only
             && anchor.is_some()
-            && matches!(packet, Packet::Picture { avcc: Some(_), .. })
+            && packet.is_keyframe()
             && at.elapsed() < Duration::from_millis(200);
         let Some(relative) =
             epoch.accounted_time(link.audio_only && !candidate, at, ms, &packet, progress)
@@ -772,6 +784,11 @@ pub(super) fn publish(
                     || switch
                     || fallback
                         && problem.is_some_and(|e| e == STALE || studio_stream::congested(e)));
+        if link.audio_only {
+            progress.record_outage_start(OutageKind::AudioOnly, ms);
+        } else if !restore {
+            progress.record_outage_start(OutageKind::Reconnecting, ms);
+        }
         restoring = None;
         // A deliberate track change starts a new connection immediately,
         // even if a previous outage cleared less than ten seconds ago.
@@ -918,6 +935,9 @@ pub(super) fn publish(
             if !failed {
                 if link.audio_only && stream.latest_sound().is_none() {
                     empty_rescue = Some(confirmed);
+                }
+                if !link.audio_only {
+                    progress.record_outage_end(epoch.origin.unwrap_or(ms));
                 }
                 break;
             }

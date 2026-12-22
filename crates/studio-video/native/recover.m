@@ -24,12 +24,19 @@ int64_t sf_recover(const char *source, const char *destination) {
             if (!format)
                 return -1;
             FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+            BOOL isTimecode = [track.mediaType isEqualToString:AVMediaTypeTimecode] &&
+                              (codec == kCMTimeCodeFormatType_TimeCode32 || codec == 'tmcd');
             if (!video && [track.mediaType isEqualToString:AVMediaTypeVideo] &&
-                codec == kCMVideoCodecType_H264)
+                (codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC ||
+                 codec == kCMVideoCodecType_AppleProRes422Proxy ||
+                 codec == kCMVideoCodecType_AppleProRes422LT ||
+                 codec == kCMVideoCodecType_AppleProRes422))
                 video = YES;
             else if (!audio && [track.mediaType isEqualToString:AVMediaTypeAudio] &&
                      codec == kAudioFormatMPEG4AAC)
                 audio = YES;
+            else if (isTimecode)
+                continue;
             else
                 return -1;
             CMTime last = CMTimeRangeGetEnd(track.timeRange);
@@ -39,12 +46,16 @@ int64_t sf_recover(const char *source, const char *destination) {
         }
         if (!video || CMTimeCompare(end, kCMTimeZero) <= 0)
             return -1;
+        AVFileType container =
+            [output.pathExtension.lowercaseString isEqualToString:@"mov"]
+                ? AVFileTypeQuickTimeMovie
+                : AVFileTypeMPEG4;
         AVAssetExportSession *exporter =
             [[AVAssetExportSession alloc] initWithAsset:asset presetName:AVAssetExportPresetPassthrough];
-        if (!exporter || ![exporter.supportedFileTypes containsObject:AVFileTypeMPEG4])
+        if (!exporter || ![exporter.supportedFileTypes containsObject:container])
             return -1;
         exporter.outputURL = output;
-        exporter.outputFileType = AVFileTypeMPEG4;
+        exporter.outputFileType = container;
         exporter.timeRange = CMTimeRangeMake(kCMTimeZero, end);
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         [exporter exportAsynchronouslyWithCompletionHandler:^{

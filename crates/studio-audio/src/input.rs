@@ -155,9 +155,131 @@ impl Feed {
     }
 }
 
+pub(crate) struct ManagedStream(Option<cpal::Stream>);
+
+impl ManagedStream {
+    pub(crate) fn new(stream: cpal::Stream) -> Self {
+        Self(Some(stream))
+    }
+
+    fn take(&mut self) -> Option<cpal::Stream> {
+        self.0.take()
+    }
+}
+
+impl Drop for ManagedStream {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            retire_stream(stream, Duration::ZERO);
+        }
+    }
+}
+
+struct RetirePermit(&'static std::sync::atomic::AtomicUsize);
+
+impl Drop for RetirePermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+static RETIRE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn retire_with<F: FnOnce() + Send + 'static>(work: F, wait: Duration) {
+    let permit = RETIRE_WORKERS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < 16).then_some(n + 1)
+    });
+    if permit.is_err() {
+        if wait > Duration::ZERO {
+            work();
+        }
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("Studio audio close".into())
+        .spawn(move || {
+            let _permit = RetirePermit(&RETIRE_WORKERS);
+            work();
+            let _ = tx.send(());
+        });
+    match spawned {
+        Ok(_) => {
+            if wait > Duration::ZERO {
+                let _ = rx.recv_timeout(wait);
+            }
+        }
+        Err(_) => {
+            RETIRE_WORKERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn retire_stream(stream: cpal::Stream, wait: Duration) {
+    retire_with(move || drop(stream), wait);
+}
+
+fn select_input_config(device: &Device) -> Result<cpal::SupportedStreamConfig, &'static str> {
+    if let Ok(cfg) = device.default_input_config()
+        && (8000..=192000).contains(&cfg.sample_rate())
+        && (1..=64).contains(&cfg.channels())
+    {
+        return Ok(cfg);
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(ranges) = device.supported_input_configs() {
+        let mut best: Option<(u8, cpal::SupportedStreamConfig)> = None;
+        for range in ranges {
+            if !(1..=64).contains(&range.channels()) {
+                continue;
+            }
+            let fmt_rank = match range.sample_format() {
+                SampleFormat::F32 => 0,
+                SampleFormat::I32 => 1,
+                SampleFormat::I24 => 2,
+                SampleFormat::I16 => 3,
+                SampleFormat::F64 => 4,
+                SampleFormat::U16 | SampleFormat::U8 => 5,
+                _ => continue,
+            };
+            let picked = [48_000u32, 44_100]
+                .into_iter()
+                .find_map(|rate| range.try_with_sample_rate(rate))
+                .or_else(|| {
+                    let max_r = range
+                        .max_sample_rate()
+                        .min(192_000)
+                        .max(range.min_sample_rate());
+                    range.try_with_sample_rate(max_r)
+                });
+            let Some(cfg) = picked else { continue };
+            if !(8000..=192000).contains(&cfg.sample_rate()) {
+                continue;
+            }
+            let rate_rank = match cfg.sample_rate() {
+                48_000 => 0u8,
+                44_100 => 1,
+                _ => 2,
+            };
+            let ch_rank = u8::from(cfg.channels() < 2);
+            let score = rate_rank * 20 + ch_rank * 8 + fmt_rank;
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score < *best_score)
+            {
+                best = Some((score, cfg));
+            }
+        }
+        if let Some((_, cfg)) = best {
+            return Ok(cfg);
+        }
+    }
+    Err("Cannot read this input. Check device settings and microphone access.")
+}
+
 enum Driver {
     Device {
-        stream: cpal::Stream,
+        stream: ManagedStream,
         rx: Consumer<CapturedFrame>,
         failed: Arc<AtomicBool>,
         route: Arc<AtomicRoute>,
@@ -231,9 +353,7 @@ impl Input {
         let device = cpal::default_host()
             .device_by_id(&id)
             .ok_or("The chosen input is no longer available.")?;
-        let config = device
-            .default_input_config()
-            .map_err(|_| "Cannot read this input. Check device settings and microphone access.")?;
+        let config = select_input_config(&device)?;
         let input_channels = config.channels();
         let route = match requested {
             Some(r) => r.validate(input_channels)?,
@@ -276,7 +396,7 @@ impl Input {
             extra: Vec::new(),
             timing: Timing::default(),
             driver: Driver::Device {
-                stream,
+                stream: ManagedStream::new(stream),
                 rx,
                 failed,
                 route: atomic_route,
@@ -470,14 +590,16 @@ impl Input {
         }
         let (mut rx, generation) = match self.driver {
             Driver::Device {
-                stream,
+                mut stream,
                 rx,
                 generation,
                 ..
             } => {
-                // Stop the callback before recovering any slots it filled
-                // while the recorder was reading the preceding snapshot.
-                drop(stream);
+                // Stop the callback with a bounded teardown wait so a wedged
+                // ALSA or PipeWire driver cannot block WAV tail recovery.
+                if let Some(s) = stream.take() {
+                    retire_stream(s, Duration::from_millis(250));
+                }
                 (rx, generation)
             }
             #[cfg(test)]
@@ -645,7 +767,7 @@ mod tests {
             input
                 .set_tracks(Tracks {
                     dry: [3, 0, 0, 0],
-                    audience: None,
+                    ..Tracks::default()
                 })
                 .unwrap();
             source.push_f32(&[0.125, -0.5, 0.75].repeat(800));
@@ -745,5 +867,19 @@ mod tests {
         // Swapped: 880 Hz (0.125) on left, 440 Hz (0.25) on right.
         assert!(left_peak > 0.11 && left_peak < 0.14, "{left_peak}");
         assert!(right_peak > 0.23 && right_peak < 0.27, "{right_peak}");
+    }
+
+    #[test]
+    fn bounded_retire_returns_within_timeout_when_close_blocks() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        retire_with(
+            move || {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            },
+            Duration::from_millis(120),
+        );
+        assert!(started.elapsed() < Duration::from_millis(350));
+        let _ = tx.send(());
     }
 }

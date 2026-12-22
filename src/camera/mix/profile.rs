@@ -22,6 +22,15 @@ impl Inputs {
         &self.mixer
     }
 
+    pub(super) fn for_bundle(camera: String, mixer: String, channels: u16, rate: u32) -> Self {
+        Self {
+            camera,
+            mixer,
+            channels,
+            rate,
+        }
+    }
+
     fn validate(&self, mix: Mix) -> Result<(), &'static str> {
         if !venue::valid_name(&self.camera)
             || !venue::valid_name(&self.mixer)
@@ -33,22 +42,11 @@ impl Inputs {
     }
 
     fn value(&self, mix: Mix) -> Value {
-        let programme = match mix.route {
-            ChannelRoute::Mono(ch) => vec![ch],
-            ChannelRoute::Pair { left, right } => vec![left, right],
-        };
-        let audience = mix.tracks.audience.map(|mic| (mic.channel, mic.db));
-        json!({
-            "format": "studio-programme-1",
-            "camera": self.camera,
-            "mixer": self.mixer,
-            "input_channels": self.channels,
-            "sample_rate": self.rate,
-            "programme": programme,
-            "dry": mix.tracks.dry,
-            "audience": audience,
-            "private_pre_roll_seconds": mix.preroll.seconds(),
-        })
+        let mut obj = encode_mix_body(mix, self.channels, self.rate);
+        obj["format"] = json!("studio-programme-1");
+        obj["camera"] = json!(self.camera);
+        obj["mixer"] = json!(self.mixer);
+        obj
     }
 
     pub(super) fn save(&self, path: &Path, applied: Mix) -> Result<(), &'static str> {
@@ -72,27 +70,7 @@ impl Inputs {
         if value["input_channels"] != self.channels || value["sample_rate"] != self.rate {
             return Err("Mixer channel count or sample rate differs. Check the input format.");
         }
-        let programme: Vec<u16> =
-            serde_json::from_value(value["programme"].clone()).map_err(|_| INVALID)?;
-        let route = match *programme.as_slice() {
-            [ch] => ChannelRoute::mono(ch)?,
-            [left, right] => ChannelRoute::pair(left, right)?,
-            _ => return Err(INVALID),
-        };
-        let dry = serde_json::from_value(value["dry"].clone()).map_err(|_| INVALID)?;
-        let mic: Option<(u16, i8)> =
-            serde_json::from_value(value["audience"].clone()).map_err(|_| INVALID)?;
-        let mix = Mix {
-            route,
-            tracks: Tracks {
-                dry,
-                audience: mic.map(|(channel, db)| Audience { channel, db }),
-            },
-            preroll: value["private_pre_roll_seconds"]
-                .as_u64()
-                .and_then(PreRoll::from_seconds)
-                .ok_or(INVALID)?,
-        };
+        let mix = decode_mix_fields(value, self.channels)?;
         self.validate(mix)?;
         // Require the complete, closed schema, including explicit off values.
         if *value != self.value(mix) {
@@ -100,6 +78,86 @@ impl Inputs {
         }
         Ok(mix)
     }
+}
+
+pub(super) fn encode_mix_body(mix: Mix, channels: u16, rate: u32) -> Value {
+    let programme = match mix.route {
+        ChannelRoute::Mono(ch) => vec![ch],
+        ChannelRoute::Pair { left, right } => vec![left, right],
+    };
+    let audience = mix.tracks.audience.map(|mic| (mic.channel, mic.db));
+    let mut obj = json!({
+        "input_channels": channels,
+        "sample_rate": rate,
+        "programme": programme,
+        "dry": mix.tracks.dry,
+        "audience": audience,
+        "private_pre_roll_seconds": mix.preroll.seconds(),
+    });
+    if mix.tracks.dry_names.iter().any(|n| !n.is_empty()) {
+        let names: Vec<&str> = mix
+            .tracks
+            .dry_names
+            .iter()
+            .map(studio_audio::StemName::as_str)
+            .collect();
+        obj["dry_names"] = json!(names);
+    }
+    obj
+}
+
+fn decode_mix_fields(value: &Value, channels: u16) -> Result<Mix, &'static str> {
+    let programme: Vec<u16> =
+        serde_json::from_value(value["programme"].clone()).map_err(|_| INVALID)?;
+    let route = match *programme.as_slice() {
+        [ch] => ChannelRoute::mono(ch)?,
+        [left, right] => ChannelRoute::pair(left, right)?,
+        _ => return Err(INVALID),
+    };
+    let dry = serde_json::from_value(value["dry"].clone()).map_err(|_| INVALID)?;
+    let dry_names = if let Some(arr) = value.get("dry_names") {
+        let strs: [String; STEMS] = serde_json::from_value(arr.clone()).map_err(|_| INVALID)?;
+        let mut out = [studio_audio::StemName::EMPTY; STEMS];
+        for (slot, s) in out.iter_mut().zip(&strs) {
+            *slot = studio_audio::StemName::new(s).map_err(|_| INVALID)?;
+        }
+        out
+    } else {
+        [studio_audio::StemName::EMPTY; STEMS]
+    };
+    let mic: Option<(u16, i8)> =
+        serde_json::from_value(value["audience"].clone()).map_err(|_| INVALID)?;
+    let mix = Mix {
+        route,
+        tracks: Tracks {
+            dry,
+            dry_names,
+            audience: mic.map(|(channel, db)| Audience { channel, db }),
+        },
+        preroll: value["private_pre_roll_seconds"]
+            .as_u64()
+            .and_then(PreRoll::from_seconds)
+            .ok_or(INVALID)?,
+    };
+    mix.validate(channels)?;
+    Ok(mix)
+}
+
+pub(super) fn decode_mix_body(value: &Value) -> Result<(u16, u32, Mix), &'static str> {
+    let channels = value["input_channels"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .ok_or(INVALID)?;
+    let rate = value["sample_rate"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|r| (8000..=192_000).contains(r))
+        .ok_or(INVALID)?;
+    let mix = decode_mix_fields(value, channels)?;
+    if *value != encode_mix_body(mix, channels, rate) {
+        return Err(INVALID);
+    }
+    Ok((channels, rate, mix))
 }
 
 #[derive(Clone, Copy)]
@@ -151,7 +209,6 @@ impl<'a> Selection<'a> {
         {
             return Err(WAIT);
         }
-        #[cfg(target_os = "macos")]
         if picture.camera_absent()
             || picture.camera_switching()
             || session.camera_switch().is_switching()
@@ -176,12 +233,9 @@ impl<'a> Selection<'a> {
 }
 
 fn same_device(a: &Device, b: &Device) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        !a.id().is_empty() && a.id() == b.id()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    if !a.id().is_empty() && !b.id().is_empty() {
+        a.id() == b.id()
+    } else {
         a.name == b.name && a.audio == b.audio
     }
 }
@@ -198,6 +252,7 @@ pub(super) fn demo_recall() -> (Inputs, Mix) {
         route: ChannelRoute::Mono(1),
         tracks: Tracks {
             dry: [2, 1, 0, 0],
+            dry_names: [studio_audio::StemName::EMPTY; STEMS],
             audience: Some(Audience {
                 channel: 2,
                 db: -12,
@@ -225,6 +280,7 @@ mod tests {
                 route: ChannelRoute::Pair { left: 8, right: 7 },
                 tracks: Tracks {
                     dry: [7, 0, 4, 8],
+                    dry_names: [studio_audio::StemName::EMPTY; STEMS],
                     audience: Some(Audience {
                         channel: 4,
                         db: -18,
@@ -261,6 +317,24 @@ mod tests {
             };
             assert_eq!(inputs.decode(&inputs.value(mono)), Ok(mono));
         }
+
+        let named_mix = Mix {
+            route: ChannelRoute::Mono(1),
+            preroll: PreRoll::Off,
+            tracks: Tracks {
+                dry: [1, 2, 0, 0],
+                dry_names: [
+                    studio_audio::StemName::new("Vocals").unwrap(),
+                    studio_audio::StemName::new("Room").unwrap(),
+                    studio_audio::StemName::EMPTY,
+                    studio_audio::StemName::EMPTY,
+                ],
+                audience: None,
+            },
+        };
+        let encoded = inputs.value(named_mix);
+        assert_eq!(encoded["dry_names"], json!(["Vocals", "Room", "", ""]));
+        assert_eq!(inputs.decode(&encoded), Ok(named_mix));
     }
 
     #[test]

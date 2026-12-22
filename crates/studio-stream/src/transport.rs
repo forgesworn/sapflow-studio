@@ -28,6 +28,8 @@ pub struct RemoteServer {
     pub(super) endpoint: Endpoint,
     pub(super) key: String,
     pub audio_fallback: bool,
+    pub video_codec: StreamCodec,
+    pub audio_bitrate: AacBitrate,
     pub secondary: Option<crate::Secondary>,
 }
 
@@ -123,6 +125,8 @@ impl Endpoint {
             endpoint: self,
             key: key.to_owned(),
             audio_fallback: false,
+            video_codec: StreamCodec::H264,
+            audio_bitrate: AacBitrate::Kbps320,
             secondary: None,
         })
     }

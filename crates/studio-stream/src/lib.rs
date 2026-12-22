@@ -1,6 +1,7 @@
 //! Studio's bounded RTMP publisher and private Sapflow rehearsal receiver.
 //! All socket, packaging and disk work runs off the input and GUI threads.
 #![forbid(unsafe_code)]
+mod ertmp;
 mod listen;
 pub use listen::{ListenState, Listener, Viewer};
 mod quality;
@@ -8,11 +9,12 @@ mod receipt;
 pub use receipt::Tail;
 mod secondary;
 pub use secondary::{Secondary, SecondarySender};
+pub mod srt_hevc;
 mod transport;
 use transport::Transport;
 pub use transport::{Endpoint, RemoteServer};
 mod rehearsal;
-pub use quality::VideoBudget;
+pub use quality::{AacBitrate, LADDER, QualityRung, StreamCodec, StreamPreset, VideoBudget};
 
 use sapflow_rtmp::{
     TrackSet,
@@ -71,6 +73,22 @@ impl Destination {
                 Self::Remote(s) => s.audio_fallback,
             }
     }
+
+    pub fn prefers_hevc(&self) -> bool {
+        match self {
+            Self::Rehearsal(_) => false,
+            Self::Local(s) => s.video_codec == StreamCodec::Hevc,
+            Self::Remote(s) => s.video_codec == StreamCodec::Hevc,
+        }
+    }
+
+    pub fn audio_bitrate(&self) -> AacBitrate {
+        match self {
+            Self::Rehearsal(_) => AacBitrate::Kbps320,
+            Self::Local(s) => s.audio_bitrate,
+            Self::Remote(s) => s.audio_bitrate,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -78,6 +96,8 @@ pub struct LocalServer {
     port: u16,
     key: String,
     pub audio_fallback: bool,
+    pub video_codec: StreamCodec,
+    pub audio_bitrate: AacBitrate,
     pub secondary: Option<Secondary>,
 }
 
@@ -91,6 +111,8 @@ impl LocalServer {
             port,
             key: key.to_owned(),
             audio_fallback: false,
+            video_codec: StreamCodec::H264,
+            audio_bitrate: AacBitrate::Kbps320,
             secondary: None,
         })
     }
@@ -151,6 +173,30 @@ pub struct Delivery {
     pub report_failed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutageKind {
+    AudioOnly,
+    Reconnecting,
+    ExpiredAudio,
+}
+
+impl OutageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AudioOnly => "audio_only",
+            Self::Reconnecting => "reconnecting",
+            Self::ExpiredAudio => "expired_audio",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutageSpan {
+    pub kind: OutageKind,
+    pub stream_start_ms: u64,
+    pub stream_end_ms: Option<u64>,
+}
+
 #[derive(Default)]
 struct Activity {
     delivery: Delivery,
@@ -163,6 +209,7 @@ struct Activity {
     restore: bool,
     budget: RestoreBudget,
     recoveries: u32,
+    outages: Vec<OutageSpan>,
 }
 
 // A restore followed by another rescue costs two recorder rolls. Reserve
@@ -296,6 +343,34 @@ impl Progress {
         report.expired = report.expired.saturating_add(1);
         report.earliest_expiry_ms = Some(report.earliest_expiry_ms.map_or(ms, |old| old.min(ms)));
         report.latest_expiry_ms = Some(report.latest_expiry_ms.map_or(ms, |old| old.max(ms)));
+    }
+    pub fn record_outage_start(&self, kind: OutageKind, ms: u64) {
+        let mut state = self.activity();
+        if state
+            .outages
+            .last()
+            .is_some_and(|o| o.stream_end_ms.is_none() && o.kind == kind)
+        {
+            return;
+        }
+        if state.outages.len() < 256 {
+            state.outages.push(OutageSpan {
+                kind,
+                stream_start_ms: ms,
+                stream_end_ms: None,
+            });
+        }
+    }
+    pub fn record_outage_end(&self, ms: u64) {
+        let mut state = self.activity();
+        if let Some(last) = state.outages.last_mut()
+            && last.stream_end_ms.is_none()
+        {
+            last.stream_end_ms = Some(ms.max(last.stream_start_ms));
+        }
+    }
+    pub fn outage_spans(&self) -> Vec<OutageSpan> {
+        self.activity().outages.clone()
     }
     pub fn recoveries(&self) -> u32 {
         self.activity().recoveries
@@ -710,8 +785,146 @@ pub enum Packet {
         avcc: Option<Vec<u8>>,
         data: Vec<u8>,
     },
+    /// Enhanced RTMP HEVC (`hvc1`) picture. A keyframe carries its hvcC.
+    HevcPicture {
+        hvcc: Option<Vec<u8>>,
+        data: Vec<u8>,
+    },
     /// One raw AAC-LC packet, with no ADTS header.
     Sound(Vec<u8>),
+}
+
+impl Packet {
+    pub fn is_video(&self) -> bool {
+        matches!(self, Self::Picture { .. } | Self::HevcPicture { .. })
+    }
+
+    pub fn is_hevc(&self) -> bool {
+        matches!(self, Self::HevcPicture { .. })
+    }
+
+    pub fn video_config(&self) -> Option<&[u8]> {
+        match self {
+            Self::Picture { avcc, .. } => avcc.as_deref(),
+            Self::HevcPicture { hvcc, .. } => hvcc.as_deref(),
+            Self::Sound(_) => None,
+        }
+    }
+
+    pub fn video_data(&self) -> Option<&[u8]> {
+        match self {
+            Self::Picture { data, .. } | Self::HevcPicture { data, .. } => Some(data.as_slice()),
+            Self::Sound(_) => None,
+        }
+    }
+
+    pub fn is_keyframe(&self) -> bool {
+        self.video_config().is_some()
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum WireKind {
+    Standard(Wire),
+    Enhanced(Box<ertmp::ErtmpWire>),
+}
+
+#[cfg(test)]
+impl std::ops::Deref for WireKind {
+    type Target = Wire;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Standard(w) => w,
+            Self::Enhanced(_) => panic!("expected standard wire in legacy unit test"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for WireKind {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Standard(w) => w,
+            Self::Enhanced(_) => panic!("expected standard wire in legacy unit test"),
+        }
+    }
+}
+
+impl WireKind {
+    fn codec(&self) -> StreamCodec {
+        match self {
+            Self::Standard(_) => StreamCodec::H264,
+            Self::Enhanced(_) => StreamCodec::Hevc,
+        }
+    }
+    fn socket_writes(&self) -> u64 {
+        match self {
+            Self::Standard(w) => w.socket.writes,
+            Self::Enhanced(w) => w.socket_writes(),
+        }
+    }
+    fn pump_until(&mut self, opening: bool, deadline: Instant) -> Result<()> {
+        match self {
+            Self::Standard(w) => w.pump_until(opening, deadline),
+            Self::Enhanced(w) => w.pump_until(deadline),
+        }
+    }
+    fn harvest_failure(&mut self, reason: &'static str) {
+        if let Self::Standard(w) = self {
+            w.harvest_failure(reason);
+        }
+    }
+    fn finish_publisher(&mut self) -> Result<()> {
+        match self {
+            Self::Standard(w) => w.finish_publisher(),
+            Self::Enhanced(w) => w.finish(),
+        }
+    }
+    fn wait_for_release(&mut self, deadline: Instant) -> Result<()> {
+        match self {
+            Self::Standard(w) => w.wait_for_release(deadline),
+            Self::Enhanced(w) => w.wait_for_release(deadline),
+        }
+    }
+    fn verify_close(&mut self, close: Result<()>, deadline: Instant) -> Result<()> {
+        match self {
+            Self::Standard(w) => w.verify_close(close, deadline),
+            Self::Enhanced(w) => w.verify_close(close, deadline),
+        }
+    }
+    fn cancel_and_close(&mut self) {
+        match self {
+            Self::Standard(w) => {
+                w.publisher.cancel();
+                w.socket.close();
+            }
+            Self::Enhanced(w) => w.socket_close(),
+        }
+    }
+    fn socket_close(&mut self) {
+        match self {
+            Self::Standard(w) => w.socket.close(),
+            Self::Enhanced(w) => w.socket_close(),
+        }
+    }
+    fn tail(&self) -> &Tail {
+        match self {
+            Self::Standard(w) => &w.tail,
+            Self::Enhanced(w) => &w.tail,
+        }
+    }
+    fn take_tail(&mut self) -> Tail {
+        match self {
+            Self::Standard(w) => std::mem::take(&mut w.tail),
+            Self::Enhanced(w) => std::mem::take(&mut w.tail),
+        }
+    }
+    fn remember_sound(&mut self, ms: u64, data: Vec<u8>) {
+        match self {
+            Self::Standard(w) => w.tail.remember(ms, data),
+            Self::Enhanced(w) => w.tail.remember(ms, data),
+        }
+    }
 }
 
 struct Ordered {
@@ -742,7 +955,7 @@ impl Ordered {
     // same absolute clock as picture_clock, even if AAC starts after zero.
     // Also bound the gap to the second picture on the actual wire clock.
     fn late_opening(&self, ms: u64, packet: &Packet) -> bool {
-        if !self.audio || !matches!(packet, Packet::Picture { .. }) {
+        if !self.audio || !packet.is_video() {
             return false;
         }
         match self.initial_pictures as usize + self.queues[0].len() {
@@ -772,7 +985,7 @@ impl Ordered {
                 self.queues[1].len() >= 40
                     || self.latest[0].is_some_and(|last| ms.saturating_sub(last) >= 900)
             }
-            Packet::Picture { .. } => {
+            Packet::Picture { .. } | Packet::HevcPicture { .. } => {
                 // A delayed first AAC can release just two pictures.
                 // Switch to the sound path before a fast camera fills
                 // the remaining queue and aborts the whole stream.
@@ -789,9 +1002,9 @@ impl Ordered {
     fn enqueue(&mut self, ms: u64, packet: Packet, flushing: bool) -> Result<()> {
         let track = usize::from(matches!(packet, Packet::Sound(_)));
         let size = match &packet {
-            Packet::Picture { avcc, data } => {
-                if self.latest[0].is_none() && avcc.is_none()
-                    || avcc
+            Packet::Picture { avcc: cfg, data } | Packet::HevcPicture { hvcc: cfg, data } => {
+                if self.latest[0].is_none() && cfg.is_none()
+                    || cfg
                         .as_ref()
                         .is_some_and(|v| v.is_empty() || v.len() > 65536)
                 {
@@ -889,7 +1102,7 @@ fn picture_clock(ms: u32, first: bool, audio: bool) -> (u32, i32) {
 }
 
 pub struct Broadcast {
-    wire: Wire,
+    wire: WireKind,
     receiver: Option<rehearsal::Receiver>,
     progress: Progress,
     pending: Ordered,
@@ -899,6 +1112,10 @@ pub struct Broadcast {
 }
 
 impl Broadcast {
+    pub fn negotiated_codec(&self) -> StreamCodec {
+        self.wire.codec()
+    }
+
     pub fn open(
         destination: Destination,
         audio: Option<AacRate>,
@@ -937,41 +1154,98 @@ impl Broadcast {
             Destination::Rehearsal(path) => {
                 let (socket, receiver) = rehearsal::start(path, progress.clone(), audio.is_some())?;
                 (
-                    Wire::local(socket, "studio-check".into(), audio, progress.clone())?,
+                    WireKind::Standard(Wire::local(
+                        socket,
+                        "studio-check".into(),
+                        audio,
+                        progress.clone(),
+                    )?),
                     Some(receiver),
                 )
             }
             Destination::Local(target) => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target.port));
-                let socket = TcpStream::connect_timeout(
-                    &addr,
-                    closing.map_or(TIMEOUT, |d| {
-                        TIMEOUT.min(d.saturating_duration_since(Instant::now()))
-                    }),
-                )
-                .map_err(|_| transport::REACH)?;
-                let config =
-                    PublisherConfig::new("live".into(), target.key, format!("rtmp://{addr}/live"));
-                (
-                    Wire::new(
-                        Transport::plain(socket)?,
-                        config,
+                let tcp = || {
+                    TcpStream::connect_timeout(
+                        &addr,
+                        closing.map_or(TIMEOUT, |d| {
+                            TIMEOUT.min(d.saturating_duration_since(Instant::now()))
+                        }),
+                    )
+                    .map_err(|_| transport::REACH)
+                };
+                let url = format!("rtmp://{addr}/live");
+                let hevc = if !audio_only && target.video_codec == StreamCodec::Hevc {
+                    let socket = Transport::plain(tcp()?)?;
+                    match ertmp::open(
+                        socket,
+                        "live".into(),
+                        target.key.clone(),
+                        url.clone(),
                         audio,
-                        audio_only,
                         progress.clone(),
                         closing,
-                    )?,
-                    None,
-                )
+                    )? {
+                        ertmp::ErtmpOpen::Ready(w) => Some(w),
+                        ertmp::ErtmpOpen::FallbackH264 => None,
+                    }
+                } else {
+                    None
+                };
+                let wire = match hevc {
+                    Some(w) => WireKind::Enhanced(w),
+                    None => {
+                        let config = PublisherConfig::new("live".into(), target.key, url);
+                        WireKind::Standard(Wire::new(
+                            Transport::plain(tcp()?)?,
+                            config,
+                            audio,
+                            audio_only,
+                            progress.clone(),
+                            closing,
+                        )?)
+                    }
+                };
+                (wire, None)
             }
             Destination::Remote(target) => {
-                let socket = target.endpoint.connect(&progress, closing)?;
-                let config =
-                    PublisherConfig::new(target.endpoint.app, target.key, target.endpoint.url);
-                (
-                    Wire::new(socket, config, audio, audio_only, progress.clone(), closing)?,
-                    None,
-                )
+                let hevc = if !audio_only && target.video_codec == StreamCodec::Hevc {
+                    let socket = target.endpoint.connect(&progress, closing)?;
+                    match ertmp::open(
+                        socket,
+                        target.endpoint.app.clone(),
+                        target.key.clone(),
+                        target.endpoint.url.clone(),
+                        audio,
+                        progress.clone(),
+                        closing,
+                    )? {
+                        ertmp::ErtmpOpen::Ready(w) => Some(w),
+                        ertmp::ErtmpOpen::FallbackH264 => None,
+                    }
+                } else {
+                    None
+                };
+                let wire = match hevc {
+                    Some(w) => WireKind::Enhanced(w),
+                    None => {
+                        let socket = target.endpoint.connect(&progress, closing)?;
+                        let config = PublisherConfig::new(
+                            target.endpoint.app,
+                            target.key,
+                            target.endpoint.url,
+                        );
+                        WireKind::Standard(Wire::new(
+                            socket,
+                            config,
+                            audio,
+                            audio_only,
+                            progress.clone(),
+                            closing,
+                        )?)
+                    }
+                };
+                (wire, None)
             }
         };
         // Wire has received Publish.Start, but we only advertise Sending
@@ -1012,30 +1286,24 @@ impl Broadcast {
         self.config.as_deref().or_else(|| {
             self.pending.queues[0]
                 .iter()
-                .find_map(|(_, packet)| match packet {
-                    Packet::Picture {
-                        avcc: Some(config), ..
-                    } => Some(config.as_slice()),
-                    _ => None,
-                })
+                .find_map(|(_, packet)| packet.video_config())
         })
     }
 
     /// True when a valid keyframe carries an AVCDecoderConfigurationRecord
-    /// that differs from the configuration already accepted for this stream.
+    /// or HEVCDecoderConfigurationRecord differing from the active config.
     pub fn picture_config_changed(&self, packet: &Packet) -> bool {
         !self.audio_only
-            && matches!(
-                packet,
-                Packet::Picture {
-                    avcc: Some(new),
-                    data,
-                } if !new.is_empty()
-                    && new.len() <= 65536
-                    && !data.is_empty()
-                    && data.len() <= (1 << 20) - 5
-                    && self.active_config().is_some_and(|old| old != new.as_slice())
-            )
+            && match (packet.video_config(), packet.video_data()) {
+                (Some(new), Some(data)) => {
+                    !new.is_empty()
+                        && new.len() <= 65536
+                        && !data.is_empty()
+                        && data.len() <= (1 << 20) - 5
+                        && self.active_config().is_some_and(|old| old != new)
+                }
+                _ => false,
+            }
     }
 
     /// Normal Stop can coincide with a format change, a frozen camera or
@@ -1052,11 +1320,11 @@ impl Broadcast {
             self.pending.queues[0].clear();
             // For an AAC-triggered drain, push_until must first take
             // ownership. A failed wire must leave it in take_sound().
-            if matches!(packet, Packet::Picture { .. }) {
+            if packet.is_video() {
                 return self.drain(true, deadline.min(Instant::now() + DRAIN_TIMEOUT));
             }
         }
-        if self.picture_ended && matches!(packet, Packet::Picture { .. }) {
+        if self.picture_ended && packet.is_video() {
             return Ok(());
         }
         self.push_until(ms, packet, deadline)
@@ -1070,7 +1338,7 @@ impl Broadcast {
     /// the producer queue. Share their deadline, keeping every unwritten
     /// access unit available to take_sound on timeout.
     pub fn push_until(&mut self, ms: u64, packet: Packet, deadline: Instant) -> Result<()> {
-        if self.audio_only && !matches!(packet, Packet::Sound(_)) {
+        if self.audio_only && packet.is_video() {
             return Err(MEDIA);
         }
         if self.picture_config_changed(&packet) {
@@ -1089,7 +1357,7 @@ impl Broadcast {
     fn drain(&mut self, flush: bool, deadline: Instant) -> Result<()> {
         while let Some((ms, packet)) = self.pending.pop(flush) {
             // A rustls buffer accepting plaintext is not a TCP write.
-            let before = self.wire.socket.writes;
+            let before = self.wire.socket_writes();
             let result = match self.queue_packet(ms as u32, &packet, deadline) {
                 Ok(()) => self.wire.pump_until(false, deadline),
                 Err(reason) => {
@@ -1099,11 +1367,11 @@ impl Broadcast {
                     Err(reason)
                 }
             };
-            let accepted = self.wire.socket.writes != before;
+            let accepted = self.wire.socket_writes() != before;
             if result.is_err() && !accepted {
                 self.pending.retain_unwritten(ms, packet, accepted);
             } else if let Packet::Sound(data) = packet {
-                self.wire.tail.remember(ms, data);
+                self.wire.remember_sound(ms, data);
             }
             result?;
             if self.receiver.is_none()
@@ -1125,32 +1393,54 @@ impl Broadcast {
         if Instant::now() >= deadline {
             return Err(SLOW);
         }
-        let now = self.wire.now();
-        let p = &mut self.wire.publisher;
-        p.tick(now).map_err(protocol)?;
-        match packet {
-            Packet::Picture { avcc, data } => {
-                let (dts, composition) =
-                    picture_clock(ms, self.config.is_none(), self.pending.audio);
+        let need_cfg = self.config.is_none();
+        let audio = self.pending.audio;
+        match (&mut self.wire, packet) {
+            (WireKind::Standard(w), Packet::Picture { avcc, data }) => {
+                let now = w.now();
+                w.publisher.tick(now).map_err(protocol)?;
+                let (dts, composition) = picture_clock(ms, need_cfg, audio);
                 if let Some(new) = avcc {
                     if self.config.as_ref().is_some_and(|old| old != new) {
                         return Err(FORMAT_CHANGED);
                     }
                     if self.config.is_none() {
-                        p.send_avc_config_at(dts, new).map_err(protocol)?;
+                        w.publisher.send_avc_config_at(dts, new).map_err(protocol)?;
                         self.config = Some(new.clone());
                     }
                 }
-                p.send_avc(dts, composition, avcc.is_some(), data)
+                w.publisher
+                    .send_avc(dts, composition, avcc.is_some(), data)
                     .map_err(protocol)?;
             }
-            Packet::Sound(data) => p.send_aac(ms, data).map_err(protocol)?,
+            (WireKind::Enhanced(w), Packet::HevcPicture { hvcc, data }) => {
+                let (dts, composition) = picture_clock(ms, need_cfg, audio);
+                if let Some(new) = hvcc {
+                    if self.config.as_ref().is_some_and(|old| old != new) {
+                        return Err(FORMAT_CHANGED);
+                    }
+                    if self.config.is_none() {
+                        w.send_hevc_config_at(dts, new)?;
+                        self.config = Some(new.clone());
+                    }
+                }
+                w.send_hevc(dts, composition, hvcc.is_some(), data)?;
+            }
+            (WireKind::Standard(w), Packet::Sound(data)) => {
+                let now = w.now();
+                w.publisher.tick(now).map_err(protocol)?;
+                w.publisher.send_aac(ms, data).map_err(protocol)?;
+            }
+            (WireKind::Enhanced(w), Packet::Sound(data)) => {
+                w.send_aac(ms, data)?;
+            }
+            _ => return Err(MEDIA),
         }
         Ok(())
     }
 
     pub fn take_tail(&mut self) -> Tail {
-        std::mem::take(&mut self.wire.tail)
+        self.wire.take_tail()
     }
 
     /// Empty recovery data can mean either delivery or no evidence.
@@ -1159,12 +1449,12 @@ impl Broadcast {
     pub fn previous_delivered(&self, previous: &Tail, released: bool) -> bool {
         previous.attempted
             && previous
-                .missing(&self.wire.tail)
+                .missing(self.wire.tail())
                 .map_or_else(|| previous.terminal().unwrap_or(released), |n| n == 0)
     }
 
     pub fn missing_sound(&self, previous: Tail) -> VecDeque<(u64, Packet)> {
-        previous.reconcile(&self.wire.tail, &self.progress)
+        previous.reconcile(self.wire.tail(), &self.progress)
     }
 
     /// Last AAC timestamp on the current connection's media clock.
@@ -1196,7 +1486,7 @@ impl Broadcast {
             .wire
             .pump_until(false, deadline)
             .and_then(|()| self.wire.wait_for_release(deadline));
-        self.wire.socket.close();
+        self.wire.socket_close();
         release
     }
 
@@ -1204,8 +1494,7 @@ impl Broadcast {
         if self.receiver.is_some() {
             return Err(MEDIA);
         }
-        self.wire.publisher.cancel();
-        self.wire.socket.close();
+        self.wire.cancel_and_close();
         drop(self.wire);
         self.progress.set(Status::Stopped);
         Ok(())
@@ -1281,7 +1570,7 @@ impl Broadcast {
         self.wire.finish_publisher()?;
         let close = self.wire.pump_until(false, deadline);
         self.wire.verify_close(close, deadline)?;
-        self.wire.socket.close();
+        self.wire.socket_close();
         Ok(!out_of_sync && !self.picture_ended)
     }
 

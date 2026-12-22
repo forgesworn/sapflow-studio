@@ -1,18 +1,60 @@
 //! Native camera and local movie capture. Media and permission prompts are
 //! controlled by the selected platform adapter, independently of OBS.
 mod card;
+pub(crate) mod clock;
+pub mod convert;
+pub(crate) mod hw;
+pub mod profile;
+pub mod timecode;
 pub use card::{CARD_SIZE, SceneCard};
+pub mod chapters;
+pub use profile::{
+    ArchiveCodec, ColourSpace, DEFAULT_VIDEO_PART_MAX_BYTES, PixelFormat, RecordConfig,
+    VideoProfile,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CameraSwitch {
+    Idle,
+    Switching {
+        target: Option<String>,
+    },
+    Switched {
+        camera: Option<String>,
+    },
+    RolledBack {
+        target: Option<String>,
+        reason: &'static str,
+    },
+    Stayed {
+        target: Option<String>,
+        reason: &'static str,
+    },
+    RollbackFailed {
+        target: Option<String>,
+        reason: &'static str,
+    },
+}
+
+impl CameraSwitch {
+    pub fn is_switching(&self) -> bool {
+        matches!(self, Self::Switching { .. })
+    }
+}
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::*;
-#[cfg(target_os = "macos")]
 pub mod lower_third;
+pub(crate) mod recover_portable;
 mod relay;
-#[cfg(target_os = "macos")]
 pub mod remote;
+pub mod sync_cal;
 pub use relay::{Endpoint, LocalServer, RemoteServer, Stream, StreamStatus};
-pub use studio_stream::{ListenState, Listener, Secondary, Viewer};
+pub use studio_stream::{
+    AacBitrate, LADDER, ListenState, Listener, QualityRung, Secondary, StreamCodec, StreamPreset,
+    Viewer,
+};
 #[cfg(target_os = "macos")]
 mod master;
 #[cfg(not(target_os = "macos"))]
@@ -403,7 +445,6 @@ impl Session {
     }
     pub fn backup(&self) -> Option<studio_audio::BackupStatus> {
         let status = self.progress()?.backup()?;
-        #[cfg(target_os = "macos")]
         let status = studio_audio::BackupStatus {
             check_timing: self.backup_clock_warning(),
             ..status
@@ -691,6 +732,7 @@ mod programme_tests {
             route: ChannelRoute::Mono(2),
             tracks: Tracks {
                 dry: [1, 2, 0, 0],
+                dry_names: [studio_audio::StemName::EMPTY; studio_audio::STEMS],
                 audience: Some(Audience {
                     channel: 1,
                     db: -12,
@@ -738,7 +780,7 @@ mod programme_tests {
         assert_eq!(frames, session.status().frames as u64 * 1600);
         let gain = 10f64.powf(-12. / 20.);
         #[cfg(target_os = "macos")]
-        for file in ["Video.mp4", "Stream.mp4"] {
+        for file in ["Video-001.mp4", "Stream.mp4"] {
             verify_aac(&dir.join(file), frames, gain);
         }
         for ((pair, l), r) in master.chunks_exact(2).zip(left).zip(right) {
@@ -821,14 +863,18 @@ mod programme_tests {
         );
         let before = session.wav_frames();
         session.mark("After the local video fault").unwrap();
-        // Cross the two-second live watchdog in one blocked-append case.
+        // Cross the four-second live watchdog in one blocked-append case.
         // In the other, stop just before that deadline and ensure it holds.
-        let wait_until = if fault == "writer-audio-stall" || fault == "low-inflight" {
+        let wait_until = if fault == "writer-audio-stall" {
+            5500
+        } else if fault == "low-inflight" {
             3500
         } else {
             2700
         };
-        wait(&session, |s| s.status().milliseconds >= wait_until);
+        wait(&session, |s| {
+            s.status().milliseconds >= wait_until && s.wav_frames() > before
+        });
         if fault == "writer-audio-stall" {
             assert_eq!(session.status().video_pending, 0);
         }
@@ -839,7 +885,11 @@ mod programme_tests {
         if fault.ends_with("-stall") {
             // A synchronous stall would block ten seconds in the generated
             // fixture. The WAV and relay must continue at their usual rate.
-            assert!(armed.elapsed() < Duration::from_secs(5), "{fault}");
+            let max_elapsed = if fault == "writer-audio-stall" { 8 } else { 5 };
+            assert!(
+                armed.elapsed() < Duration::from_secs(max_elapsed),
+                "{fault}"
+            );
         }
         let stopping = Instant::now();
         session.stop();

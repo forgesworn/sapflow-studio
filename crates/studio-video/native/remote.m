@@ -18,7 +18,7 @@ _Static_assert(sizeof(SFMidiSource) == 272, "Rust MIDI source size");
     MIDIPortRef port;
     SFMidiSource source;
     _Atomic(uint32_t) held;
-    _Atomic(uint64_t) presses[4];
+    _Atomic(uint64_t) presses[9];
 }
 @end
 @implementation SFMidiInput
@@ -115,11 +115,11 @@ uint32_t sf_midi_edges(const uint32_t *words, uint32_t count, _Atomic(uint32_t) 
             continue;
         uint32_t index;
         bool pressed;
-        if ((status == 0x2090 || status == 0x2080) && key >= 60 && key <= 63) {
+        if ((status == 0x2090 || status == 0x2080) && key >= 60 && key <= 68) {
             index = key - 60;
             pressed = status == 0x2090 && value != 0;
-        } else if (status == 0x20b0 && key >= 20 && key <= 23) {
-            index = key - 20 + 4;
+        } else if (status == 0x20b0 && key >= 20 && key <= 28) {
+            index = key - 20 + 9;
             pressed = value >= 64;
         } else {
             continue;
@@ -128,7 +128,7 @@ uint32_t sf_midi_edges(const uint32_t *words, uint32_t count, _Atomic(uint32_t) 
         if (!pressed)
             atomic_fetch_and(held, ~bit);
         else if (!(atomic_fetch_or(held, bit) & bit))
-            edges |= 1u << (index % 4);
+            edges |= 1u << (index % 9);
     }
     return edges;
 }
@@ -146,7 +146,7 @@ static void receive(SFMidiInput *input, const MIDIEventList *events) {
     }
     if (edges) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        for (unsigned i = 0; i < 4; ++i)
+        for (unsigned i = 0; i < 9; ++i)
             if (edges & (1u << i))
                 atomic_store(&input->presses[i], now);
     }
@@ -179,7 +179,7 @@ void *sf_midi_arm(const SFMidiSource *chosen) {
 int32_t sf_midi_poll(void *handle) {
     SFMidiInput *input = (__bridge SFMidiInput *)handle;
     uint32_t mask = 0;
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 9; ++i) {
         uint64_t time = atomic_exchange(&input->presses[i], 0);
         // Discard old presses after a UI pause or sleep.
         if (time && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - time <= 250000000)

@@ -114,7 +114,6 @@ fn current_signal_fault(check: Soundcheck, format: Option<Format>) -> bool {
 }
 
 fn rehearsal_picture_ok(status: Status) -> bool {
-    #[cfg(target_os = "macos")]
     if status.camera_losses > 0
         || status.holding_frames > 0
         || status.camera_switching()
@@ -761,7 +760,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn a_holding_picture_does_not_certify_the_rehearsed_camera() {
         let mut status = Status::default();
         assert!(rehearsal_picture_ok(status));

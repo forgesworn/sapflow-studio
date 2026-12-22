@@ -10,7 +10,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use studio_stream::{AacRate, Broadcast, Destination, Packet, Progress, VideoBudget};
+use studio_stream::{
+    AacBitrate, AacRate, Broadcast, Destination, OutageKind, Packet, Progress, StreamCodec,
+    StreamPreset, VideoBudget,
+};
 
 #[cfg(target_os = "macos")]
 use std::{ffi::c_void, slice};
@@ -25,11 +28,43 @@ pub enum Stream {
 }
 
 impl Stream {
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn destination(self, dir: &std::path::Path) -> Destination {
         match self {
             Stream::Rehearsal => Destination::Rehearsal(dir.join("Stream.mp4")),
             Stream::Server(server) => Destination::Local(server),
             Stream::Remote(server) => Destination::Remote(server),
+        }
+    }
+
+    pub(crate) fn destination_with_config(
+        self,
+        dir: &std::path::Path,
+        config: &crate::RecordConfig,
+    ) -> Destination {
+        let hevc = config.stream_codec_pref() == StreamCodec::Hevc;
+        let audio = config.audio_bitrate_pref();
+        match self {
+            Stream::Rehearsal => Destination::Rehearsal(dir.join("Stream.mp4")),
+            Stream::Server(mut server) => {
+                if hevc {
+                    server.video_codec = StreamCodec::Hevc;
+                }
+                if audio == AacBitrate::Kbps192 {
+                    server.audio_bitrate = AacBitrate::Kbps192;
+                }
+                Destination::Local(server)
+            }
+            Stream::Remote(mut server) => {
+                if hevc {
+                    server.video_codec = StreamCodec::Hevc;
+                }
+                if audio == AacBitrate::Kbps192 {
+                    server.audio_bitrate = AacBitrate::Kbps192;
+                }
+                Destination::Remote(server)
+            }
         }
     }
 }
@@ -125,6 +160,17 @@ fn a_retired_gop_cannot_shed_the_new_opening_or_clear_its_loss() {
     assert!(gate.ticket().is_some() && !gate.lost());
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamMeta {
+    pub capture: crate::VideoProfile,
+    pub archive_codec: crate::ArchiveCodec,
+    pub stream_profile: crate::VideoProfile,
+    pub stream_preset: StreamPreset,
+    pub requested_codec: StreamCodec,
+    pub audio_bitrate: AacBitrate,
+    pub audio_channels: u16,
+}
+
 #[derive(Default)]
 struct Queue {
     progress: Progress,
@@ -135,6 +181,10 @@ struct Queue {
     sent: AtomicU64,
     keyframe: AtomicBool,
     rescue_audio: bool,
+    negotiated_codec: AtomicU32,
+    force_h264: AtomicBool,
+    lowest_bitrate_bps: AtomicU32,
+    meta: Option<StreamMeta>,
     encoded: std::sync::OnceLock<EncodedAudio>,
     sealed: std::sync::OnceLock<()>,
     ended: AtomicBool,
@@ -144,7 +194,7 @@ struct Queue {
 }
 impl Queue {
     fn consumed(&self, bytes: usize, packet: &Packet) {
-        if matches!(packet, Packet::Picture { .. }) {
+        if packet.is_video() {
             self.pictures.fetch_sub(1, Relaxed);
             self.picture_bytes.fetch_sub(bytes, Relaxed);
         }
@@ -161,18 +211,41 @@ pub(crate) struct Owner {
     rate: Arc<AtomicU32>,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn publisher(
-    mut dest: Destination,
+    dest: Destination,
     dir: &std::path::Path,
     audio: Option<AacRate>,
 ) -> (Progress, Arc<AtomicU32>, Option<Owner>) {
+    publisher_with_meta(dest, dir, audio, None)
+}
+
+pub(crate) fn publisher_with_meta(
+    mut dest: Destination,
+    dir: &std::path::Path,
+    audio: Option<AacRate>,
+    meta: Option<StreamMeta>,
+) -> (Progress, Arc<AtomicU32>, Option<Owner>) {
     let (tx, rx) = mpsc::sync_channel(MEDIA_SLOTS + 1);
+    let external = !matches!(dest, Destination::Rehearsal(_));
+    let video = match meta {
+        Some(m) if external => VideoBudget::for_preset(
+            m.stream_preset,
+            m.stream_profile.width,
+            m.stream_profile.height,
+            m.stream_profile.fps().round().max(1.0) as u32,
+        ),
+        _ => VideoBudget::default(),
+    };
+    let initial_target = video.target();
     let queue = Arc::new(Queue {
         rescue_audio: dest.rescue_audio(audio),
+        lowest_bitrate_bps: AtomicU32::new(initial_target),
+        meta,
         ..Queue::default()
     });
-    let video = VideoBudget::default();
-    let rate = Arc::new(AtomicU32::new(video.target()));
+    let rate = Arc::new(AtomicU32::new(initial_target));
     let progress = queue.progress.clone();
     let secondary = match &mut dest {
         Destination::Rehearsal(_) => None,
@@ -190,7 +263,7 @@ pub(crate) fn publisher(
         rate: rate.clone(),
     };
     let report = audio
-        .filter(|_| owner.reports_audio())
+        .filter(|_| owner.reports_audio() || (external && meta.is_some()))
         .map(|rate| (dir.to_owned(), rate, progress.begin_report()));
     let indicator = progress.clone();
     let work = thread::Builder::new()
@@ -208,10 +281,11 @@ pub(crate) fn publisher(
                 // No sockets, receiver or progress lock are held here.
                 queue.sealed.wait();
                 let needed = queue.encoded.get().is_some()
+                    || (external && queue.meta.is_some())
                     || indicator.recoveries() > 0
                     || indicator.delivery() != Default::default()
                     || matches!(indicator.read(), StreamStatus::Failed(_));
-                if !needed || save_delivery(&dir, rate, &indicator, queue.encoded.get()).is_ok() {
+                if !needed || save_delivery(&dir, rate, &indicator, &queue).is_ok() {
                     pending.complete();
                 }
             }
@@ -263,6 +337,34 @@ impl EncodedAudio {
     }
 }
 
+fn scan_take_parts(
+    dir: &std::path::Path,
+) -> (Vec<String>, Vec<String>, Option<String>, Option<String>) {
+    let mut video_parts = Vec::new();
+    let mut audio_parts = Vec::new();
+    let mut cues_file = None;
+    let mut clock_check_file = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("Video-")
+                && (name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".mkv"))
+            {
+                video_parts.push(name);
+            } else if name.starts_with("Audio-") && name.ends_with(".wav") {
+                audio_parts.push(name);
+            } else if name == "Cues.jsonl" {
+                cues_file = Some(name);
+            } else if name == "Clock-check.jsonl" {
+                clock_check_file = Some(name);
+            }
+        }
+    }
+    video_parts.sort();
+    audio_parts.sort();
+    (video_parts, audio_parts, cues_file, clock_check_file)
+}
+
 // Keep operational endpoints and credentials out of the take. Report
 // encoded units separately from microphone samples or measured playout.
 // This runs on the publisher thread only after its network work is over.
@@ -270,19 +372,24 @@ fn save_delivery(
     dir: &std::path::Path,
     rate: AacRate,
     progress: &Progress,
-    encoded: Option<&EncodedAudio>,
+    queue: &Queue,
 ) -> std::io::Result<()> {
     use std::io::Write;
     let d = progress.delivery();
-    let rate = match rate {
-        AacRate::Hz44100 => 44100,
-        AacRate::Hz48000 => 48000,
+    let encoded = queue.encoded.get();
+    let sample_rate = match rate {
+        AacRate::Hz44100 => 44100u32,
+        AacRate::Hz48000 => 48000u32,
     };
+    let audio_bitrate_bps = queue
+        .meta
+        .map_or(AacBitrate::Kbps320.bps(), |m| m.audio_bitrate.bps());
     let mut file = crate::create_file(&dir.join("Stream-check.json"))?;
     let mut note = serde_json::json!({
         "version": 1,
         "scope": "primary-aac-reconnect",
-        "sample_rate": rate,
+        "sample_rate": sample_rate,
+        "audio_bitrate_bps": audio_bitrate_bps,
         "frames_per_unit": 1024,
         "reconnections": progress.recoveries(),
         "reconciled_handoffs": d.reconciled,
@@ -306,6 +413,92 @@ fn save_delivery(
             "sha256_of_unit_sha256": digest,
         });
     }
+    if let Some(m) = queue.meta {
+        let ceiling_bps = VideoBudget::for_preset(
+            m.stream_preset,
+            m.stream_profile.width,
+            m.stream_profile.height,
+            m.stream_profile.fps().round().max(1.0) as u32,
+        )
+        .target();
+        let lowest_bps = match queue.lowest_bitrate_bps.load(Relaxed) {
+            0 => ceiling_bps,
+            v => v.min(ceiling_bps),
+        };
+        let lowest_rung = VideoBudget::rung_for_bitrate(lowest_bps);
+        let negotiated = StreamCodec::from_u32(queue.negotiated_codec.load(Relaxed))
+            .unwrap_or(StreamCodec::H264);
+        note["stream_video"] = serde_json::json!({
+            "preset": m.stream_preset.name(),
+            "requested_codec": m.requested_codec.wire_name(),
+            "negotiated_codec": negotiated.wire_name(),
+            "width": m.stream_profile.width,
+            "height": m.stream_profile.height,
+            "fps_num": m.stream_profile.fps_num,
+            "fps_den": m.stream_profile.fps_den,
+            "ceiling_bitrate_bps": ceiling_bps,
+            "lowest_bitrate_bps": lowest_bps,
+            "lowest_width": lowest_rung.width,
+            "lowest_height": lowest_rung.height,
+            "lowest_fps": lowest_rung.fps,
+        });
+    }
+    let first_pcm = encoded.map_or(0, |a| a.first);
+    let (video_parts, audio_parts, cues_file, clock_check_file) = scan_take_parts(dir);
+    let mut outages = progress.outage_spans();
+    if d.expired > 0
+        && let Some(start_ms) = d.earliest_expiry_ms
+    {
+        outages.push(studio_stream::OutageSpan {
+            kind: OutageKind::ExpiredAudio,
+            stream_start_ms: start_ms,
+            stream_end_ms: d.latest_expiry_ms,
+        });
+    }
+    let outage_json: Vec<_> = outages
+        .into_iter()
+        .map(|o| {
+            serde_json::json!({
+                "kind": o.kind.as_str(),
+                "stream_start_ms": o.stream_start_ms,
+                "stream_end_ms": o.stream_end_ms,
+                "master_pcm_start_frame": first_pcm + (o.stream_start_ms * u64::from(sample_rate)) / 1000,
+                "master_pcm_end_frame": o.stream_end_ms.map(|e| first_pcm + (e * u64::from(sample_rate)) / 1000),
+            })
+        })
+        .collect();
+    let capture_w = queue
+        .meta
+        .map_or(crate::VideoProfile::HD720P30.width, |m| m.capture.width);
+    let capture_h = queue
+        .meta
+        .map_or(crate::VideoProfile::HD720P30.height, |m| m.capture.height);
+    let capture_fps_num = queue.meta.map_or(30, |m| m.capture.fps_num);
+    let capture_fps_den = queue.meta.map_or(1, |m| m.capture.fps_den);
+    let archive_codec = queue
+        .meta
+        .map_or(crate::ArchiveCodec::H264.name(), |m| m.archive_codec.name());
+    let colour_space = queue.meta.map_or(crate::ColourSpace::Rec709.name(), |m| {
+        m.capture.colour.name()
+    });
+    let audio_channels = queue.meta.map_or(2u16, |m| m.audio_channels);
+    note["local_master"] = serde_json::json!({
+        "capture_width": capture_w,
+        "capture_height": capture_h,
+        "capture_fps_num": capture_fps_num,
+        "capture_fps_den": capture_fps_den,
+        "archive_codec": archive_codec,
+        "colour_space": colour_space,
+        "audio_sample_rate": sample_rate,
+        "audio_channels": audio_channels,
+        "audio_bit_depth": 24,
+        "video_parts": video_parts,
+        "audio_parts": audio_parts,
+        "cues_file": cues_file,
+        "clock_check_file": clock_check_file,
+        "outage_spans": outage_json,
+        "swap_ready": !video_parts.is_empty() || !audio_parts.is_empty(),
+    });
     writeln!(file, "{note}")?;
     file.sync_all()
 }
@@ -321,13 +514,9 @@ fn encoded_receipt_accounts_for_every_pcm_frame_and_both_codec_edges() {
     assert!(check(3, 0, 1600, 448, 1024).is_none());
     assert!(check(u64::MAX, 0, i64::MAX, 1088, 0).is_none());
     let take = crate::Take::new(&std::env::temp_dir(), true).unwrap();
-    save_delivery(
-        &take.dir,
-        AacRate::Hz48000,
-        &Progress::default(),
-        Some(&encoded),
-    )
-    .unwrap();
+    let queue = Queue::default();
+    assert!(queue.encoded.set(encoded).is_ok());
+    save_delivery(&take.dir, AacRate::Hz48000, &Progress::default(), &queue).unwrap();
     let bytes = std::fs::read(take.dir.join("Stream-check.json")).unwrap();
     let note: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
@@ -346,8 +535,9 @@ fn report_keeps_units_and_stream_clock_independent_of_the_wav() {
     let progress = Progress::default();
     progress.expire_audio(202);
     progress.expire_audio(178);
-    save_delivery(&take.dir, AacRate::Hz44100, &progress, None).unwrap();
-    assert!(save_delivery(&take.dir, AacRate::Hz48000, &progress, None).is_err());
+    let queue = Queue::default();
+    save_delivery(&take.dir, AacRate::Hz44100, &progress, &queue).unwrap();
+    assert!(save_delivery(&take.dir, AacRate::Hz48000, &progress, &queue).is_err());
     let bytes = std::fs::read(take.dir.join("Stream-check.json")).unwrap();
     let note: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(note["expired_units"], 2);
@@ -356,6 +546,10 @@ fn report_keeps_units_and_stream_clock_independent_of_the_wav() {
     assert_eq!(note["sample_rate"], 44100);
     assert_eq!(note["frames_per_unit"], 1024);
     assert_eq!(note["sender_finished_normally"], false);
+    assert_eq!(
+        note["local_master"]["outage_spans"][0]["kind"],
+        "expired_audio"
+    );
     let dir = take.dir.clone();
     drop(take);
     std::fs::remove_dir_all(dir).unwrap();
@@ -368,6 +562,11 @@ impl Owner {
 
     pub(crate) fn take_keyframe_request(&self) -> bool {
         self.queue.keyframe.swap(false, Relaxed)
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn wants_h264(&self) -> bool {
+        self.queue.force_h264.load(Acquire)
     }
 
     pub(crate) fn offer(&mut self, ms: u64, packet: Packet) -> Result<u32, &'static str> {
@@ -399,13 +598,13 @@ impl Owner {
         }
         let bytes = match &packet {
             Packet::Sound(data) => data.len(),
-            Packet::Picture { avcc, data } => {
+            Packet::Picture { avcc: cfg, data } | Packet::HevcPicture { hvcc: cfg, data } => {
                 // Portable encoders feed this queue directly. Reject the
                 // entire GOP here, before the interleaver owns any AAC
                 // that an unpublishable picture would otherwise strand.
                 if data.is_empty()
                     || data.len() > MAX_PACKET_BYTES
-                    || avcc
+                    || cfg
                         .as_ref()
                         .is_some_and(|v| v.is_empty() || v.len() > MAX_CONFIG_BYTES)
                 {
@@ -418,12 +617,13 @@ impl Owner {
                     .video
                     .update(self.newest, self.queue.sent.load(Relaxed));
                 self.rate.store(target, Relaxed);
-                data.len() + avcc.as_ref().map_or(0, Vec::len)
+                self.queue.lowest_bitrate_bps.fetch_min(target, Relaxed);
+                data.len() + cfg.as_ref().map_or(0, Vec::len)
             }
         };
         self.newest = self.newest.max(ms);
         if self.queue.rescue_audio
-            && matches!(packet, Packet::Picture { .. })
+            && packet.is_video()
             && (self.queue.pictures.load(Relaxed) >= PICTURE_LIMIT
                 || self.queue.picture_bytes.load(Relaxed).saturating_add(bytes) > PICTURE_BYTES
                 || self.queue.samples.load(Relaxed) >= MEDIA_SLOTS
@@ -441,7 +641,7 @@ impl Owner {
         }
         // Music has its own reserve. During RTMPS setup its 47
         // packets/s must not spend a single picture slot.
-        if matches!(packet, Packet::Picture { .. }) {
+        if packet.is_video() {
             self.queue.pictures.fetch_add(1, Relaxed);
             self.queue.picture_bytes.fetch_add(bytes, Relaxed);
         }
@@ -499,16 +699,28 @@ impl Drop for Owner {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) fn start(
     dest: Destination,
     dir: &std::path::Path,
     audio: bool,
 ) -> (Progress, Arc<AtomicU32>, *mut c_void) {
-    let (progress, rate, owner) = publisher(dest, dir, audio.then_some(AacRate::Hz48000));
+    start_with_meta(dest, dir, audio, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn start_with_meta(
+    dest: Destination,
+    dir: &std::path::Path,
+    audio: bool,
+    meta: Option<StreamMeta>,
+) -> (Progress, Arc<AtomicU32>, *mut c_void) {
+    let (progress, target_rate, owner) =
+        publisher_with_meta(dest, dir, audio.then_some(AacRate::Hz48000), meta);
     (
         progress,
-        rate,
+        target_rate,
         owner.map_or(std::ptr::null_mut(), |o| Box::into_raw(Box::new(o)).cast()),
     )
 }
@@ -518,9 +730,10 @@ pub(crate) fn start(
 // an empty offer, oversize pictures only lengths. Never access those buffers.
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn studio_offer(
+unsafe extern "C" fn studio_offer_ex(
     owner: *mut Owner,
     audio: bool,
+    is_hevc: bool,
     ms: i64,
     data: *const u8,
     size: usize,
@@ -564,11 +777,39 @@ unsafe extern "C" fn studio_offer(
     let packet = if audio {
         Packet::Sound(data)
     } else {
-        let avcc = (config_size > 0)
+        let cfg = (config_size > 0)
             .then(|| unsafe { slice::from_raw_parts(config, config_size) }.to_vec());
-        Packet::Picture { avcc, data }
+        if is_hevc {
+            Packet::HevcPicture { hvcc: cfg, data }
+        } else {
+            Packet::Picture { avcc: cfg, data }
+        }
     };
     sender.offer(ms as u64, packet).unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_offer(
+    owner: *mut Owner,
+    audio: bool,
+    ms: i64,
+    data: *const u8,
+    size: usize,
+    config: *const u8,
+    config_size: usize,
+) -> u32 {
+    unsafe { studio_offer_ex(owner, audio, false, ms, data, size, config, config_size) }
+}
+
+// SAFETY: called by SFRelay on its serial queue while owner is live.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_stream_wants_h264(owner: *const Owner) -> bool {
+    if owner.is_null() {
+        return false;
+    }
+    unsafe { &*owner }.queue.force_h264.load(Acquire)
 }
 
 // SAFETY: called by SFRelay on the same serial queue as studio_offer,

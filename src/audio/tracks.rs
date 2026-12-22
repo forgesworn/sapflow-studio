@@ -246,6 +246,7 @@ mod tests {
             confirmed: true,
             draft: Tracks {
                 dry: [1, 3, 0, 0],
+                dry_names: [studio_audio::StemName::EMPTY; studio_audio::STEMS],
                 audience: Some(Audience {
                     channel: 4,
                     db: -18,
@@ -281,6 +282,7 @@ mod tests {
             directory: Some(PathBuf::from("example")),
             tracks: Tracks {
                 dry: [1, 4, 0, 0],
+                dry_names: [studio_audio::StemName::EMPTY; studio_audio::STEMS],
                 audience: Some(Audience {
                     channel: 4,
                     db: -12,

@@ -10,6 +10,7 @@ mod camera;
 mod headphones;
 mod monitor;
 mod repair;
+mod shutdown;
 mod start;
 use art::*;
 use eframe::egui::*;
@@ -64,6 +65,7 @@ struct Studio {
     fade: Option<(usize, Instant)>,
     notice: String,
     closing: bool,
+    shutdown_started: Option<Instant>,
     capture: Option<String>,
     opened: Instant,
 }
@@ -109,6 +111,7 @@ impl Studio {
             fade: None,
             notice: "Select a scene to preview. Space cuts locally. M marks a cue.".into(),
             closing: false,
+            shutdown_started: None,
             opened: Instant::now(),
             capture: std::env::var("STUDIO_DEMO_SCREENSHOT").ok(),
         };
@@ -313,6 +316,9 @@ impl Studio {
         };
         if key(Key::M) {
             self.mark();
+        }
+        if key(Key::H) {
+            let _ = self.audio.headphones.toggle_mute();
         }
         if key(Key::Space) {
             self.cut(false);
@@ -893,6 +899,29 @@ fn primary(ui: &mut Ui, caption: &str, enabled: bool) -> Response {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if shutdown::requested() && !self.closing {
+            let started = *self.shutdown_started.get_or_insert_with(Instant::now);
+            let mut busy = false;
+            if let Some(cam) = &mut self.camera {
+                busy |= cam.begin_graceful_shutdown(ctx);
+            }
+            if self.audio.armed() || self.audio.recovering() {
+                busy |= self.audio.begin_graceful_shutdown();
+            }
+            if busy && started.elapsed() < Duration::from_secs(8) {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                }
+                self.notice = "Finishing active take before exit…".into();
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                self.camera = None;
+                self.audio.session = None;
+                self.closing = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
         if self.camera.is_some() {
             let close = ctx.input(|i| i.viewport().close_requested());
             let camera = self.camera.as_mut().unwrap();
@@ -1076,6 +1105,7 @@ impl Studio {
 }
 
 fn main() -> eframe::Result {
+    shutdown::install();
     let size = if std::env::var_os("STUDIO_DEMO_SCREENSHOT").is_some() {
         match std::env::var("STUDIO_DEMO_VIEWPORT").as_deref() {
             Ok("short") => [930., 580.],

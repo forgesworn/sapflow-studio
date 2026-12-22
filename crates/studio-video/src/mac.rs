@@ -1,4 +1,4 @@
-use crate::{Input, PREVIEW_BYTES, Take};
+use crate::{CameraSwitch, Input, PREVIEW_BYTES, RecordConfig, Take, VideoProfile};
 use crate::{MasterStatus, Stream, StreamStatus, master::Master, relay};
 #[cfg(test)]
 use std::fs;
@@ -126,7 +126,7 @@ impl Status {
             }
             2 => "The selected device is unavailable. Reconnect it or choose another input.",
             3 => {
-                "This device combination cannot supply 720p video and the selected sound. Try a different input."
+                "This device combination cannot supply the selected video format and sound. Try a different input or format."
             }
             4 => {
                 "Hardware H.264 encoding is unavailable or busy. Close other encoders and try again."
@@ -150,38 +150,9 @@ struct NativeSwitchSnapshot {
     seq: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CameraSwitch {
-    Idle,
-    Switching {
-        target: Option<String>,
-    },
-    Switched {
-        camera: Option<String>,
-    },
-    RolledBack {
-        target: Option<String>,
-        reason: &'static str,
-    },
-    Stayed {
-        target: Option<String>,
-        reason: &'static str,
-    },
-    RollbackFailed {
-        target: Option<String>,
-        reason: &'static str,
-    },
-}
-
-impl CameraSwitch {
-    pub fn is_switching(&self) -> bool {
-        matches!(self, Self::Switching { .. })
-    }
-}
-
 fn switch_problem_reason(problem: i64) -> &'static str {
     match problem {
-        3 => "cannot supply 720p video",
+        3 => "cannot supply the selected video format",
         10 => "unexpected camera timing",
         _ => "camera unavailable",
     }
@@ -223,22 +194,31 @@ unsafe extern "C" {
     fn sf_recover(source: *const c_char, destination: *const c_char) -> i64;
     fn sf_devices() -> *mut c_char;
     fn sf_free(text: *mut c_char);
-    fn sf_open(
+    fn sf_open_profile(
         camera: *const c_char,
         mic: *const c_char,
         tone: bool,
         bus: *mut c_void,
+        profile: VideoProfile,
     ) -> *mut c_void;
-    fn sf_record(
+    fn sf_record_with_config(
         session: *mut c_void,
-        path: *const c_char,
+        dir: *const c_char,
+        mirror_dir: *const c_char,
         owner: *mut c_void,
         master: *mut c_void,
         adaptive: bool,
+        config: RecordConfig,
     );
     fn sf_read(session: *mut c_void, bytes: *mut u8, after: i64) -> Status;
     fn sf_reset_soundcheck(session: *mut c_void);
-    fn sf_cut_card(session: *mut c_void, bgra: *const u8, len: usize) -> bool;
+    fn sf_cut_card_sized(
+        session: *mut c_void,
+        bgra: *const u8,
+        width: usize,
+        height: usize,
+        len: usize,
+    ) -> bool;
     fn sf_switch_camera(session: *mut c_void, camera: *const c_char) -> i64;
     fn sf_switch_snapshot(
         session: *mut c_void,
@@ -276,13 +256,22 @@ pub fn readback(path: &Path, audio: bool) -> Result<Playback, &'static str> {
 
 /// Export complete fragments without re-encoding. Call on a worker thread.
 pub fn recover(source: &Path, destination: &Path) -> Result<u64, &'static str> {
+    if source
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"))
+        || destination
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mkv"))
+    {
+        return crate::recover_portable::recover(source, destination);
+    }
     fn movie_path(path: &Path) -> Result<CString, &'static str> {
         if !path.is_absolute()
-            || !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+            || !path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov")
+            })
         {
-            return Err("Choose a local MP4 file.");
+            return Err("Choose a local MP4 or MOV file.");
         }
         CString::new(path.to_str().ok_or("Choose a UTF-8 file name.")?)
             .map_err(|_| "Invalid file name.")
@@ -297,9 +286,9 @@ pub fn recover(source: &Path, destination: &Path) -> Result<u64, &'static str> {
         || File::open(source)
             .and_then(|mut f| f.read_exact(&mut header))
             .is_err()
-        || &header[4..] != b"ftyp"
+        || !matches!(&header[4..], b"ftyp" | b"moov" | b"wide" | b"mdat")
     {
-        return Err("Choose a Studio MP4 with a readable header.");
+        return Err("Choose a Studio MP4 or MOV with a readable header.");
     }
     // SAFETY: both paths remain valid until the synchronous export returns.
     match unsafe { sf_recover(input.as_ptr(), output.as_ptr()) } {
@@ -351,6 +340,7 @@ static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub struct Session {
     id: u64,
     native: NonNull<c_void>,
+    profile: VideoProfile,
     take: Option<Take>,
     stream: Option<Progress>,
     master: Option<Master>,
@@ -365,6 +355,11 @@ pub struct Session {
 
 impl Session {
     pub fn open(input: Input) -> Result<Self, &'static str> {
+        Self::open_with_profile(input, VideoProfile::default())
+    }
+
+    pub fn open_with_profile(input: Input, profile: VideoProfile) -> Result<Self, &'static str> {
+        profile.validate()?;
         let (camera, audio, tone, active_camera) = match input {
             Input::Pattern { tone } => (ptr::null(), ptr::null(), tone, None),
             Input::Camera { camera, microphone } => {
@@ -381,13 +376,14 @@ impl Session {
         };
         let (mix, processor) = studio_audio::programme::programme();
         let bus = crate::master::Bus::into_owner(processor);
-        // SAFETY: sf_open copies both strings and consumes the bus even on
-        // failure. Its retained session serialises all mixer callbacks.
-        let native = NonNull::new(unsafe { sf_open(camera, audio, tone, bus) })
+        // SAFETY: sf_open_profile copies both strings and consumes the bus even
+        // on failure. Its retained session serialises all mixer callbacks.
+        let native = NonNull::new(unsafe { sf_open_profile(camera, audio, tone, bus, profile) })
             .ok_or("Cannot start preview.")?;
         Ok(Self {
             id: NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             native,
+            profile,
             take: None,
             stream: None,
             master: None,
@@ -401,15 +397,26 @@ impl Session {
         })
     }
 
+    pub const fn profile(&self) -> VideoProfile {
+        self.profile
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
 
     pub(crate) fn select_card(&self, card: Option<&crate::SceneCard>) -> Result<(), &'static str> {
-        let (data, len) = card.map_or((ptr::null(), 0), |c| (c.0.as_ptr(), c.0.len()));
-        // SAFETY: this live session owns its handle. Native copies the exact
-        // 720p BGRA frame before returning. No Rust reference escapes.
-        unsafe { sf_cut_card(self.native.as_ptr(), data, len) }
+        let (data, w, h, len) = card.map_or((ptr::null(), 0, 0, 0), |c| {
+            (
+                c.data.as_ptr(),
+                c.width as usize,
+                c.height as usize,
+                c.data.len(),
+            )
+        });
+        // SAFETY: this live session owns its handle. Native copies/converts
+        // the BGRA surface before returning. No Rust reference escapes.
+        unsafe { sf_cut_card_sized(self.native.as_ptr(), data, w, h, len) }
             .then_some(())
             .ok_or("Could not change the picture. Check the take and try again.")
     }
@@ -608,6 +615,18 @@ impl Session {
         stream: Option<Stream>,
         backup: Option<&studio_audio::BackupFolder>,
     ) -> Result<(), &'static str> {
+        let config = RecordConfig::for_profile(self.profile);
+        self.record_take_with_config(parent, stream, backup, config, false)
+    }
+
+    pub fn record_take_with_config(
+        &mut self,
+        parent: &Path,
+        stream: Option<Stream>,
+        backup: Option<&studio_audio::BackupFolder>,
+        config: RecordConfig,
+        mirror_video: bool,
+    ) -> Result<(), &'static str> {
         let s = self.status();
         if self.take.is_some()
             || self.stopping
@@ -620,18 +639,34 @@ impl Session {
         if s.camera_switching() || self.sync_switch_state().outcome == 1 {
             return Err("Wait for the camera switch to finish before recording.");
         }
+        config.validate(self.profile)?;
         if s.has_audio() {
             self.mix.ready()?;
         }
-        studio_audio::check_movie_space(parent, s.audio_format())?;
+        let dry_channels = self.mix.status().mix.map_or(0, |m| {
+            m.tracks.dry.iter().filter(|&&ch| ch != 0).count() as u32
+        });
+        studio_audio::check_combined_space(
+            parent,
+            config.effective_bitrate_bps(self.profile),
+            s.audio_format(),
+            dry_channels,
+        )?;
         let take = Take::prepare(parent, self.pattern, s.has_audio(), backup)?;
-        let path = CString::new(
+        let dir = CString::new(
             take.dir
-                .join("Video.mp4")
                 .to_str()
                 .ok_or("Choose a folder with a UTF-8 path.")?,
         )
         .map_err(|_| "Invalid folder name.")?;
+        let mirror_dir = if mirror_video {
+            take.backup
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .and_then(|s| CString::new(s).ok())
+        } else {
+            None
+        };
         let master = if s.has_audio() {
             let (writer, input) = Master::start(
                 &take.dir,
@@ -648,8 +683,18 @@ impl Session {
             .as_ref()
             .is_some_and(|s| !matches!(s, Stream::Rehearsal));
         let owner = if let Some(stream) = stream {
-            let dest = stream.destination(&take.dir);
-            let (progress, rate, owner) = relay::start(dest, &take.dir, s.has_audio());
+            let meta = relay::StreamMeta {
+                capture: self.profile,
+                archive_codec: config.codec,
+                stream_profile: config.stream_profile,
+                stream_preset: config.preset(),
+                requested_codec: config.stream_codec_pref(),
+                audio_bitrate: config.audio_bitrate_pref(),
+                audio_channels: s.audio_format().map_or(0, |f| f.channels),
+            };
+            let dest = stream.destination_with_config(&take.dir, &config);
+            let (progress, rate, owner) =
+                relay::start_with_meta(dest, &take.dir, s.has_audio(), Some(meta));
             self.rate = adaptive.then_some(rate);
             self.stream = Some(progress);
             owner
@@ -657,9 +702,20 @@ impl Session {
             ptr::null_mut()
         };
         self.take = Some(take);
-        // SAFETY: native code takes its own URL and sole ownership of the
-        // optional senders. Native cleanup releases both even on cancellation.
-        unsafe { sf_record(self.native.as_ptr(), path.as_ptr(), owner, master, adaptive) };
+        let mirror_ptr = mirror_dir.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        // SAFETY: native code copies both folder paths and takes sole ownership
+        // of the optional senders. Native cleanup releases both even on cancellation.
+        unsafe {
+            sf_record_with_config(
+                self.native.as_ptr(),
+                dir.as_ptr(),
+                mirror_ptr,
+                owner,
+                master,
+                adaptive,
+                config,
+            )
+        };
         Ok(())
     }
 
@@ -921,7 +977,7 @@ mod tests {
             ),
             CameraSwitch::RolledBack {
                 target: Some("Phone".into()),
-                reason: "cannot supply 720p video",
+                reason: "cannot supply the selected video format",
             }
         );
         assert_eq!(
@@ -997,11 +1053,637 @@ mod tests {
     }
 
     #[test]
+    fn native_dynamic_video_and_multires_lower_third_selftests() {
+        unsafe extern "C" {
+            fn sf_lower_third_multires_selftest() -> i32;
+            fn sf_dynamic_video_selftest() -> i32;
+        }
+        // SAFETY: self-contained synthetic pixel-buffer fixtures. No devices touched.
+        assert_eq!(unsafe { sf_lower_third_multires_selftest() }, 0);
+        assert_eq!(unsafe { sf_dynamic_video_selftest() }, 0);
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264/HEVC encoders and ffprobe on macOS"]
+    fn dynamic_profiles_encode_720p_1080p_and_4k_with_colour_metadata() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let cases = [
+            (VideoProfile::HD720P30, "h264", "bt709", "bt709", "bt709"),
+            (VideoProfile::FHD1080P60, "h264", "bt709", "bt709", "bt709"),
+            (VideoProfile::UHD4K60, "h264", "bt709", "bt709", "bt709"),
+            (
+                VideoProfile::UHD4K60_HDR_HLG,
+                "hevc",
+                "bt2020",
+                "arib-std-b67",
+                "bt2020nc",
+            ),
+        ];
+
+        for (idx, (profile, expected_codec, primaries, transfer, space)) in
+            cases.into_iter().enumerate()
+        {
+            let root = std::env::temp_dir().join(format!(
+                "studio-dynamic-profile-{}-{idx}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir(&root).unwrap();
+            let dir_guard = TempDir(root.clone());
+
+            let mut session =
+                Session::open_with_profile(Input::Pattern { tone: true }, profile).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while session.status().preview == 0 || session.mix_status().mix.is_none() {
+                assert!(Instant::now() < deadline && session.status().error().is_none());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let card_rgb = [30u8, 120, 210].repeat((profile.width * profile.height) as usize);
+            let card =
+                crate::SceneCard::from_rgb_sized(&card_rgb, profile.width, profile.height).unwrap();
+
+            session
+                .stream_and_record(&dir_guard.0, Stream::Rehearsal)
+                .unwrap();
+            while session.status().milliseconds < 500 {
+                assert!(Instant::now() < deadline && session.status().error().is_none());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            session
+                .show_lower_third("Festival Act", &profile.label(), false)
+                .unwrap();
+            while session.status().milliseconds < 1000 {
+                assert!(Instant::now() < deadline && session.status().error().is_none());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            session.cut_card(Some(&card)).unwrap();
+            while session.status().milliseconds < 1400 {
+                assert!(Instant::now() < deadline && session.status().error().is_none());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            session.cut_card(None).unwrap();
+            while session.status().milliseconds < 1800 {
+                assert!(Instant::now() < deadline && session.status().error().is_none());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            session.stop();
+            let stop_deadline = Instant::now() + Duration::from_secs(12);
+            while !session.status().finished() {
+                assert!(Instant::now() < stop_deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let st = session.status();
+            assert_eq!(st.error(), None, "{profile:?} status {st:?}");
+            assert!(
+                matches!(session.master_status(), Some(MasterStatus::Saved(n)) if n >= 48_000),
+                "{:?}",
+                session.master_status()
+            );
+            let take_dir = session.folder().unwrap().to_owned();
+            let movie = take_dir.join("Video-001.mp4");
+            let playback = readback(&movie, true).unwrap();
+            assert!(playback.peak.is_some_and(|p| p > 4000));
+
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,width,height,color_primaries,color_transfer,color_space",
+                    "-of",
+                    "json",
+                ])
+                .arg(&movie)
+                .output()
+                .unwrap();
+            assert!(
+                probe.status.success(),
+                "{}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+            let stream = &json["streams"][0];
+            assert_eq!(stream["codec_name"], expected_codec, "{json}");
+            assert_eq!(stream["width"], profile.width, "{json}");
+            assert_eq!(stream["height"], profile.height, "{json}");
+            assert_eq!(stream["color_primaries"], primaries, "{json}");
+            assert_eq!(stream["color_transfer"], transfer, "{json}");
+            assert_eq!(stream["color_space"], space, "{json}");
+            eprintln!(
+                "Verified {} -> {}x{} {} ({}/{}/{})",
+                profile.label(),
+                stream["width"],
+                stream["height"],
+                stream["codec_name"],
+                stream["color_primaries"],
+                stream["color_transfer"],
+                stream["color_space"]
+            );
+        }
+    }
+
+    #[test]
     fn cancelling_preview_opens_no_take() {
         let mut session = Session::open(Input::Pattern { tone: true }).unwrap();
         session.stop();
         assert!(session.record(&std::env::temp_dir()).is_err());
         assert!(session.folder().is_none());
         assert!(session.mark("Late").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires hardware HEVC, ProRes, and ffprobe on macOS"]
+    fn decoupled_4k60_master_rolling_parts_and_downscaled_stream() {
+        use crate::ArchiveCodec;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let probe_stream = |path: &Path| -> serde_json::Value {
+            let out = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,width,height,color_primaries,color_transfer,color_space",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            v["streams"][0].clone()
+        };
+
+        // 1. 4K60 HEVC archive rolling across multiple MP4 parts + 720p30 H.264 stream.
+        let root_hevc =
+            std::env::temp_dir().join(format!("studio-4k60-hevc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_hevc);
+        fs::create_dir(&root_hevc).unwrap();
+        let hevc_guard = TempDir(root_hevc.clone());
+        let mut session =
+            Session::open_with_profile(Input::Pattern { tone: true }, VideoProfile::UHD4K60)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while session.status().preview == 0 || session.mix_status().mix.is_none() {
+            assert!(Instant::now() < deadline && session.status().error().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hevc_cfg = RecordConfig {
+            codec: ArchiveCodec::Hevc,
+            bitrate_bps: 35_000_000,
+            part_max_bytes: 512 * 1024,
+            stream_profile: VideoProfile::HD720P30,
+            ..RecordConfig::for_profile(VideoProfile::UHD4K60)
+        };
+        session
+            .record_take_with_config(
+                &hevc_guard.0,
+                Some(Stream::Rehearsal),
+                None,
+                hevc_cfg,
+                false,
+            )
+            .unwrap();
+        while session.status().milliseconds < 2200 {
+            assert!(Instant::now() < deadline && session.status().error().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.stop();
+        let stop_deadline = Instant::now() + Duration::from_secs(12);
+        while !session.status().finished() {
+            assert!(Instant::now() < stop_deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.status().error(), None);
+        assert!(matches!(session.master_status(), Some(MasterStatus::Saved(n)) if n >= 96_000));
+        let take_dir = session.folder().unwrap().to_owned();
+        let part1 = take_dir.join("Video-001.mp4");
+        let part2 = take_dir.join("Video-002.mp4");
+        assert!(part1.is_file(), "missing Video-001.mp4");
+        assert!(part2.is_file(), "missing Video-002.mp4");
+        for part in [&part1, &part2] {
+            let s = probe_stream(part);
+            assert_eq!(s["codec_name"], "hevc", "{s}");
+            assert_eq!(s["width"], 3840, "{s}");
+            assert_eq!(s["height"], 2160, "{s}");
+            assert_eq!(s["color_primaries"], "bt709", "{s}");
+        }
+        let stream_s = probe_stream(&take_dir.join("Stream.mp4"));
+        assert_eq!(stream_s["codec_name"], "h264", "{stream_s}");
+        assert_eq!(stream_s["width"], 1280, "{stream_s}");
+        assert_eq!(stream_s["height"], 720, "{stream_s}");
+        let probe_tc = |path: &Path| {
+            let out = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_streams",
+                    "-show_format",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let has_tmcd_stream = v["streams"].as_array().is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s["codec_tag_string"] == "tmcd"
+                        || s["tags"]["timecode"]
+                            .as_str()
+                            .is_some_and(|tc| tc.contains(':'))
+                })
+            });
+            let has_format_tc = v["format"]["tags"]["com.apple.quicktime.timecode"]
+                .as_str()
+                .is_some_and(|tc| tc.contains(':'))
+                || v["format"]["tags"]["timecode"]
+                    .as_str()
+                    .is_some_and(|tc| tc.contains(':'));
+            assert!(
+                has_tmcd_stream || has_format_tc,
+                "Missing embedded timecode in {}: {v}",
+                path.display()
+            );
+        };
+        probe_tc(&part1);
+
+        // 2. 1080p30 ProRes 422 Proxy rolling MOV parts + passthrough recovery.
+        let root_prores =
+            std::env::temp_dir().join(format!("studio-prores-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_prores);
+        fs::create_dir(&root_prores).unwrap();
+        let prores_guard = TempDir(root_prores.clone());
+        let mut session =
+            Session::open_with_profile(Input::Pattern { tone: true }, VideoProfile::FHD1080P30)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while session.status().preview == 0 || session.mix_status().mix.is_none() {
+            assert!(Instant::now() < deadline && session.status().error().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let prores_cfg = RecordConfig {
+            codec: ArchiveCodec::ProRes422Proxy,
+            bitrate_bps: 0,
+            part_max_bytes: 512 * 1024,
+            stream_profile: VideoProfile::HD720P30,
+            ..RecordConfig::for_profile(VideoProfile::FHD1080P30)
+        };
+        session
+            .record_take_with_config(
+                &prores_guard.0,
+                Some(Stream::Rehearsal),
+                None,
+                prores_cfg,
+                false,
+            )
+            .unwrap();
+        while session.status().milliseconds < 1400 {
+            assert!(Instant::now() < deadline && session.status().error().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.stop();
+        let stop_deadline = Instant::now() + Duration::from_secs(12);
+        while !session.status().finished() {
+            assert!(Instant::now() < stop_deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.status().error(), None);
+        let take_dir = session.folder().unwrap().to_owned();
+        let mov1 = take_dir.join("Video-001.mov");
+        let mov2 = take_dir.join("Video-002.mov");
+        assert!(mov1.is_file(), "missing Video-001.mov");
+        assert!(mov2.is_file(), "missing Video-002.mov");
+        let s1 = probe_stream(&mov1);
+        assert_eq!(s1["codec_name"], "prores", "{s1}");
+        assert_eq!(s1["width"], 1920, "{s1}");
+        assert_eq!(s1["height"], 1080, "{s1}");
+        assert_eq!(s1["color_primaries"], "bt709", "{s1}");
+        let recovered = take_dir.join("Recovered.mov");
+        assert!(recover(&mov1, &recovered).unwrap() > 0);
+        assert_eq!(probe_stream(&recovered)["codec_name"], "prores");
+        probe_tc(&mov1);
+    }
+
+    #[test]
+    #[ignore = "requires hardware encoder on macOS"]
+    fn low_space_drive_sheds_video_and_preserves_wav() {
+        use std::time::{Duration, Instant};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("studio-lowspace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let guard = TempDir(root.clone());
+
+        let mut session =
+            Session::open_with_profile(Input::Pattern { tone: true }, VideoProfile::FHD1080P30)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while session.status().preview == 0 || session.mix_status().mix.is_none() {
+            assert!(Instant::now() < deadline && session.status().error().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session
+            .record_take_with_config(
+                &guard.0,
+                Some(Stream::Rehearsal),
+                None,
+                RecordConfig::for_profile(VideoProfile::FHD1080P30),
+                false,
+            )
+            .unwrap();
+        // SAFETY: native session owns _queue; sets simulateLowSpace on its serial queue.
+        unsafe extern "C" {
+            fn sf_simulate_low_space(session: *mut c_void);
+        }
+        unsafe { sf_simulate_low_space(session.native.as_ptr()) };
+        while session.status().milliseconds < 3100 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.stop();
+        let stop_deadline = Instant::now() + Duration::from_secs(12);
+        while !session.status().finished() {
+            assert!(Instant::now() < stop_deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let Some(MasterStatus::Saved(samples)) = session.master_status() else {
+            panic!("Missing WAV master: {:?}", session.master_status());
+        };
+        let wav = fs::read(session.folder().unwrap().join("Audio-001.wav")).unwrap();
+        let pcm = &wav[60..];
+        assert!(samples >= 3 * 48_000, "samples={samples}");
+        assert_eq!(wav.len() as u64, 60 + samples * 6);
+        assert!(
+            pcm[48_000 * 6..]
+                .iter()
+                .eq(pcm[..pcm.len() - 48_000 * 6].iter()),
+            "WAV pilot tones must remain continuous through video retirement"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires hardware HEVC/H.264 encoders and ffprobe on macOS"]
+    fn throttled_4g_4k60_master_192k_aac_and_stream_reconciliation() {
+        use crate::{ArchiveCodec, LocalServer, StreamStatus};
+        use sapflow_rtmp::{Connection, Event};
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let probe_stream = |path: &Path| -> serde_json::Value {
+            let out = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,width,height,color_primaries,color_transfer,color_space",
+                    "-of",
+                    "json",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            v["streams"][0].clone()
+        };
+
+        let root = std::env::temp_dir().join(format!("studio-4g-4k60-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let guard = TempDir(root.clone());
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let srv_flag = stop_srv.clone();
+        let srv_handle = std::thread::spawn(move || {
+            use std::io::ErrorKind;
+            use std::sync::atomic::Ordering::Relaxed;
+            let srv_deadline = Instant::now() + Duration::from_secs(20);
+            let sleep_interruptible = |total: Duration| {
+                let end = (Instant::now() + total).min(srv_deadline);
+                while !srv_flag.load(Relaxed) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(50).min(end - Instant::now()));
+                }
+            };
+            let mut conns = 0usize;
+            while !srv_flag.load(Relaxed) && Instant::now() < srv_deadline {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let idx = conns;
+                conns += 1;
+                sock.set_nonblocking(false).unwrap();
+                sock.set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
+                sock.set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut conn = Connection::new((idx + 1) as u64);
+                let mut buf = [0u8; 4096];
+                let mut published = false;
+                let mut video_frames = 0usize;
+                loop {
+                    if srv_flag.load(Relaxed) || Instant::now() >= srv_deadline {
+                        break;
+                    }
+                    let read_len = if idx == 0 && published && video_frames >= 3 {
+                        // Throttle reading until handover stall triggers AudioOnly.
+                        sleep_interruptible(Duration::from_millis(200));
+                        1024
+                    } else {
+                        buf.len()
+                    };
+                    let n = match sock.read(&mut buf[..read_len]) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    conn.feed(&buf[..n]).unwrap();
+                    let mut finished = false;
+                    while let Some(ev) = conn.poll().unwrap() {
+                        match ev {
+                            Event::Publish { .. } => {
+                                conn.accept_publish();
+                                published = true;
+                            }
+                            Event::Video { .. } => {
+                                video_frames += 1;
+                                if idx == 0 && video_frames >= 6 {
+                                    // Stall socket so VideoBudget reaches 400 kb/s and triggers AudioOnly handover.
+                                    sleep_interruptible(Duration::from_millis(2200));
+                                }
+                            }
+                            Event::Finished => {
+                                finished = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let out = conn.take_output();
+                    if !out.is_empty() {
+                        let _ = sock.write_all(&out);
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+                if idx > 0 {
+                    break;
+                }
+            }
+            conns
+        });
+
+        let mut session =
+            Session::open_with_profile(Input::Pattern { tone: true }, VideoProfile::UHD4K60)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while session.status().preview == 0 || session.mix_status().mix.is_none() {
+            assert!(Instant::now() < deadline && session.status().error().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut cfg = RecordConfig::for_profile(VideoProfile::UHD4K60);
+        cfg.codec = ArchiveCodec::Hevc;
+        cfg.set_preset(crate::StreamPreset::Pub4G, VideoProfile::UHD4K60);
+        cfg.stream_audio_bitrate_bps = crate::AacBitrate::Kbps192.bps();
+
+        let mut local = LocalServer::new(port, "pub-4g-check").unwrap();
+        local.audio_fallback = true;
+        local.audio_bitrate = crate::AacBitrate::Kbps192;
+
+        session
+            .record_take_with_config(&guard.0, Some(Stream::Server(local)), None, cfg, false)
+            .unwrap();
+
+        let run_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < run_deadline {
+            if session.stream_status() == Some(StreamStatus::AudioOnly)
+                && session.status().milliseconds >= 3500
+            {
+                break;
+            }
+            if session.status().milliseconds >= 6500 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        session.stop();
+        let stop_deadline = Instant::now() + Duration::from_secs(12);
+        while !session.status().finished() || session.stream_status().is_some_and(|s| !s.finished())
+        {
+            assert!(Instant::now() < stop_deadline);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        stop_srv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv_handle.join();
+
+        assert_eq!(session.status().error(), None);
+        let take_dir = session.folder().unwrap().to_owned();
+        let master_video = take_dir.join("Video-001.mp4");
+        assert!(master_video.is_file(), "missing 4K60 HEVC master");
+        let probe = probe_stream(&master_video);
+        assert_eq!(probe["codec_name"], "hevc", "{probe}");
+        assert_eq!(probe["width"], 3840, "{probe}");
+        assert_eq!(probe["height"], 2160, "{probe}");
+
+        let Some(MasterStatus::Saved(samples)) = session.master_status() else {
+            panic!("Missing WAV master: {:?}", session.master_status());
+        };
+        let wav = fs::read(take_dir.join("Audio-001.wav")).unwrap();
+        assert_eq!(wav.len() as u64, 60 + samples * 6);
+        let pcm = &wav[60..];
+        assert!(
+            pcm[48_000 * 6..]
+                .iter()
+                .eq(pcm[..pcm.len() - 48_000 * 6].iter()),
+            "WAV master must stay bit-exact during 4G stream handover"
+        );
+
+        let receipt_bytes = fs::read(take_dir.join("Stream-check.json")).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes).unwrap();
+        assert_eq!(receipt["audio_bitrate_bps"], 192_000, "{receipt}");
+        assert_eq!(receipt["stream_video"]["preset"], "Pub / 4G", "{receipt}");
+        assert!(
+            receipt["stream_video"]["lowest_bitrate_bps"]
+                .as_u64()
+                .is_some_and(|b| b <= 2_000_000),
+            "{receipt}"
+        );
+        assert_eq!(
+            receipt["local_master"]["video_parts"],
+            serde_json::json!(["Video-001.mp4"])
+        );
+        assert_eq!(
+            receipt["local_master"]["audio_parts"],
+            serde_json::json!(["Audio-001.wav"])
+        );
+        assert_eq!(receipt["local_master"]["swap_ready"], true);
     }
 }

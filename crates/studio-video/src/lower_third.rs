@@ -5,7 +5,15 @@ use std::ffi::{CStr, CString};
 use std::ffi::{c_char, c_void};
 #[cfg(target_os = "macos")]
 use std::ptr::{self, NonNull};
+#[cfg(not(target_os = "macos"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) mod render;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -134,8 +142,16 @@ pub enum TitleState {
 }
 
 /// The native handle retains only the status word, never a camera or image.
+#[cfg(target_os = "macos")]
 pub struct TitleTally {
     native: NonNull<c_void>,
+    word: u64,
+    changed: Instant,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub struct TitleTally {
+    atomic: Arc<AtomicU64>,
     word: u64,
     changed: Instant,
 }
@@ -153,6 +169,7 @@ fn state(word: u64, age: Duration) -> TitleState {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl TitleTally {
     /// Poll from the UI. A second without a new picture marks the status stale.
     pub fn status(&mut self) -> TitleState {
@@ -166,6 +183,7 @@ impl TitleTally {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for TitleTally {
     fn drop(&mut self) {
         // SAFETY: release exactly the retain transferred by sf_lower_third.
@@ -173,8 +191,40 @@ impl Drop for TitleTally {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+impl TitleTally {
+    pub(crate) fn new_portable() -> (Self, Arc<AtomicU64>) {
+        let atomic = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                atomic: atomic.clone(),
+                word: 0,
+                changed: Instant::now(),
+            },
+            atomic,
+        )
+    }
+
+    pub(crate) fn update_portable(atomic: &AtomicU64, raw_state: u64) {
+        let prev = atomic.load(Ordering::Acquire);
+        let next = (prev & !7).wrapping_add(8) | (raw_state & 7);
+        atomic.store(next, Ordering::Release);
+    }
+
+    /// Poll from the UI. A second without a new picture marks the status stale.
+    pub fn status(&mut self) -> TitleState {
+        let word = self.atomic.load(Ordering::Acquire);
+        if word != self.word {
+            self.word = word;
+            self.changed = Instant::now();
+        }
+        state(word, self.changed.elapsed())
+    }
+}
+
 /// # Safety
 /// `session` must be a live `SFCamera` handle owned by `Session`.
+#[cfg(target_os = "macos")]
 pub(crate) unsafe fn show_on_session(
     session: NonNull<c_void>,
     title: &LowerThird,
@@ -199,6 +249,7 @@ pub(crate) unsafe fn show_on_session(
 
 /// # Safety
 /// `session` must be a live `SFCamera` handle owned by `Session`.
+#[cfg(target_os = "macos")]
 pub(crate) unsafe fn set_on_session(
     session: NonNull<c_void>,
     title: &str,
@@ -302,5 +353,5 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod generated;

@@ -1,21 +1,31 @@
 #import "Studio.h"
-#import <Accelerate/Accelerate.h>
 
 // Decode the received file, independently of the capture preview. Inspect a
-// single picture and at most three seconds of sound without playing it aloud.
+// single picture at any resolution and at most three seconds of sound without
+// playing it aloud.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 static BOOL preview(CVPixelBufferRef image, uint8_t *bgra) {
-    if (!image || CVPixelBufferGetWidth(image) != SFWidth || CVPixelBufferGetHeight(image) != SFHeight ||
-        CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA ||
-        CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly))
+    if (!image)
         return NO;
-    vImage_Buffer src = {CVPixelBufferGetBaseAddress(image), SFHeight, SFWidth,
-                         CVPixelBufferGetBytesPerRow(image)};
-    vImage_Buffer dest = {bgra, 360, 640, 640 * 4};
-    vImage_Error error = vImageScale_ARGB8888(&src, &dest, NULL, kvImageNoFlags);
-    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-    return error == kvImageNoError;
+    CVPixelBufferRef scaled = SFConvertPixelBuffer(NULL, image, SFPreviewWidth, SFPreviewHeight,
+                                                   kCVPixelFormatType_32BGRA, SFColourRec709);
+    if (!scaled)
+        return NO;
+    BOOL ok = NO;
+    if (CVPixelBufferLockBaseAddress(scaled, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        const uint8_t *src = CVPixelBufferGetBaseAddress(scaled);
+        size_t stride = CVPixelBufferGetBytesPerRow(scaled);
+        size_t rowBytes = (size_t)SFPreviewWidth * 4;
+        if (src && stride >= rowBytes) {
+            for (size_t y = 0; y < SFPreviewHeight; ++y)
+                memcpy(bgra + y * rowBytes, src + y * stride, rowBytes);
+            ok = YES;
+        }
+        CVPixelBufferUnlockBaseAddress(scaled, kCVPixelBufferLock_ReadOnly);
+    }
+    CVPixelBufferRelease(scaled);
+    return ok;
 }
 
 int64_t sf_readback(const char *path, bool audio, uint8_t *bgra) {

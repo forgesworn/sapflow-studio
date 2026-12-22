@@ -8,7 +8,7 @@ use studio_audio::{
 #[derive(Default)]
 pub(super) struct Audio {
     channels: tracks::Selection,
-    headphones: headphones::Panel,
+    pub headphones: headphones::Panel,
     inputs: Vec<Source>,
     selected: usize,
     pub session: Option<Session>,
@@ -331,6 +331,17 @@ impl Audio {
     }
     pub fn recovering(&self) -> bool {
         self.recovery.is_some()
+    }
+
+    pub(super) fn begin_graceful_shutdown(&mut self) -> bool {
+        if let Some(session) = self.session.as_mut() {
+            if session.armed() && !session.stopping() {
+                let _ = session.stop();
+            }
+            let status = session.status();
+            return !status.done || self.recovering();
+        }
+        self.recovering()
     }
 
     pub(super) fn show_alert(&mut self, ui: &mut Ui) -> bool {

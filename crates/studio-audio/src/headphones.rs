@@ -43,7 +43,13 @@ impl Endpoint {
 // Some backends (including Core Audio) supply a name but no device type.
 // Refuse ambiguous or virtual endpoints. The user must still check the
 // physical connection before enabling sound.
-fn eligible(id: &str, name: &str, kind: DeviceType, interface: InterfaceType) -> bool {
+fn eligible_for_os(
+    id: &str,
+    name: &str,
+    kind: DeviceType,
+    interface: InterfaceType,
+    linux: bool,
+) -> bool {
     let name = name.to_lowercase();
     let id = id.to_lowercase();
     if id.trim().is_empty()
@@ -70,8 +76,13 @@ fn eligible(id: &str, name: &str, kind: DeviceType, interface: InterfaceType) ->
     {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    if !(id.starts_with("hw:") || id.starts_with("plughw:")) {
+    if linux
+        && !(id.starts_with("hw:")
+            || id.starts_with("plughw:")
+            || id.starts_with("front:")
+            || (id.starts_with("pipewire:") && id.len() > "pipewire:".len())
+            || (id.starts_with("alsa_output.") && !id.contains(".monitor")))
+    {
         return false;
     }
     matches!(kind, DeviceType::Headphones | DeviceType::Headset)
@@ -79,6 +90,10 @@ fn eligible(id: &str, name: &str, kind: DeviceType, interface: InterfaceType) ->
             && ["headphone", "headset", "earphone", "earbud", "airpods"]
                 .iter()
                 .any(|word| name.contains(word)))
+}
+
+fn eligible(id: &str, name: &str, kind: DeviceType, interface: InterfaceType) -> bool {
+    eligible_for_os(id, name, kind, interface, cfg!(target_os = "linux"))
 }
 
 fn identity(device: &Device) -> Option<(DeviceId, String)> {
@@ -400,7 +415,7 @@ impl Output {
         if control.stopped() {
             return Ok(());
         }
-        let stream = match endpoint.sample {
+        let raw_stream = match endpoint.sample {
             SampleFormat::F32 => self.stream::<f32>(&device, config),
             SampleFormat::F64 => self.stream::<f64>(&device, config),
             SampleFormat::I16 => self.stream::<i16>(&device, config),
@@ -411,7 +426,8 @@ impl Output {
         .map_err(|_| OPEN)?;
         // On ALSA a configuration query reopens the PCM, which can now
         // be held exclusively by this stream. Its pinned configuration
-        // lasts until close or a stream error.
+        // lasts until close or a stream error. Retire the stream off-thread
+        // on teardown so a stalled PipeWire/ALSA close cannot wedge exit.
         let current = || {
             if cfg!(target_os = "linux") {
                 identity(&device)
@@ -421,12 +437,15 @@ impl Output {
             }
         };
         if !current() {
+            crate::input::retire_stream(raw_stream, Duration::ZERO);
             return Err(CHANGED);
         }
         if control.stopped() {
+            crate::input::retire_stream(raw_stream, Duration::ZERO);
             return Ok(());
         }
-        stream.play().map_err(|_| OPEN)?;
+        raw_stream.play().map_err(|_| OPEN)?;
+        let _stream = crate::input::ManagedStream::new(raw_stream);
         control.enable();
         while control.live(control.clock()) {
             thread::sleep(Duration::from_millis(25));
@@ -618,6 +637,47 @@ mod tests {
                 DeviceType::Headset,
                 InterfaceType::Usb
             ));
+        }
+    }
+
+    #[test]
+    fn linux_pipewire_pinned_headphones_qualify_and_bare_pipewire_is_rejected() {
+        for id in [
+            "hw:CARD=USB,DEV=0",
+            "plughw:1,0",
+            "front:CARD=PCH,DEV=0",
+            "pipewire:alsa_output.usb-Focusrite-00.analog-stereo",
+            "alsa_output.usb-Focusrite-00.analog-stereo",
+        ] {
+            assert!(
+                eligible_for_os(
+                    id,
+                    "Monitor Headphones",
+                    DeviceType::Headphones,
+                    InterfaceType::Usb,
+                    true,
+                ),
+                "{id}"
+            );
+        }
+        for bad in [
+            "pipewire",
+            "pipewire:",
+            "pulse",
+            "jack",
+            "default",
+            "alsa_output.usb-Focusrite-00.analog-stereo.monitor",
+        ] {
+            assert!(
+                !eligible_for_os(
+                    bad,
+                    "Headphones",
+                    DeviceType::Headphones,
+                    InterfaceType::Usb,
+                    true,
+                ),
+                "{bad}"
+            );
         }
     }
 

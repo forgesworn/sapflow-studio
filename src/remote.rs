@@ -16,12 +16,16 @@ pub(super) struct Remote {
 
 #[derive(Default)]
 struct Buttons {
-    last: [Option<Instant>; 4],
+    last: [Option<Instant>; midi::ACTIONS],
     allow_restore: bool,
 }
 
 impl Buttons {
-    fn accept(&mut self, mut presses: [bool; 4], now: Instant) -> [bool; 4] {
+    fn accept(
+        &mut self,
+        mut presses: [bool; midi::ACTIONS],
+        now: Instant,
+    ) -> [bool; midi::ACTIONS] {
         presses[3] &= self.allow_restore;
         for (last, pressed) in self.last.iter_mut().zip(&mut presses) {
             if last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(350)) {
@@ -48,26 +52,26 @@ impl Remote {
         can_mark: bool,
         confirm: bool,
         now: Instant,
-        poll: impl FnOnce(&mut Self) -> Option<Result<[bool; 4], &'static str>>,
-    ) -> [bool; 4] {
+        poll: impl FnOnce(&mut Self) -> Option<Result<[bool; midi::ACTIONS], &'static str>>,
+    ) -> [bool; midi::ACTIONS] {
         if !can_mark {
             self.disarm(None);
-            return [false; 4];
+            return [false; midi::ACTIONS];
         }
         let Some(result) = poll(self) else {
-            return [false; 4];
+            return [false; midi::ACTIONS];
         };
         let presses = match result {
             Ok(presses) => presses,
             Err(reason) => {
                 self.disarm(Some(reason));
-                return [false; 4];
+                return [false; midi::ACTIONS];
             }
         };
         if confirm {
             // Drain native press edges while finish confirmation is open so a
             // stray tap neither fires now nor latches until Keep recording.
-            return [false; 4];
+            return [false; midi::ACTIONS];
         }
         self.buttons.accept(presses, now)
     }
@@ -135,7 +139,9 @@ impl Remote {
                 self.notice = None;
             }
             ui.label("Channel 1 · note / CC");
-            ui.label("60 / 20 Mark    61 / 21 Set\n62 / 22 Song    63 / 23 Restore video");
+            ui.label("60 / 20 Mark    61 / 21 Set    62 / 22 Song");
+            ui.label("63 / 23 Restore    64 / 24 Phones mute");
+            ui.label("65–67 / 25–27 Cards A–C    68 / 28 Camera");
             ui.label("Set and song numbers advance separately.");
             ui.checkbox(&mut self.buttons.allow_restore, "Allow video restore");
             if self.buttons.allow_restore {
@@ -222,6 +228,21 @@ impl Camera {
                 self.remote.notice = Some("Video restore is unavailable right now.");
             }
         }
+        if presses[4] && self.audio_mix.toggle_headphone_mute().is_none() {
+            self.remote.notice = Some("Headphones are off.");
+        }
+        for (idx, cut_pressed) in presses[5..8].iter().enumerate() {
+            if *cut_pressed {
+                if self.cards.slot_prepared(idx) {
+                    self.cut_picture(Some(idx));
+                } else {
+                    self.remote.notice = Some("Prepare that card preview before cutting.");
+                }
+            }
+        }
+        if presses[8] && self.cards.on_card() {
+            self.cut_picture(None);
+        }
     }
 }
 
@@ -233,16 +254,22 @@ mod tests {
     fn each_button_debounces_separately_and_restore_is_opt_in() {
         let mut buttons = Buttons::default();
         let t = Instant::now();
-        let mark = [true, false, false, false];
+        let mut mark = [false; midi::ACTIONS];
+        mark[0] = true;
         assert_eq!(buttons.accept(mark, t), mark);
-        assert_eq!(buttons.accept([true; 4], t), [false, true, true, false]);
+        let all = [true; midi::ACTIONS];
+        let mut expected_rest = [true; midi::ACTIONS];
+        expected_rest[0] = false;
+        expected_rest[3] = false;
+        assert_eq!(buttons.accept(all, t), expected_rest);
         assert_eq!(
             buttons.accept(mark, t + Duration::from_millis(349)),
-            [false; 4]
+            [false; midi::ACTIONS]
         );
         assert_eq!(buttons.accept(mark, t + Duration::from_millis(350)), mark);
         buttons.allow_restore = true;
-        let restore = [false, false, false, true];
+        let mut restore = [false; midi::ACTIONS];
+        restore[3] = true;
         assert_eq!(buttons.accept(restore, t + Duration::from_secs(1)), restore);
     }
 
@@ -292,24 +319,30 @@ mod tests {
         let mut polled = false;
         let paused = remote.poll_step(true, true, t, |_| {
             polled = true;
-            Some(Ok([true, true, true, true]))
+            Some(Ok([true; midi::ACTIONS]))
         });
         assert!(polled);
-        assert_eq!(paused, [false; 4]);
+        assert_eq!(paused, [false; midi::ACTIONS]);
         assert_eq!(remote.chosen, Some(0));
         assert!(remote.buttons.allow_restore);
         assert_eq!(remote.notice, Some("Video restore requested."));
 
         // Returning to the take keeps the controller armed with no stale latch
         // or debounce penalty from presses drained during confirmation.
+        let mut resume_input = [false; midi::ACTIONS];
+        resume_input[0] = true;
+        resume_input[3] = true;
+        resume_input[4] = true;
+        resume_input[5] = true;
+        resume_input[8] = true;
         let resumed = remote.poll_step(true, false, t + Duration::from_millis(50), |_| {
-            Some(Ok([true, false, false, true]))
+            Some(Ok(resume_input))
         });
-        assert_eq!(resumed, [true, false, false, true]);
+        assert_eq!(resumed, resume_input);
 
         // Unarmed selection state also survives opening finish confirmation.
         let idle = remote.poll_step(true, true, t + Duration::from_millis(100), |_| None);
-        assert_eq!(idle, [false; 4]);
+        assert_eq!(idle, [false; midi::ACTIONS]);
         assert_eq!(remote.chosen, Some(0));
         assert!(remote.buttons.allow_restore);
 
@@ -317,7 +350,7 @@ mod tests {
         let lost = remote.poll_step(true, true, t + Duration::from_millis(150), |_| {
             Some(Err("MIDI inputs changed. Choose a controller again."))
         });
-        assert_eq!(lost, [false; 4]);
+        assert_eq!(lost, [false; midi::ACTIONS]);
         assert_eq!(remote.chosen, None);
         assert!(!remote.buttons.allow_restore);
         assert_eq!(
@@ -331,7 +364,7 @@ mod tests {
         let stopped = remote.poll_step(false, false, t + Duration::from_secs(1), |_| {
             panic!("should not poll once take can no longer mark")
         });
-        assert_eq!(stopped, [false; 4]);
+        assert_eq!(stopped, [false; midi::ACTIONS]);
         assert_eq!(remote.chosen, None);
         assert!(!remote.buttons.allow_restore);
         assert_eq!(remote.notice, None);
