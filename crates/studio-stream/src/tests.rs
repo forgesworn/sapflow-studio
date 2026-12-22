@@ -867,7 +867,7 @@ fn open_test_tls_broadcast(addr: SocketAddr, progress: Progress) -> Result<Broad
         None,
     )?;
     Ok(Broadcast {
-        wire,
+        wire: WireKind::Standard(wire),
         receiver: None,
         progress,
         pending: Ordered {

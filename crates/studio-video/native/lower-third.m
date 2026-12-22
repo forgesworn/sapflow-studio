@@ -11,24 +11,19 @@ enum {
     SFLowerThirdHardMaxSurfaces = 16,
     SFLowerThirdMaxTitleChars = 80,
     SFLowerThirdMaxDetailChars = 120,
-    SFLowerThirdX = 136,
-    SFLowerThirdBottomMargin = 52,
-    SFLowerThirdMinWidth = 240,
-    SFLowerThirdMaxWidth = 960,
-    SFLowerThirdMinHeight = 48,
-    SFLowerThirdMaxHeight = 160
+    SFLowerThirdBaseX = 136,
+    SFLowerThirdBaseBottomMargin = 52,
+    SFLowerThirdBaseMinWidth = 240,
+    SFLowerThirdBaseMaxWidth = 960,
+    SFLowerThirdBaseMinHeight = 48,
+    SFLowerThirdBaseMaxHeight = 160
 };
 
-_Static_assert(SFLowerThirdX >= 128, "Keep synthetic sync flash region clear");
-_Static_assert(SFLowerThirdX + SFLowerThirdMaxWidth <= SFWidth, "Lower-third fits horizontally");
-_Static_assert(SFLowerThirdBottomMargin + SFLowerThirdMaxHeight <= SFHeight,
-               "Lower-third fits vertically");
-_Static_assert((SFLowerThirdX & 1) == 0 && (SFLowerThirdBottomMargin & 1) == 0,
-               "Align lower-third placement to even chroma boundaries");
-_Static_assert((SFLowerThirdMinWidth & 1) == 0 && (SFLowerThirdMaxWidth & 1) == 0,
-               "Align lower-third widths to even chroma boundaries");
-_Static_assert((SFLowerThirdMinHeight & 1) == 0 && (SFLowerThirdMaxHeight & 1) == 0,
-               "Align lower-third heights to even chroma boundaries");
+_Static_assert(SFLowerThirdBaseX >= 128, "Keep synthetic sync flash region clear");
+_Static_assert(SFLowerThirdBaseX + SFLowerThirdBaseMaxWidth <= SFDefaultWidth,
+               "Base lower-third fits horizontally");
+_Static_assert(SFLowerThirdBaseBottomMargin + SFLowerThirdBaseMaxHeight <= SFDefaultHeight,
+               "Base lower-third fits vertically");
 
 static size_t clampEven(double value, size_t lo, size_t hi) {
     size_t rounded = value <= (double)lo ? lo : (size_t)ceil(value);
@@ -39,6 +34,11 @@ static size_t clampEven(double value, size_t lo, size_t hi) {
     if (rounded > hi)
         return hi;
     return rounded;
+}
+
+static size_t roundEven(double value) {
+    size_t v = value <= 2.0 ? 2 : (size_t)llround(value);
+    return (v + 1) & ~(size_t)1;
 }
 
 static UTF32Char firstScalar(NSString *cluster, BOOL *valid) {
@@ -193,13 +193,50 @@ void sf_title_release(void *tally) {
     (void)CFBridgingRelease(tally);
 }
 
+static inline void overlayPixelUnpremul(const uint8_t *ov, uint8_t *outA, double *outR,
+                                        double *outG, double *outB) {
+    uint8_t a = ov[3];
+    *outA = a;
+    if (!a) {
+        *outR = *outG = *outB = 0.0;
+        return;
+    }
+    if (a == 255) {
+        *outB = ov[0] / 255.0;
+        *outG = ov[1] / 255.0;
+        *outR = ov[2] / 255.0;
+        return;
+    }
+    double inv = 1.0 / (double)a;
+    *outB = MIN(1.0, (double)ov[0] * inv);
+    *outG = MIN(1.0, (double)ov[1] * inv);
+    *outR = MIN(1.0, (double)ov[2] * inv);
+}
+
+static inline void rgbToYCbCr(double r, double g, double b, BOOL bt2020, double *outY,
+                                double *outCb, double *outCr) {
+    double kr = bt2020 ? 0.2627 : 0.2126;
+    double kg = bt2020 ? 0.6780 : 0.7152;
+    double kb = bt2020 ? 0.0593 : 0.0722;
+    double y = kr * r + kg * g + kb * b;
+    *outY = y;
+    *outCb = (b - y) / (2.0 * (1.0 - kb));
+    *outCr = (r - y) / (2.0 * (1.0 - kr));
+}
+
 @implementation SFLowerThird {
     dispatch_source_t _pressureSource;
     atomic_bool _memoryPressure;
     CVPixelBufferPoolRef _pool;
+    size_t _poolWidth, _poolHeight;
+    OSType _poolFormat;
+    size_t _overlayFrameWidth, _overlayFrameHeight;
     NSDictionary *_auxAttributes;
     NSString *_title, *_detail;
     NSMutableData *_overlay, *_fadeOverlay;
+    NSMutableData *_yuvY8, *_yuvA8, *_yuvU420, *_yuvV420, *_yuvCA420;
+    NSMutableData *_yuvU422, *_yuvV422, *_yuvCA422;
+    BOOL _yuvReady, _yuvBt2020;
     CMTime _fadeStart;
     BOOL _fading;
     NSUInteger _maxSurfaces;
@@ -223,6 +260,8 @@ void sf_title_release(void *tally) {
     if (!(self = [super init]))
         return nil;
     _maxSurfaces = SFLowerThirdDefaultMaxSurfaces;
+    _overlayFrameWidth = SFDefaultWidth;
+    _overlayFrameHeight = SFDefaultHeight;
     [self updateAuxAttributes];
     if (queue) {
         _pressureSource = dispatch_source_create(
@@ -260,6 +299,16 @@ void sf_title_release(void *tally) {
     };
 }
 
+- (void)releasePool {
+    if (_pool) {
+        CVPixelBufferPoolFlush(_pool, kCVPixelBufferPoolFlushExcessBuffers);
+        CVPixelBufferPoolRelease(_pool);
+        _pool = NULL;
+    }
+    _poolWidth = _poolHeight = 0;
+    _poolFormat = 0;
+}
+
 - (void)setMaxSurfaces:(NSUInteger)maxSurfaces {
     NSUInteger clamped = maxSurfaces < 1 ? 1
                        : maxSurfaces > SFLowerThirdHardMaxSurfaces ? SFLowerThirdHardMaxSurfaces
@@ -268,11 +317,7 @@ void sf_title_release(void *tally) {
         return;
     _maxSurfaces = clamped;
     [self updateAuxAttributes];
-    if (_pool) {
-        CVPixelBufferPoolFlush(_pool, kCVPixelBufferPoolFlushExcessBuffers);
-        CVPixelBufferPoolRelease(_pool);
-        _pool = NULL;
-    }
+    [self releasePool];
 }
 
 - (void)setSimulateMemoryPressure:(BOOL)simulateMemoryPressure {
@@ -284,12 +329,11 @@ void sf_title_release(void *tally) {
 - (void)purgeSurfaces {
     _fadeOverlay = nil;
     _overlay = nil;
+    _yuvY8 = _yuvA8 = _yuvU420 = _yuvV420 = _yuvCA420 = nil;
+    _yuvU422 = _yuvV422 = _yuvCA422 = nil;
+    _yuvReady = NO;
     _overlayX = _overlayY = _overlayWidth = _overlayHeight = 0;
-    if (_pool) {
-        CVPixelBufferPoolFlush(_pool, kCVPixelBufferPoolFlushExcessBuffers);
-        CVPixelBufferPoolRelease(_pool);
-        _pool = NULL;
-    }
+    [self releasePool];
 }
 
 - (void)clear {
@@ -308,27 +352,34 @@ void sf_title_release(void *tally) {
     [self clear];
 }
 
-- (BOOL)ensurePool {
-    if (_pool)
+- (BOOL)ensurePoolForWidth:(size_t)width height:(size_t)height format:(OSType)format {
+    if (_pool && _poolWidth == width && _poolHeight == height && _poolFormat == format)
         return YES;
+    [self releasePool];
     NSDictionary *poolAttrs = @{
         (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey : @0,
         (__bridge NSString *)kCVPixelBufferPoolMaximumBufferAgeKey : @2.0
     };
     NSDictionary *pixelAttrs = @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
-        (__bridge NSString *)kCVPixelBufferWidthKey : @(SFWidth),
-        (__bridge NSString *)kCVPixelBufferHeightKey : @(SFHeight),
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
+        (NSString *)kCVPixelBufferPixelFormatTypeKey : @(format),
+        (NSString *)kCVPixelBufferWidthKey : @(width),
+        (NSString *)kCVPixelBufferHeightKey : @(height),
+        (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
     };
     CVReturn status = CVPixelBufferPoolCreate(kCFAllocatorDefault,
                                               (__bridge CFDictionaryRef)poolAttrs,
                                               (__bridge CFDictionaryRef)pixelAttrs, &_pool);
-    return status == kCVReturnSuccess && _pool != NULL;
+    if (status == kCVReturnSuccess && _pool != NULL) {
+        _poolWidth = width;
+        _poolHeight = height;
+        _poolFormat = format;
+        return YES;
+    }
+    return NO;
 }
 
-- (BOOL)renderOverlay {
-    if (!_active || !_title.length)
+- (BOOL)renderOverlayForWidth:(size_t)frameWidth height:(size_t)frameHeight {
+    if (!_active || !_title.length || frameWidth < 640 || frameHeight < 360)
         return NO;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!cs)
@@ -336,6 +387,7 @@ void sf_title_release(void *tally) {
     if (!cs)
         return NO;
 
+    const double scale = (double)frameHeight / 720.0;
     const CGFloat titleRGBA[4] = {0.969, 0.976, 0.988, 0.98};
     const CGFloat detailRGBA[4] = {0.804, 0.839, 0.894, 0.92};
     const CGFloat panelRGBA[4] = {0.071, 0.086, 0.122, 0.84};
@@ -344,12 +396,19 @@ void sf_title_release(void *tally) {
 
     CGColorRef titleColor = CGColorCreate(cs, titleRGBA);
     CGColorRef detailColor = CGColorCreate(cs, detailRGBA);
-    CTFontRef titleFont = createFont(YES, 26.0);
-    CTFontRef detailFont = _detail.length ? createFont(NO, 18.0) : NULL;
+    CTFontRef titleFont = createFont(YES, 26.0 * scale);
+    CTFontRef detailFont = _detail.length ? createFont(NO, 18.0 * scale) : NULL;
 
-    const CGFloat textLeftPad = 32.0;
-    const CGFloat textRightPad = 24.0;
-    const CGFloat maxTextWidth = (CGFloat)SFLowerThirdMaxWidth - textLeftPad - textRightPad;
+    size_t cardX = roundEven((double)SFLowerThirdBaseX * ((double)frameWidth / 1280.0));
+    size_t bottomMargin = roundEven((double)SFLowerThirdBaseBottomMargin * scale);
+    size_t minW = clampEven((double)SFLowerThirdBaseMinWidth * scale, 120, frameWidth - cardX);
+    size_t maxW = clampEven((double)SFLowerThirdBaseMaxWidth * scale, minW, frameWidth - cardX);
+    size_t minH = clampEven((double)SFLowerThirdBaseMinHeight * scale, 24, frameHeight - bottomMargin);
+    size_t maxH = clampEven((double)SFLowerThirdBaseMaxHeight * scale, minH, frameHeight - bottomMargin);
+
+    const CGFloat textLeftPad = 32.0 * scale;
+    const CGFloat textRightPad = 24.0 * scale;
+    const CGFloat maxTextWidth = (CGFloat)maxW - textLeftPad - textRightPad;
 
     CTLineRef titleLine = createFittedLine(_title, titleFont, titleColor, maxTextWidth);
     CTLineRef detailLine =
@@ -371,20 +430,19 @@ void sf_title_release(void *tally) {
             detailHeight = ceil(detailAscent + detailDescent);
         }
 
-        const CGFloat topPad = 14.0;
-        const CGFloat bottomPad = 14.0;
-        const CGFloat lineGap = 6.0;
+        const CGFloat topPad = 14.0 * scale;
+        const CGFloat bottomPad = 14.0 * scale;
+        const CGFloat lineGap = 6.0 * scale;
         double rawW = textLeftPad + ceil(MAX(titleWidth, detailWidth)) + textRightPad;
         double rawH = detailLine ? (topPad + titleHeight + lineGap + detailHeight + bottomPad)
                                  : (topPad + titleHeight + bottomPad);
 
-        size_t cardW = clampEven(rawW, SFLowerThirdMinWidth, SFLowerThirdMaxWidth);
-        size_t cardH = clampEven(rawH, SFLowerThirdMinHeight, SFLowerThirdMaxHeight);
-        size_t cardX = SFLowerThirdX;
-        size_t cardY = SFHeight - SFLowerThirdBottomMargin - cardH;
+        size_t cardW = clampEven(rawW, minW, maxW);
+        size_t cardH = clampEven(rawH, minH, maxH);
+        size_t cardY = (frameHeight - bottomMargin - cardH) & ~(size_t)1;
 
         NSMutableData *bitmap = [NSMutableData dataWithLength:cardW * cardH * 4];
-        if (bitmap) {
+        if (bitmap && cardX + cardW <= frameWidth && cardY + cardH <= frameHeight) {
             CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
             CGContextRef ctx = CGBitmapContextCreate(bitmap.mutableBytes, cardW, cardH, 8,
                                                      cardW * 4, cs, bitmapInfo);
@@ -397,22 +455,26 @@ void sf_title_release(void *tally) {
                 CGContextSetFillColorSpace(ctx, cs);
                 CGContextSetStrokeColorSpace(ctx, cs);
 
-                CGRect panelRect = CGRectMake(0.5, 0.5, (CGFloat)cardW - 1.0, (CGFloat)cardH - 1.0);
-                CGPathRef panelPath = CGPathCreateWithRoundedRect(panelRect, 8.0, 8.0, NULL);
+                CGFloat corner = 8.0 * scale;
+                CGRect panelRect = CGRectMake(0.5 * scale, 0.5 * scale,
+                                              (CGFloat)cardW - scale, (CGFloat)cardH - scale);
+                CGPathRef panelPath = CGPathCreateWithRoundedRect(panelRect, corner, corner, NULL);
                 if (panelPath) {
                     CGContextAddPath(ctx, panelPath);
                     CGContextSetFillColor(ctx, panelRGBA);
                     CGContextFillPath(ctx);
 
                     CGContextAddPath(ctx, panelPath);
-                    CGContextSetLineWidth(ctx, 1.0);
+                    CGContextSetLineWidth(ctx, MAX(1.0, scale));
                     CGContextSetStrokeColor(ctx, borderRGBA);
                     CGContextStrokePath(ctx);
                     CGPathRelease(panelPath);
                 }
 
-                CGRect accentRect = CGRectMake(14.0, 12.0, 4.0, (CGFloat)cardH - 24.0);
-                CGPathRef accentPath = CGPathCreateWithRoundedRect(accentRect, 2.0, 2.0, NULL);
+                CGRect accentRect = CGRectMake(14.0 * scale, 12.0 * scale,
+                                               4.0 * scale, (CGFloat)cardH - 24.0 * scale);
+                CGPathRef accentPath =
+                    CGPathCreateWithRoundedRect(accentRect, 2.0 * scale, 2.0 * scale, NULL);
                 if (accentPath) {
                     CGContextAddPath(ctx, accentPath);
                     CGContextSetFillColor(ctx, accentRGBA);
@@ -420,8 +482,6 @@ void sf_title_release(void *tally) {
                     CGPathRelease(accentPath);
                 }
 
-                // Default CG coordinates have origin at bottom-left (+Y up) while memory row 0
-                // is the top of the bitmap, so drawing upright lines here matches CVPixelBuffer.
                 if (detailLine) {
                     CGFloat blockHeight = titleHeight + lineGap + detailHeight;
                     CGFloat blockBottom = floor(((CGFloat)cardH - blockHeight) * 0.5);
@@ -441,6 +501,12 @@ void sf_title_release(void *tally) {
 
                 CGContextRelease(ctx);
                 _overlay = bitmap;
+                _fadeOverlay = nil;
+                _yuvY8 = _yuvA8 = _yuvU420 = _yuvV420 = _yuvCA420 = nil;
+                _yuvU422 = _yuvV422 = _yuvCA422 = nil;
+                _yuvReady = NO;
+                _overlayFrameWidth = frameWidth;
+                _overlayFrameHeight = frameHeight;
                 _overlayX = cardX;
                 _overlayY = cardY;
                 _overlayWidth = cardW;
@@ -488,59 +554,425 @@ void sf_title_release(void *tally) {
     _detail = normDetail;
     _active = YES;
     _overlay = nil;
+    _yuvY8 = _yuvA8 = _yuvU420 = _yuvV420 = _yuvCA420 = nil;
+    _yuvU422 = _yuvV422 = _yuvCA422 = nil;
+    _yuvReady = NO;
     _overlayX = _overlayY = _overlayWidth = _overlayHeight = 0;
     if (!_simulateMemoryPressure && !atomic_load(&_memoryPressure))
-        [self renderOverlay];
+        [self renderOverlayForWidth:_overlayFrameWidth ?: SFDefaultWidth
+                             height:_overlayFrameHeight ?: SFDefaultHeight];
 }
 
-// Scale all four premultiplied components together, once per output picture.
-// The temporary surface is only the title rectangle, at most 960 x 160 x 4.
-// Picture timestamps keep the fade duration fixed when frames are skipped.
-- (const void *)overlayAt:(CMTime)pts {
+- (uint32_t)fadeLevelAt:(CMTime)pts {
     if (!_fading)
-        return _overlay.bytes;
+        return 256;
     if (!CMTIME_IS_NUMERIC(_fadeStart))
         _fadeStart = pts;
     double elapsed = CMTimeGetSeconds(CMTimeSubtract(pts, _fadeStart));
     if (!isfinite(elapsed) || elapsed < 0 || elapsed >= 0.2) {
         _fading = NO;
         _fadeOverlay = nil;
-        return _overlay.bytes;
+        return 256;
     }
+    return (uint32_t)lround(elapsed * 256.0 / 0.2);
+}
+
+- (const void *)overlayAt:(CMTime)pts {
+    uint32_t level = [self fadeLevelAt:pts];
+    if (level >= 256)
+        return _overlay.bytes;
     size_t count = _overlay.length;
-    if (!_fadeOverlay)
+    if (!_fadeOverlay || _fadeOverlay.length != count)
         _fadeOverlay = [NSMutableData dataWithLength:count];
     if (_fadeOverlay.length != count)
         return NULL;
     const uint8_t *source = _overlay.bytes;
     uint8_t *dest = _fadeOverlay.mutableBytes;
-    uint32_t level = (uint32_t)lround(elapsed * 256.0 / 0.2);
     for (size_t i = 0; i < count; ++i)
         dest[i] = (uint8_t)((source[i] * level + 128) >> 8);
     return dest;
+}
+
+- (BOOL)ensureYUVOverlay:(BOOL)bt2020 {
+    if (_yuvReady && _yuvBt2020 == bt2020 && _yuvY8 && _yuvA8 && _yuvU420 && _yuvV420 &&
+        _yuvCA420 && _yuvU422 && _yuvV422 && _yuvCA422)
+        return YES;
+    if (!_overlay || !_overlayWidth || !_overlayHeight)
+        return NO;
+    size_t w = _overlayWidth;
+    size_t h = _overlayHeight;
+    size_t pixels = w * h;
+    size_t c420 = (w / 2) * (h / 2);
+    size_t c422 = (w / 2) * h;
+    _yuvY8 = [NSMutableData dataWithLength:pixels];
+    _yuvA8 = [NSMutableData dataWithLength:pixels];
+    _yuvU420 = [NSMutableData dataWithLength:c420];
+    _yuvV420 = [NSMutableData dataWithLength:c420];
+    _yuvCA420 = [NSMutableData dataWithLength:c420];
+    _yuvU422 = [NSMutableData dataWithLength:c422];
+    _yuvV422 = [NSMutableData dataWithLength:c422];
+    _yuvCA422 = [NSMutableData dataWithLength:c422];
+    if (!_yuvY8 || !_yuvA8 || !_yuvU420 || !_yuvV420 || !_yuvCA420 || !_yuvU422 || !_yuvV422 ||
+        !_yuvCA422)
+        return NO;
+
+    const uint8_t *ov = _overlay.bytes;
+    uint8_t *y8 = _yuvY8.mutableBytes;
+    uint8_t *a8 = _yuvA8.mutableBytes;
+    uint8_t *u420 = _yuvU420.mutableBytes;
+    uint8_t *v420 = _yuvV420.mutableBytes;
+    uint8_t *ca420 = _yuvCA420.mutableBytes;
+    uint8_t *u422 = _yuvU422.mutableBytes;
+    uint8_t *v422 = _yuvV422.mutableBytes;
+    uint8_t *ca422 = _yuvCA422.mutableBytes;
+
+    NSMutableData *cbFullData = [NSMutableData dataWithLength:pixels * sizeof(float)];
+    NSMutableData *crFullData = [NSMutableData dataWithLength:pixels * sizeof(float)];
+    if (!cbFullData || !crFullData)
+        return NO;
+    float *cbFull = cbFullData.mutableBytes;
+    float *crFull = crFullData.mutableBytes;
+
+    for (size_t i = 0; i < pixels; ++i) {
+        uint8_t a = 0;
+        double r = 0, g = 0, b = 0, y = 0, cb = 0, cr = 0;
+        overlayPixelUnpremul(ov + i * 4, &a, &r, &g, &b);
+        a8[i] = a;
+        if (!a) {
+            y8[i] = 16;
+            cbFull[i] = 0.0f;
+            crFull[i] = 0.0f;
+            continue;
+        }
+        rgbToYCbCr(r, g, b, bt2020, &y, &cb, &cr);
+        int32_t yi = (int32_t)llround(16.0 + 219.0 * y);
+        y8[i] = (uint8_t)(yi < 16 ? 16 : (yi > 235 ? 235 : yi));
+        cbFull[i] = (float)cb;
+        crFull[i] = (float)cr;
+    }
+
+    for (size_t oy = 0; oy < h; oy += 2) {
+        for (size_t ox = 0; ox < w; ox += 2) {
+            size_t idx[4] = {oy * w + ox, oy * w + ox + 1, (oy + 1) * w + ox,
+                             (oy + 1) * w + ox + 1};
+            uint32_t aSum = a8[idx[0]] + a8[idx[1]] + a8[idx[2]] + a8[idx[3]];
+            size_t ci = (oy / 2) * (w / 2) + (ox / 2);
+            if (!aSum) {
+                ca420[ci] = 0;
+                u420[ci] = 128;
+                v420[ci] = 128;
+            } else {
+                double cbAcc = 0.0, crAcc = 0.0;
+                for (int k = 0; k < 4; ++k) {
+                    cbAcc += (double)cbFull[idx[k]] * (double)a8[idx[k]];
+                    crAcc += (double)crFull[idx[k]] * (double)a8[idx[k]];
+                }
+                int32_t cb8 = (int32_t)llround(128.0 + 224.0 * (cbAcc / (double)aSum));
+                int32_t cr8 = (int32_t)llround(128.0 + 224.0 * (crAcc / (double)aSum));
+                ca420[ci] = (uint8_t)((aSum + 2) / 4);
+                u420[ci] = (uint8_t)(cb8 < 16 ? 16 : (cb8 > 240 ? 240 : cb8));
+                v420[ci] = (uint8_t)(cr8 < 16 ? 16 : (cr8 > 240 ? 240 : cr8));
+            }
+        }
+    }
+
+    for (size_t oy = 0; oy < h; ++oy) {
+        for (size_t ox = 0; ox < w; ox += 2) {
+            size_t i0 = oy * w + ox;
+            size_t i1 = i0 + 1;
+            uint32_t aSum = a8[i0] + a8[i1];
+            size_t ci = oy * (w / 2) + (ox / 2);
+            if (!aSum) {
+                ca422[ci] = 0;
+                u422[ci] = 128;
+                v422[ci] = 128;
+            } else {
+                double cbAcc = (double)cbFull[i0] * a8[i0] + (double)cbFull[i1] * a8[i1];
+                double crAcc = (double)crFull[i0] * a8[i0] + (double)crFull[i1] * a8[i1];
+                int32_t cb8 = (int32_t)llround(128.0 + 224.0 * (cbAcc / (double)aSum));
+                int32_t cr8 = (int32_t)llround(128.0 + 224.0 * (crAcc / (double)aSum));
+                ca422[ci] = (uint8_t)((aSum + 1) / 2);
+                u422[ci] = (uint8_t)(cb8 < 16 ? 16 : (cb8 > 240 ? 240 : cb8));
+                v422[ci] = (uint8_t)(cr8 < 16 ? 16 : (cr8 > 240 ? 240 : cr8));
+            }
+        }
+    }
+    _yuvBt2020 = bt2020;
+    _yuvReady = YES;
+    return YES;
 }
 
 - (CVPixelBufferRef)composite:(CVPixelBufferRef)pixel {
     return [self composite:pixel at:kCMTimeInvalid];
 }
 
+static BOOL copyPlane(const uint8_t *src, size_t srcStride, uint8_t *dst, size_t dstStride,
+                      size_t rowBytes, size_t height) {
+    if (!src || !dst || srcStride < rowBytes || dstStride < rowBytes)
+        return NO;
+    if (srcStride == dstStride && height > 0) {
+        memcpy(dst, src, (height - 1) * srcStride + rowBytes);
+    } else {
+        for (size_t y = 0; y < height; ++y)
+            memcpy(dst + y * dstStride, src + y * srcStride, rowBytes);
+    }
+    return YES;
+}
+
+- (BOOL)blendBGRA:(CVPixelBufferRef)pixel onto:(CVPixelBufferRef)out
+          overlay:(const uint8_t *)overlay width:(size_t)width height:(size_t)height {
+    const uint8_t *srcBase = CVPixelBufferGetBaseAddress(pixel);
+    uint8_t *dstBase = CVPixelBufferGetBaseAddress(out);
+    size_t srcStride = CVPixelBufferGetBytesPerRow(pixel);
+    size_t dstStride = CVPixelBufferGetBytesPerRow(out);
+    const size_t rowBytes = width * 4;
+    if (!copyPlane(srcBase, srcStride, dstBase, dstStride, rowBytes, height))
+        return NO;
+    vImage_Buffer top = {
+        .data = (void *)overlay,
+        .height = (vImagePixelCount)_overlayHeight,
+        .width = (vImagePixelCount)_overlayWidth,
+        .rowBytes = _overlayWidth * 4
+    };
+    vImage_Buffer bottom = {
+        .data = (void *)(srcBase + _overlayY * srcStride + _overlayX * 4),
+        .height = (vImagePixelCount)_overlayHeight,
+        .width = (vImagePixelCount)_overlayWidth,
+        .rowBytes = srcStride
+    };
+    vImage_Buffer dest = {
+        .data = dstBase + _overlayY * dstStride + _overlayX * 4,
+        .height = (vImagePixelCount)_overlayHeight,
+        .width = (vImagePixelCount)_overlayWidth,
+        .rowBytes = dstStride
+    };
+    return vImagePremultipliedAlphaBlend_BGRA8888(&top, &bottom, &dest, kvImageNoFlags) ==
+           kvImageNoError;
+}
+
+- (BOOL)blendNV12:(CVPixelBufferRef)pixel onto:(CVPixelBufferRef)out
+        fadeLevel:(uint32_t)fadeLevel width:(size_t)width height:(size_t)height {
+    const uint8_t *srcY = CVPixelBufferGetBaseAddressOfPlane(pixel, 0);
+    const uint8_t *srcUV = CVPixelBufferGetBaseAddressOfPlane(pixel, 1);
+    uint8_t *dstY = CVPixelBufferGetBaseAddressOfPlane(out, 0);
+    uint8_t *dstUV = CVPixelBufferGetBaseAddressOfPlane(out, 1);
+    size_t srcYStride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0);
+    size_t dstYStride = CVPixelBufferGetBytesPerRowOfPlane(out, 0);
+    size_t srcUVStride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 1);
+    size_t dstUVStride = CVPixelBufferGetBytesPerRowOfPlane(out, 1);
+    if (!copyPlane(srcY, srcYStride, dstY, dstYStride, width, height) ||
+        !copyPlane(srcUV, srcUVStride, dstUV, dstUVStride, width, height / 2))
+        return NO;
+
+    const uint8_t *ovY = _yuvY8.bytes;
+    const uint8_t *ovA = _yuvA8.bytes;
+    const uint8_t *ovU = _yuvU420.bytes;
+    const uint8_t *ovV = _yuvV420.bytes;
+    const uint8_t *ovCA = _yuvCA420.bytes;
+    const size_t w = _overlayWidth;
+    const size_t h = _overlayHeight;
+
+    for (size_t oy = 0; oy < h; ++oy) {
+        uint8_t *dstRow = dstY + (_overlayY + oy) * dstYStride + _overlayX;
+        const uint8_t *ySrc = ovY + oy * w;
+        const uint8_t *aSrc = ovA + oy * w;
+        for (size_t ox = 0; ox < w; ++ox) {
+            uint32_t a = aSrc[ox];
+            if (!a)
+                continue;
+            if (fadeLevel < 256)
+                a = (a * fadeLevel + 128) >> 8;
+            if (a >= 255)
+                dstRow[ox] = ySrc[ox];
+            else if (a)
+                dstRow[ox] = (uint8_t)(((255 - a) * (uint32_t)dstRow[ox] + a * (uint32_t)ySrc[ox] + 127) / 255);
+        }
+    }
+
+    size_t cw = w / 2;
+    size_t ch = h / 2;
+    size_t uvBaseY = _overlayY / 2;
+    for (size_t cy = 0; cy < ch; ++cy) {
+        uint8_t *uvRow = dstUV + (uvBaseY + cy) * dstUVStride + _overlayX;
+        const uint8_t *uSrc = ovU + cy * cw;
+        const uint8_t *vSrc = ovV + cy * cw;
+        const uint8_t *aSrc = ovCA + cy * cw;
+        for (size_t cx = 0; cx < cw; ++cx) {
+            uint32_t a = aSrc[cx];
+            if (!a)
+                continue;
+            if (fadeLevel < 256)
+                a = (a * fadeLevel + 128) >> 8;
+            if (a >= 255) {
+                uvRow[cx * 2] = uSrc[cx];
+                uvRow[cx * 2 + 1] = vSrc[cx];
+            } else if (a) {
+                uvRow[cx * 2] = (uint8_t)(((255 - a) * (uint32_t)uvRow[cx * 2] + a * (uint32_t)uSrc[cx] + 127) / 255);
+                uvRow[cx * 2 + 1] = (uint8_t)(((255 - a) * (uint32_t)uvRow[cx * 2 + 1] + a * (uint32_t)vSrc[cx] + 127) / 255);
+            }
+        }
+    }
+    return YES;
+}
+
+- (BOOL)blendP010:(CVPixelBufferRef)pixel onto:(CVPixelBufferRef)out
+        fadeLevel:(uint32_t)fadeLevel width:(size_t)width height:(size_t)height {
+    const uint8_t *srcY = CVPixelBufferGetBaseAddressOfPlane(pixel, 0);
+    const uint8_t *srcUV = CVPixelBufferGetBaseAddressOfPlane(pixel, 1);
+    uint8_t *dstY = CVPixelBufferGetBaseAddressOfPlane(out, 0);
+    uint8_t *dstUV = CVPixelBufferGetBaseAddressOfPlane(out, 1);
+    size_t srcYStride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0);
+    size_t dstYStride = CVPixelBufferGetBytesPerRowOfPlane(out, 0);
+    size_t srcUVStride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 1);
+    size_t dstUVStride = CVPixelBufferGetBytesPerRowOfPlane(out, 1);
+    if (!copyPlane(srcY, srcYStride, dstY, dstYStride, width * 2, height) ||
+        !copyPlane(srcUV, srcUVStride, dstUV, dstUVStride, width * 2, height / 2))
+        return NO;
+
+    const uint8_t *ovY = _yuvY8.bytes;
+    const uint8_t *ovA = _yuvA8.bytes;
+    const uint8_t *ovU = _yuvU420.bytes;
+    const uint8_t *ovV = _yuvV420.bytes;
+    const uint8_t *ovCA = _yuvCA420.bytes;
+    const size_t w = _overlayWidth;
+    const size_t h = _overlayHeight;
+
+    for (size_t oy = 0; oy < h; ++oy) {
+        uint16_t *dstRow = (uint16_t *)(dstY + (_overlayY + oy) * dstYStride) + _overlayX;
+        const uint8_t *ySrc = ovY + oy * w;
+        const uint8_t *aSrc = ovA + oy * w;
+        for (size_t ox = 0; ox < w; ++ox) {
+            uint32_t a = aSrc[ox];
+            if (!a)
+                continue;
+            if (fadeLevel < 256)
+                a = (a * fadeLevel + 128) >> 8;
+            if (!a)
+                continue;
+            uint32_t fg10 = (uint32_t)ySrc[ox] << 2;
+            uint32_t blended10 = (a >= 255)
+                                     ? fg10
+                                     : (((255 - a) * (uint32_t)(dstRow[ox] >> 6) + a * fg10 + 127) / 255);
+            dstRow[ox] = (uint16_t)(blended10 << 6);
+        }
+    }
+
+    size_t cw = w / 2;
+    size_t ch = h / 2;
+    size_t uvBaseY = _overlayY / 2;
+    for (size_t cy = 0; cy < ch; ++cy) {
+        uint16_t *uvRow = (uint16_t *)(dstUV + (uvBaseY + cy) * dstUVStride) + _overlayX;
+        const uint8_t *uSrc = ovU + cy * cw;
+        const uint8_t *vSrc = ovV + cy * cw;
+        const uint8_t *aSrc = ovCA + cy * cw;
+        for (size_t cx = 0; cx < cw; ++cx) {
+            uint32_t a = aSrc[cx];
+            if (!a)
+                continue;
+            if (fadeLevel < 256)
+                a = (a * fadeLevel + 128) >> 8;
+            if (!a)
+                continue;
+            uint32_t u10 = (uint32_t)uSrc[cx] << 2;
+            uint32_t v10 = (uint32_t)vSrc[cx] << 2;
+            uint32_t du = uvRow[cx * 2] >> 6;
+            uint32_t dv = uvRow[cx * 2 + 1] >> 6;
+            uvRow[cx * 2] = (uint16_t)((a >= 255 ? u10 : (((255 - a) * du + a * u10 + 127) / 255)) << 6);
+            uvRow[cx * 2 + 1] = (uint16_t)((a >= 255 ? v10 : (((255 - a) * dv + a * v10 + 127) / 255)) << 6);
+        }
+    }
+    return YES;
+}
+
+- (BOOL)blend422:(CVPixelBufferRef)pixel onto:(CVPixelBufferRef)out
+       fadeLevel:(uint32_t)fadeLevel width:(size_t)width height:(size_t)height
+            uyvy:(BOOL)uyvy {
+    const uint8_t *src = CVPixelBufferGetBaseAddress(pixel);
+    uint8_t *dst = CVPixelBufferGetBaseAddress(out);
+    size_t srcStride = CVPixelBufferGetBytesPerRow(pixel);
+    size_t dstStride = CVPixelBufferGetBytesPerRow(out);
+    if (!copyPlane(src, srcStride, dst, dstStride, width * 2, height))
+        return NO;
+
+    const uint8_t *ovY = _yuvY8.bytes;
+    const uint8_t *ovA = _yuvA8.bytes;
+    const uint8_t *ovU = _yuvU422.bytes;
+    const uint8_t *ovV = _yuvV422.bytes;
+    const uint8_t *ovCA = _yuvCA422.bytes;
+    const size_t w = _overlayWidth;
+    const size_t h = _overlayHeight;
+    const size_t cw = w / 2;
+
+    for (size_t oy = 0; oy < h; ++oy) {
+        uint8_t *row = dst + (_overlayY + oy) * dstStride + _overlayX * 2;
+        const uint8_t *ySrc = ovY + oy * w;
+        const uint8_t *aSrc = ovA + oy * w;
+        const uint8_t *uSrc = ovU + oy * cw;
+        const uint8_t *vSrc = ovV + oy * cw;
+        const uint8_t *caSrc = ovCA + oy * cw;
+        for (size_t cx = 0; cx < cw; ++cx) {
+            uint32_t ca = caSrc[cx];
+            if (!ca)
+                continue;
+            uint32_t a0 = aSrc[cx * 2];
+            uint32_t a1 = aSrc[cx * 2 + 1];
+            if (fadeLevel < 256) {
+                a0 = (a0 * fadeLevel + 128) >> 8;
+                a1 = (a1 * fadeLevel + 128) >> 8;
+                ca = (ca * fadeLevel + 128) >> 8;
+            }
+            uint8_t *cell = row + cx * 4;
+            uint8_t *y0Ptr = uyvy ? &cell[1] : &cell[0];
+            uint8_t *uPtr = uyvy ? &cell[0] : &cell[1];
+            uint8_t *y1Ptr = uyvy ? &cell[3] : &cell[2];
+            uint8_t *vPtr = uyvy ? &cell[2] : &cell[3];
+            if (a0)
+                *y0Ptr = (uint8_t)(a0 >= 255 ? ySrc[cx * 2] : (((255 - a0) * (uint32_t)(*y0Ptr) + a0 * (uint32_t)ySrc[cx * 2] + 127) / 255));
+            if (a1)
+                *y1Ptr = (uint8_t)(a1 >= 255 ? ySrc[cx * 2 + 1] : (((255 - a1) * (uint32_t)(*y1Ptr) + a1 * (uint32_t)ySrc[cx * 2 + 1] + 127) / 255));
+            if (ca) {
+                *uPtr = (uint8_t)(ca >= 255 ? uSrc[cx] : (((255 - ca) * (uint32_t)(*uPtr) + ca * (uint32_t)uSrc[cx] + 127) / 255));
+                *vPtr = (uint8_t)(ca >= 255 ? vSrc[cx] : (((255 - ca) * (uint32_t)(*vPtr) + ca * (uint32_t)vSrc[cx] + 127) / 255));
+            }
+        }
+    }
+    return YES;
+}
+
 - (CVPixelBufferRef)composite:(CVPixelBufferRef)pixel at:(CMTime)pts {
     if (!pixel || !_active || _simulateMemoryPressure || atomic_load(&_memoryPressure))
         return NULL;
-    if (CVPixelBufferIsPlanar(pixel) || CVPixelBufferGetWidth(pixel) != SFWidth ||
-        CVPixelBufferGetHeight(pixel) != SFHeight ||
-        CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
+    size_t width = CVPixelBufferGetWidth(pixel);
+    size_t height = CVPixelBufferGetHeight(pixel);
+    OSType format = CVPixelBufferGetPixelFormatType(pixel);
+    if (width < 640 || width > 7680 || height < 360 || height > 4320 || (width & 1) || (height & 1))
         return NULL;
-    if (!_overlay && ![self renderOverlay])
+    if (!SFIsSupportedCVPixelFormat(format))
         return NULL;
-    if (!_overlayWidth || !_overlayHeight || _overlayX + _overlayWidth > SFWidth ||
-        _overlayY + _overlayHeight > SFHeight)
+    if (!_overlay || _overlayFrameWidth != width || _overlayFrameHeight != height) {
+        if (![self renderOverlayForWidth:width height:height])
+            return NULL;
+    }
+    if (!_overlayWidth || !_overlayHeight || _overlayX + _overlayWidth > width ||
+        _overlayY + _overlayHeight > height)
         return NULL;
-    if (!_pool && ![self ensurePool])
+    if (![self ensurePoolForWidth:width height:height format:format])
         return NULL;
-    const void *overlay = [self overlayAt:pts];
-    if (!overlay)
-        return NULL;
+
+    uint32_t colour = SFDetectColourSpace(pixel);
+    BOOL bt2020 = (colour != SFColourRec709);
+    BOOL isBgra = (format == kCVPixelFormatType_32BGRA && !CVPixelBufferIsPlanar(pixel));
+    const void *overlay = NULL;
+    uint32_t fadeLevel = 256;
+    if (isBgra) {
+        overlay = [self overlayAt:pts];
+        if (!overlay)
+            return NULL;
+    } else {
+        if (![self ensureYUVOverlay:bt2020])
+            return NULL;
+        fadeLevel = [self fadeLevelAt:pts];
+    }
 
     CVPixelBufferRef out = NULL;
     CVReturn status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
@@ -548,41 +980,23 @@ void sf_title_release(void *tally) {
     if (status != kCVReturnSuccess || !out)
         return NULL;
 
+    CVBufferPropagateAttachments(pixel, out);
+
     BOOL ok = NO;
     if (!CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) {
         if (!CVPixelBufferLockBaseAddress(out, 0)) {
-            const uint8_t *srcBase = CVPixelBufferGetBaseAddress(pixel);
-            uint8_t *dstBase = CVPixelBufferGetBaseAddress(out);
-            size_t srcStride = CVPixelBufferGetBytesPerRow(pixel);
-            size_t dstStride = CVPixelBufferGetBytesPerRow(out);
-            const size_t rowBytes = (size_t)SFWidth * 4;
-            if (srcBase && dstBase && srcStride >= rowBytes && dstStride >= rowBytes) {
-                if (srcStride == dstStride) {
-                    memcpy(dstBase, srcBase, (size_t)(SFHeight - 1) * srcStride + rowBytes);
-                } else {
-                    for (size_t y = 0; y < SFHeight; ++y)
-                        memcpy(dstBase + y * dstStride, srcBase + y * srcStride, rowBytes);
-                }
-                vImage_Buffer top = {
-                    .data = (void *)overlay,
-                    .height = (vImagePixelCount)_overlayHeight,
-                    .width = (vImagePixelCount)_overlayWidth,
-                    .rowBytes = _overlayWidth * 4
-                };
-                vImage_Buffer bottom = {
-                    .data = (void *)(srcBase + _overlayY * srcStride + _overlayX * 4),
-                    .height = (vImagePixelCount)_overlayHeight,
-                    .width = (vImagePixelCount)_overlayWidth,
-                    .rowBytes = srcStride
-                };
-                vImage_Buffer dest = {
-                    .data = dstBase + _overlayY * dstStride + _overlayX * 4,
-                    .height = (vImagePixelCount)_overlayHeight,
-                    .width = (vImagePixelCount)_overlayWidth,
-                    .rowBytes = dstStride
-                };
-                ok = (vImagePremultipliedAlphaBlend_BGRA8888(&top, &bottom, &dest, kvImageNoFlags) ==
-                      kvImageNoError);
+            if (isBgra) {
+                ok = [self blendBGRA:pixel onto:out overlay:overlay width:width height:height];
+            } else if (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                       format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                ok = [self blendNV12:pixel onto:out fadeLevel:fadeLevel width:width height:height];
+            } else if (format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                       format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+                ok = [self blendP010:pixel onto:out fadeLevel:fadeLevel width:width height:height];
+            } else if (format == kCVPixelFormatType_422YpCbCr8_yuvs ||
+                       format == kCVPixelFormatType_422YpCbCr8) {
+                ok = [self blend422:pixel onto:out fadeLevel:fadeLevel width:width height:height
+                               uyvy:(format == kCVPixelFormatType_422YpCbCr8)];
             }
             CVPixelBufferUnlockBaseAddress(out, 0);
         }
@@ -599,8 +1013,10 @@ void sf_title_release(void *tally) {
 static NSMutableData *snapshotPixels(CVPixelBufferRef pixel) {
     if (!pixel || CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly))
         return nil;
-    const size_t rowBytes = (size_t)SFWidth * 4;
-    NSMutableData *copy = [NSMutableData dataWithLength:rowBytes * SFHeight];
+    size_t w = CVPixelBufferGetWidth(pixel);
+    size_t h = CVPixelBufferGetHeight(pixel);
+    const size_t rowBytes = w * 4;
+    NSMutableData *copy = [NSMutableData dataWithLength:rowBytes * h];
     const uint8_t *base = CVPixelBufferGetBaseAddress(pixel);
     size_t stride = CVPixelBufferGetBytesPerRow(pixel);
     if (!copy || !base || stride < rowBytes) {
@@ -608,23 +1024,27 @@ static NSMutableData *snapshotPixels(CVPixelBufferRef pixel) {
         return nil;
     }
     uint8_t *dst = copy.mutableBytes;
-    for (size_t y = 0; y < SFHeight; ++y)
+    for (size_t y = 0; y < h; ++y)
         memcpy(dst + y * rowBytes, base + y * stride, rowBytes);
     CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
     return copy;
 }
 
 static BOOL pixelsEqualData(CVPixelBufferRef pixel, NSData *expected) {
-    if (!pixel || !expected || expected.length != (size_t)SFWidth * SFHeight * 4)
+    if (!pixel || !expected)
+        return NO;
+    size_t w = CVPixelBufferGetWidth(pixel);
+    size_t h = CVPixelBufferGetHeight(pixel);
+    if (expected.length != w * h * 4)
         return NO;
     if (CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly))
         return NO;
-    const size_t rowBytes = (size_t)SFWidth * 4;
+    const size_t rowBytes = w * 4;
     const uint8_t *base = CVPixelBufferGetBaseAddress(pixel);
     const uint8_t *ref = expected.bytes;
     size_t stride = CVPixelBufferGetBytesPerRow(pixel);
     BOOL match = base != NULL && stride >= rowBytes;
-    for (size_t y = 0; match && y < SFHeight; ++y) {
+    for (size_t y = 0; match && y < h; ++y) {
         if (memcmp(base + y * stride, ref + y * rowBytes, rowBytes) != 0)
             match = NO;
     }
@@ -636,7 +1056,9 @@ static BOOL checkCompositedRegion(CVPixelBufferRef output, NSData *baseline, siz
                                   size_t ow, size_t oh) {
     if (!output || !baseline || CVPixelBufferLockBaseAddress(output, kCVPixelBufferLock_ReadOnly))
         return NO;
-    const size_t rowBytes = (size_t)SFWidth * 4;
+    size_t w = CVPixelBufferGetWidth(output);
+    size_t h = CVPixelBufferGetHeight(output);
+    const size_t rowBytes = w * 4;
     const uint8_t *base = CVPixelBufferGetBaseAddress(output);
     const uint8_t *ref = baseline.bytes;
     size_t stride = CVPixelBufferGetBytesPerRow(output);
@@ -647,7 +1069,7 @@ static BOOL checkCompositedRegion(CVPixelBufferRef output, NSData *baseline, siz
     BOOL outsideClean = YES;
     size_t changedInside = 0;
     size_t brightTextPixels = 0;
-    for (size_t y = 0; y < SFHeight && outsideClean; ++y) {
+    for (size_t y = 0; y < h && outsideClean; ++y) {
         const uint8_t *outRow = base + y * stride;
         const uint8_t *refRow = ref + y * rowBytes;
         if (y < oy || y >= oy + oh) {
@@ -660,9 +1082,8 @@ static BOOL checkCompositedRegion(CVPixelBufferRef output, NSData *baseline, siz
             break;
         }
         size_t rightStart = ox + ow;
-        if (rightStart < SFWidth &&
-            memcmp(outRow + rightStart * 4, refRow + rightStart * 4, (SFWidth - rightStart) * 4) !=
-                0) {
+        if (rightStart < w &&
+            memcmp(outRow + rightStart * 4, refRow + rightStart * 4, (w - rightStart) * 4) != 0) {
             outsideClean = NO;
             break;
         }
@@ -679,8 +1100,6 @@ static BOOL checkCompositedRegion(CVPixelBufferRef output, NSData *baseline, siz
     return outsideClean && changedInside > (ow * oh / 2) && brightTextPixels > 20;
 }
 
-// Deliberately skip frames and use a non-zero time origin. Check the entire
-// premultiplied blend at halfway, including text, accents and antialiased edges.
 static BOOL checkFade(SFLowerThird *lt, CVPixelBufferRef input, NSData *baseline) {
     [lt setTitle:@"Encore" detail:@"Final song"];
     CVPixelBufferRef cut = [lt composite:input];
@@ -751,9 +1170,10 @@ int sf_lower_third_selftest(void) {
         }
 
         [lt setTitle:@"Nocturne in E-flat" detail:@"Chopin, Op. 9 No. 2"];
-        if (!lt.active || lt.overlayX < 128 || lt.overlayX + lt.overlayWidth > SFWidth ||
-            lt.overlayY + lt.overlayHeight > SFHeight || lt.overlayWidth < SFLowerThirdMinWidth ||
-            lt.overlayHeight < SFLowerThirdMinHeight) {
+        if (!lt.active || lt.overlayX < 128 || lt.overlayX + lt.overlayWidth > SFDefaultWidth ||
+            lt.overlayY + lt.overlayHeight > SFDefaultHeight ||
+            lt.overlayWidth < SFLowerThirdBaseMinWidth ||
+            lt.overlayHeight < SFLowerThirdBaseMinHeight) {
             [lt invalidate];
             CVPixelBufferRelease(input);
             return 4;
@@ -816,8 +1236,8 @@ int sf_lower_third_selftest(void) {
             @"played live in concert hall with extra text for truncation\x07\n";
         [lt setTitle:longUnicode detail:@"\tFrom the New World\x1b\r\n"];
         CVPixelBufferRef outUnicode = [lt composite:input];
-        if (!lt.active || !outUnicode || lt.overlayX + lt.overlayWidth > SFWidth ||
-            lt.overlayY + lt.overlayHeight > SFHeight) {
+        if (!lt.active || !outUnicode || lt.overlayX + lt.overlayWidth > SFDefaultWidth ||
+            lt.overlayY + lt.overlayHeight > SFDefaultHeight) {
             if (outUnicode)
                 CVPixelBufferRelease(outUnicode);
             [lt invalidate];
@@ -888,5 +1308,80 @@ int sf_lower_third_selftest(void) {
         }
         CVPixelBufferRelease(input);
         return inputIntact ? 0 : 17;
+    }
+}
+
+int sf_lower_third_multires_selftest(void) {
+    @autoreleasepool {
+        const SFVideoProfile cases[] = {
+            {1280, 720, 30, 1, SFPixelNV12, SFColourRec709},
+            {1920, 1080, 60, 1, SFPixelNV12, SFColourRec709},
+            {3840, 2160, 60, 1, SFPixelNV12, SFColourRec709},
+            {3840, 2160, 60, 1, SFPixelP010, SFColourRec2020HLG},
+            {1920, 1080, 30, 1, SFPixelYUYV, SFColourRec709},
+            {1920, 1080, 30, 1, SFPixelUYVY, SFColourRec709},
+        };
+        SFLowerThird *lt = [[SFLowerThird alloc] initWithQueue:nil];
+        [lt setTitle:@"Headline Act" detail:@"Live in 4K"];
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            SFVideoProfile profile = cases[i];
+            CVPixelBufferRef input = SFPatternForProfile(0, profile);
+            if (!input)
+                return (int)(10 + i);
+            CVPixelBufferRef out = [lt composite:input];
+            if (!out) {
+                CVPixelBufferRelease(input);
+                return (int)(20 + i);
+            }
+            if (CVPixelBufferGetWidth(out) != profile.width ||
+                CVPixelBufferGetHeight(out) != profile.height ||
+                CVPixelBufferGetPixelFormatType(out) != CVPixelBufferGetPixelFormatType(input)) {
+                CVPixelBufferRelease(out);
+                CVPixelBufferRelease(input);
+                return (int)(30 + i);
+            }
+            if (profile.colourSpace != SFColourRec709 &&
+                SFDetectColourSpace(out) != profile.colourSpace) {
+                CVPixelBufferRelease(out);
+                CVPixelBufferRelease(input);
+                return (int)(40 + i);
+            }
+            // Verify top row is untouched while centre of overlay box changed.
+            CVPixelBufferRef inBgra = SFConvertPixelBuffer(NULL, input, profile.width, profile.height,
+                                                           kCVPixelFormatType_32BGRA, SFColourRec709);
+            CVPixelBufferRef outBgra = SFConvertPixelBuffer(NULL, out, profile.width, profile.height,
+                                                            kCVPixelFormatType_32BGRA, SFColourRec709);
+            CVPixelBufferRelease(out);
+            CVPixelBufferRelease(input);
+            if (!inBgra || !outBgra) {
+                if (inBgra) CVPixelBufferRelease(inBgra);
+                if (outBgra) CVPixelBufferRelease(outBgra);
+                return (int)(50 + i);
+            }
+            BOOL ok = NO;
+            if (!CVPixelBufferLockBaseAddress(inBgra, kCVPixelBufferLock_ReadOnly)) {
+                if (!CVPixelBufferLockBaseAddress(outBgra, kCVPixelBufferLock_ReadOnly)) {
+                    const uint8_t *inBase = CVPixelBufferGetBaseAddress(inBgra);
+                    const uint8_t *outBase = CVPixelBufferGetBaseAddress(outBgra);
+                    size_t inStride = CVPixelBufferGetBytesPerRow(inBgra);
+                    size_t outStride = CVPixelBufferGetBytesPerRow(outBgra);
+                    BOOL topSame = memcmp(inBase, outBase, profile.width * 4) == 0;
+                    size_t cy = lt.overlayY + lt.overlayHeight / 2;
+                    size_t cx = lt.overlayX + lt.overlayWidth / 2;
+                    const uint8_t *pi = inBase + cy * inStride + cx * 4;
+                    const uint8_t *po = outBase + cy * outStride + cx * 4;
+                    BOOL midChanged = memcmp(pi, po, 3) != 0;
+                    ok = topSame && midChanged;
+                    CVPixelBufferUnlockBaseAddress(outBgra, kCVPixelBufferLock_ReadOnly);
+                }
+                CVPixelBufferUnlockBaseAddress(inBgra, kCVPixelBufferLock_ReadOnly);
+            }
+            CVPixelBufferRelease(inBgra);
+            CVPixelBufferRelease(outBgra);
+            if (!ok)
+                return (int)(60 + i);
+        }
+        [lt invalidate];
+        return 0;
     }
 }

@@ -16,27 +16,31 @@ use std::{
 };
 
 pub(crate) const FILE_NAME: &str = "Clock-check.jsonl";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const CHANNELS: u16 = 2;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const MAX_OPENING_PAD_FRAMES: i64 = 12_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const INVALID_PTS: i64 = i64::MIN;
 pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 64;
 const DEFAULT_FINALISE_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) enum SinkFault {
     StallBeforeDrain(mpsc::Receiver<()>),
     StallBeforeFinish(mpsc::Receiver<()>),
     FailAfterRecords(usize),
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) struct SinkConfig {
     pub capacity: usize,
     pub fault: Option<SinkFault>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 impl Default for SinkConfig {
     fn default() -> Self {
         Self {
@@ -48,7 +52,7 @@ impl Default for SinkConfig {
 
 #[derive(Default)]
 struct WriterHooks {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fault: Option<SinkFault>,
 }
 
@@ -231,13 +235,20 @@ struct SinkSender {
 }
 
 impl SinkSender {
-    fn open(dir: &Path, capacity: usize, hooks: WriterHooks) -> (Self, Arc<SinkShared>) {
+    fn open(
+        dir: &Path,
+        capacity: usize,
+        sample_rate: u32,
+        channels: u16,
+        scope: &str,
+        hooks: WriterHooks,
+    ) -> (Self, Arc<SinkShared>) {
         let bound = capacity.max(1);
         let path = dir.join(FILE_NAME);
         let Ok(mut file) = crate::create_file(&path) else {
             return Self::failed();
         };
-        let header = format_header(bound);
+        let header = format_header(bound, sample_rate, channels, scope);
         if file.write_all(header.as_bytes()).is_err() || file.sync_all().is_err() {
             return Self::failed();
         }
@@ -299,7 +310,7 @@ fn writer_loop(
     shared: Arc<SinkShared>,
     hooks: WriterHooks,
 ) {
-    #[cfg(not(test))]
+    #[cfg(not(all(test, target_os = "macos")))]
     let _ = hooks;
 
     let mut guard = FinishGuard {
@@ -307,23 +318,23 @@ fn writer_loop(
         completed: false,
     };
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     if let Some(SinkFault::StallBeforeDrain(gate)) = &hooks.fault {
         let _ = gate.recv();
     }
 
     let mut events_logged: u64 = 0;
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     let mut records_attempted: usize = 0;
 
     for event in rx {
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         if let Some(SinkFault::FailAfterRecords(limit)) = &hooks.fault
             && records_attempted >= *limit
         {
             return;
         }
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         {
             records_attempted += 1;
         }
@@ -334,12 +345,12 @@ fn writer_loop(
         events_logged = events_logged.saturating_add(1);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     if let Some(SinkFault::StallBeforeFinish(gate)) = &hooks.fault {
         let _ = gate.recv();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     if let Some(SinkFault::FailAfterRecords(limit)) = &hooks.fault
         && records_attempted >= *limit
     {
@@ -357,9 +368,9 @@ fn writer_loop(
     guard.completed = true;
 }
 
-fn format_header(queue_capacity: usize) -> String {
+fn format_header(queue_capacity: usize, sample_rate: u32, channels: u16, scope: &str) -> String {
     format!(
-        "{{\"version\":1,\"kind\":\"header\",\"scope\":\"mac-master-pcm-clock\",\"sample_rate\":{SAMPLE_RATE},\"channels\":{CHANNELS},\"max_opening_pad_frames\":{MAX_OPENING_PAD_FRAMES},\"queue_capacity\":{queue_capacity}}}\n"
+        "{{\"version\":1,\"kind\":\"header\",\"scope\":\"{scope}\",\"sample_rate\":{sample_rate},\"channels\":{channels},\"max_opening_pad_frames\":{MAX_OPENING_PAD_FRAMES},\"queue_capacity\":{queue_capacity}}}\n"
     )
 }
 
@@ -491,6 +502,7 @@ impl ClockObserver {
     }
 
     /// Only wait on a failed capture if the clock worker was asked to close.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn wait_if_closing(&self) {
         if self.is_closing() {
             self.wait_all();
@@ -510,7 +522,7 @@ impl ClockObserver {
         self.check(0)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn await_backup_for_test(&self) {
         assert!(self.sinks[1].wait_until(Instant::now() + Duration::from_secs(2)));
     }
@@ -550,23 +562,46 @@ pub(crate) struct ClockTracker {
 }
 
 impl ClockTracker {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn start(dir: &Path, backup: Option<&Path>) -> (ClockObserver, Self) {
+        Self::start_with_format(dir, backup, SAMPLE_RATE, CHANNELS, "mac-master-pcm-clock")
+    }
+
+    pub fn start_with_format(
+        dir: &Path,
+        backup: Option<&Path>,
+        sample_rate: u32,
+        channels: u16,
+        scope: &str,
+    ) -> (ClockObserver, Self) {
         let mut senders = Vec::with_capacity(if backup.is_some() { 2 } else { 1 });
         let mut shared = Vec::with_capacity(senders.capacity());
-        let (primary_tx, primary_shared) =
-            SinkSender::open(dir, DEFAULT_QUEUE_CAPACITY, WriterHooks::default());
+        let (primary_tx, primary_shared) = SinkSender::open(
+            dir,
+            DEFAULT_QUEUE_CAPACITY,
+            sample_rate,
+            channels,
+            scope,
+            WriterHooks::default(),
+        );
         senders.push(primary_tx);
         shared.push(primary_shared);
         if let Some(backup_dir) = backup {
-            let (backup_tx, backup_shared) =
-                SinkSender::open(backup_dir, DEFAULT_QUEUE_CAPACITY, WriterHooks::default());
+            let (backup_tx, backup_shared) = SinkSender::open(
+                backup_dir,
+                DEFAULT_QUEUE_CAPACITY,
+                sample_rate,
+                channels,
+                scope,
+                WriterHooks::default(),
+            );
             senders.push(backup_tx);
             shared.push(backup_shared);
         }
         Self::from_parts(senders, shared, DEFAULT_FINALISE_TIMEOUT)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn start_with_config(
         dir: &Path,
         backup: Option<&Path>,
@@ -579,6 +614,9 @@ impl ClockTracker {
         let (primary_tx, primary_shared) = SinkSender::open(
             dir,
             primary_cfg.capacity,
+            SAMPLE_RATE,
+            CHANNELS,
+            "mac-master-pcm-clock",
             WriterHooks {
                 fault: primary_cfg.fault,
             },
@@ -589,6 +627,9 @@ impl ClockTracker {
             let (backup_tx, backup_shared) = SinkSender::open(
                 backup_dir,
                 backup_cfg.capacity,
+                SAMPLE_RATE,
+                CHANNELS,
+                "mac-master-pcm-clock",
                 WriterHooks {
                     fault: backup_cfg.fault,
                 },
@@ -641,6 +682,7 @@ impl ClockTracker {
         (observer, tracker)
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn opening_pad(&self, pts: i64) -> usize {
         if self.buffers == 0 && (1..=MAX_OPENING_PAD_FRAMES).contains(&pts) {
             pts as usize

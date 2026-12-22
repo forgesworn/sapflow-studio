@@ -138,7 +138,7 @@ fn fade_reaches_movie_and_rehearsal_and_keeps_every_stereo_sample() {
             .eq(pcm[..pcm.len() - 48000 * 6].iter())
     );
     eprintln!("{samples} stereo frames, exact repeating pilot tones");
-    for file in ["Video.mp4", "Stream.mp4"] {
+    for file in ["Video-001.mp4", "Stream.mp4"] {
         verify_fade(&dir.join(file));
     }
 }

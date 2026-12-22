@@ -2006,3 +2006,208 @@ fn handshake_time_counts_against_the_non_renewable_tail_budget() {
     budget.observe(&queue);
     assert_eq!(budget.limit(true, now), Some(now + Duration::from_secs(10)));
 }
+
+#[test]
+fn throttled_400kbps_ladder_audio_only_handover_restore_and_master_reconciliation() {
+    let mock = MockRtmp::start(None);
+    let dir = TestDir::new("4g-ladder-reconcile");
+    std::fs::write(dir.0.join("Video-001.mp4"), b"ftypmp42").unwrap();
+    std::fs::write(dir.0.join("Audio-001.wav"), b"RIFF0000").unwrap();
+    std::fs::write(dir.0.join("Cues.jsonl"), b"{}\n").unwrap();
+
+    let mut cfg = crate::RecordConfig::for_profile(crate::VideoProfile::UHD4K60);
+    cfg.codec = crate::ArchiveCodec::Hevc;
+    cfg.set_preset(crate::StreamPreset::Pub4G, crate::VideoProfile::UHD4K60);
+    cfg.stream_audio_bitrate_bps = crate::AacBitrate::Kbps192.bps();
+
+    let meta = StreamMeta {
+        capture: crate::VideoProfile::UHD4K60,
+        archive_codec: cfg.codec,
+        stream_profile: cfg.stream_profile,
+        stream_preset: cfg.preset(),
+        requested_codec: crate::StreamCodec::H264,
+        audio_bitrate: crate::AacBitrate::Kbps192,
+        audio_channels: 2,
+    };
+    let mut server = mock.server(true);
+    if let Destination::Local(ref mut srv) = server {
+        srv.audio_bitrate = crate::AacBitrate::Kbps192;
+    }
+    let (progress, rate, owner) =
+        publisher_with_meta(server, &dir.0, Some(AacRate::Hz48000), Some(meta));
+    let mut owner = owner.unwrap();
+    assert_eq!(rate.load(Relaxed), 2_000_000);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Open A/V connection first.
+    owner
+        .offer(
+            0,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![3],
+            },
+        )
+        .unwrap();
+    owner.offer(0, Packet::Sound(vec![0])).unwrap();
+    owner
+        .offer(
+            33,
+            Packet::Picture {
+                avcc: None,
+                data: vec![4],
+            },
+        )
+        .unwrap();
+    wait_until(deadline, || progress.read() == StreamStatus::Sending);
+
+    // Simulate congested uplink driving newest - sent lag through all Pub/4G ladder steps down to 400 kb/s
+    // while keeping monotonic AAC frames so the connection stays healthy until handover.
+    let mut ms = 66u64;
+    let mut next_i = 1u64;
+    let floor = loop {
+        while next_i * 1024 / 48 <= ms {
+            let a_ms = next_i * 1024 / 48;
+            owner
+                .offer(a_ms, Packet::Sound(vec![next_i as u8]))
+                .unwrap();
+            next_i += 1;
+        }
+        owner.queue.sent.store(ms.saturating_sub(260), Relaxed);
+        let next = owner
+            .offer(
+                ms,
+                Packet::Picture {
+                    avcc: None,
+                    data: vec![5],
+                },
+            )
+            .unwrap();
+        if next == 400_000 {
+            break next;
+        }
+        ms += 350;
+        assert!(ms < 8000, "ladder failed to reach 400 kb/s floor");
+    };
+    assert_eq!(floor, 400_000);
+
+    // Trigger audio-only handover via oversized picture (simulating capture stall/loss on weak 4G).
+    owner
+        .offer(
+            ms + 10,
+            Packet::Picture {
+                avcc: None,
+                data: vec![0; MAX_PACKET_BYTES + 1],
+            },
+        )
+        .unwrap();
+    wait_until(deadline, || {
+        let a_ms = next_i * 1024 / 48;
+        owner
+            .offer(a_ms, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+        progress.read() == StreamStatus::AudioOnly
+    });
+
+    // Restore video when link recovers.
+    let restore_ms = activate_restore(&mut owner, &progress, &mut next_i, deadline);
+    let _ = owner.take_keyframe_request();
+    let cand_ms = restore_ms + 33;
+    owner
+        .offer(
+            cand_ms,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![6],
+            },
+        )
+        .unwrap();
+    // Wait for reconnect + link.opening() to open the picture gate on the new connection.
+    wait_until(deadline, || {
+        let a_ms = next_i * 1024 / 48;
+        if a_ms <= cand_ms + 600 {
+            let _ = owner.offer(a_ms, Packet::Sound(vec![next_i as u8]));
+            next_i += 1;
+        }
+        owner.take_keyframe_request()
+    });
+    let open_ms = (next_i * 1024 / 48).max(cand_ms + 33);
+    owner
+        .offer(
+            open_ms,
+            Packet::Picture {
+                avcc: Some(vec![1, 2]),
+                data: vec![7],
+            },
+        )
+        .unwrap();
+    while next_i * 1024 / 48 <= open_ms + 33 {
+        let a_ms = next_i * 1024 / 48;
+        owner
+            .offer(a_ms, Packet::Sound(vec![next_i as u8]))
+            .unwrap();
+        next_i += 1;
+    }
+    owner
+        .offer(
+            open_ms + 33,
+            Packet::Picture {
+                avcc: None,
+                data: vec![8],
+            },
+        )
+        .unwrap();
+    wait_until(deadline, || progress.read() == StreamStatus::Sending);
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        crate::relay::studio_encoded_audio(&owner, &[0xb7; 32], 12, 0, 12 * 1024, 0, 0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let seal = EncodedAudio::checked([0xb7; 32], 12, 0, 12 * 1024, 0, 0).unwrap();
+        let _ = owner.queue.encoded.set(seal);
+    }
+
+    owner.end();
+    drop(owner);
+    wait_until(deadline, || {
+        progress.read().finished() && !progress.report_pending()
+    });
+    assert_eq!(progress.read(), StreamStatus::Sent);
+    let conns = mock.finish();
+    assert!(conns.len() >= 3);
+
+    let receipt = std::fs::read_to_string(dir.0.join("Stream-check.json")).unwrap();
+    assert!(!receipt.contains(dir.0.to_str().unwrap()));
+    let json: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["audio_bitrate_bps"], 192_000);
+    assert_eq!(json["expired_units"], 0);
+    assert_eq!(json["stream_video"]["preset"], "Pub / 4G");
+    assert_eq!(json["stream_video"]["lowest_bitrate_bps"], 400_000);
+    assert_eq!(json["stream_video"]["lowest_width"], 640);
+    assert_eq!(json["stream_video"]["lowest_height"], 360);
+    assert_eq!(json["stream_video"]["lowest_fps"], 15);
+    assert_eq!(json["local_master"]["capture_width"], 3840);
+    assert_eq!(json["local_master"]["capture_height"], 2160);
+    assert_eq!(json["local_master"]["archive_codec"], "HEVC (8-bit)");
+    assert_eq!(
+        json["local_master"]["video_parts"],
+        serde_json::json!(["Video-001.mp4"])
+    );
+    assert_eq!(
+        json["local_master"]["audio_parts"],
+        serde_json::json!(["Audio-001.wav"])
+    );
+    assert_eq!(json["local_master"]["cues_file"], "Cues.jsonl");
+    assert_eq!(json["local_master"]["swap_ready"], true);
+    assert!(
+        json["local_master"]["outage_spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "audio_only" && s["master_pcm_start_frame"].is_u64())
+    );
+}

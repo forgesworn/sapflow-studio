@@ -35,8 +35,9 @@ def check(root, mode):
         assert count >= 480000 and count * 6 == len(pcm)
     # The two pilot signals and sync pulses repeat exactly once per second.
     assert pcm[288000:] == pcm[:-288000], (mode, "WAV sequence changed")
-    portable = (folder / "Video.mkv").exists()
-    movie = folder / ("Video.mkv" if portable else "Video.mp4")
+    portable = (folder / "Video-001.mkv").exists() or (folder / "Video.mkv").exists()
+    name = ("Video-001.mkv" if (folder / "Video-001.mkv").exists() else "Video.mkv") if portable else ("Video-001.mp4" if (folder / "Video-001.mp4").exists() else "Video.mp4")
+    movie = folder / name
     local = sound(movie)
     if portable:
         track = decode(movie, "-map", "0:a", "-f", "s24le")

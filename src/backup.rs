@@ -5,6 +5,7 @@ use studio_audio::{BackupFolder, BackupStatus};
 #[derive(Default)]
 pub(super) struct Backup {
     pub folder: Option<BackupFolder>,
+    pub mirror_video: bool,
     pub error: Option<&'static str>,
 }
 
@@ -42,6 +43,14 @@ impl Backup {
                 }
             }
         });
+        if self.folder.is_some() {
+            ui.checkbox(&mut self.mirror_video, "Mirror video")
+                .on_hover_text(
+                    "Best-effort video mirror alongside the backup WAV. Never stalls the WAV or primary video.",
+                );
+        } else {
+            self.mirror_video = false;
+        }
         if let Some(e) = self.error {
             ui.colored_label(GOLD, e);
         }

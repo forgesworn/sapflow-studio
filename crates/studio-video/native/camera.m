@@ -209,6 +209,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     NSString *_camera, *_mic;
     NSString *_switchTarget, *_switchPrevious;
     NSString *_publishedCamera;
+    SFVideoProfile _profile;
+    VTPixelTransferSessionRef _previewScaler;
+    CVPixelBufferRef _previewBgra;
     SFMovie *_movie;
     void *_bus;
     uint32_t _inputChannels;
@@ -251,7 +254,18 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     SFTestCreateAudioSessionBlock _testCreateAudioSession;
 }
 - (instancetype)initVideo:(NSString *)video audio:(NSString *)audio tone:(BOOL)tone bus:(void *)bus;
+- (instancetype)initVideo:(NSString *)video
+                    audio:(NSString *)audio
+                     tone:(BOOL)tone
+                      bus:(void *)bus
+                  profile:(SFVideoProfile)profile;
+- (SFVideoProfile)activeProfile;
 - (void)record:(NSURL *)url relay:(SFRelay *)relay master:(void *)master;
+- (void)record:(NSURL *)url
+     mirrorDir:(NSURL *)mirrorDir
+        config:(SFRecordConfig)config
+         relay:(SFRelay *)relay
+        master:(void *)master;
 - (void)resetSoundcheck;
 - (int64_t)switchToCamera:(NSString *)cameraID;
 - (SFSwitchSnapshot)switchStatus;
@@ -275,9 +289,27 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 
 @implementation SFCamera
 
-- (instancetype)initVideo:(NSString *)video audio:(NSString *)audio tone:(BOOL)tone bus:(void *)bus {
+- (instancetype)init {
     if (!(self = [super init]))
         return nil;
+    _profile = SFDefaultProfile();
+    return self;
+}
+
+- (instancetype)initVideo:(NSString *)video audio:(NSString *)audio tone:(BOOL)tone bus:(void *)bus {
+    return [self initVideo:video audio:audio tone:tone bus:bus profile:SFDefaultProfile()];
+}
+
+- (instancetype)initVideo:(NSString *)video
+                    audio:(NSString *)audio
+                     tone:(BOOL)tone
+                      bus:(void *)bus
+                  profile:(SFVideoProfile)profile {
+    if (!(self = [super init]))
+        return nil;
+    if (!SFProfileValid(profile))
+        profile = SFDefaultProfile();
+    _profile = profile;
     _bus = bus;
     _inputChannels = 2; // The synthetic source has two pilot tones.
     _camera = [video copy];
@@ -312,8 +344,23 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     return self;
 }
 
+- (SFVideoProfile)activeProfile {
+    @synchronized(self) {
+        return _profile;
+    }
+}
+
 - (void)dealloc {
     studio_mix_end(_bus);
+    if (_previewScaler) {
+        VTPixelTransferSessionInvalidate(_previewScaler);
+        CFRelease(_previewScaler);
+        _previewScaler = NULL;
+    }
+    if (_previewBgra) {
+        CVPixelBufferRelease(_previewBgra);
+        _previewBgra = NULL;
+    }
     if (_stereo)
         CFRelease(_stereo);
     if (_videoErrorObserver)
@@ -590,6 +637,18 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 }
 
 - (void)record:(NSURL *)url relay:(SFRelay *)relay master:(void *)master {
+    [self record:url
+        mirrorDir:nil
+           config:SFDefaultRecordConfig(_profile)
+            relay:relay
+           master:master];
+}
+
+- (void)record:(NSURL *)url
+     mirrorDir:(NSURL *)mirrorDir
+        config:(SFRecordConfig)config
+         relay:(SFRelay *)relay
+        master:(void *)master {
     dispatch_async(_queue, ^{
         BOOL stopped;
         @synchronized(self) {
@@ -612,8 +671,16 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         if (test && !strcmp(test, "writer-open"))
             fault = SFWrite;
         relay.hasAudio = self->_state.audio;
-        self->_movie = [[SFMovie alloc] initAt:url audio:self->_state.audio queue:self->_queue
-                                 openingFault:fault relay:relay];
+        if (relay)
+            relay.profile = config.streamProfile;
+        self->_movie = [[SFMovie alloc] initAt:url
+                                         audio:self->_state.audio
+                                         queue:self->_queue
+                                  openingFault:fault
+                                         relay:relay
+                                       profile:self->_profile
+                                        config:config
+                                     mirrorDir:mirrorDir];
         self->_movie.master = master;
         self->_movie.simulateMovieFailure = test && !strcmp(test, "movie");
         if (test && !strcmp(test, "writer-start-stall"))
@@ -766,6 +833,47 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         *outOutput = (AVCaptureVideoDataOutput *)testOutput;
         return SFOK;
     }
+    AVCaptureDevice *device = selected(cameraID, NO);
+    if (!device)
+        return SFUnavailable;
+    double targetFps = (double)_profile.fpsNum / (double)_profile.fpsDen;
+    BOOL wantsP010 = (_profile.pixelFormat == SFPixelP010 || _profile.colourSpace != SFColourRec709);
+    OSType preferredSub = SFCVPixelFormat(_profile.pixelFormat);
+    AVCaptureDeviceFormat *bestFormat = nil;
+    BOOL bestMatchesSub = NO;
+    for (AVCaptureDeviceFormat *fmt in device.formats) {
+        CMFormatDescriptionRef desc = fmt.formatDescription;
+        if (!desc)
+            continue;
+        CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(desc);
+        if ((uint32_t)dims.width != _profile.width || (uint32_t)dims.height != _profile.height)
+            continue;
+        FourCharCode sub = CMFormatDescriptionGetMediaSubType(desc);
+        BOOL isTenBit = (sub == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                         sub == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+        if (wantsP010 && !isTenBit)
+            continue;
+        BOOL coversFps = NO;
+        for (AVFrameRateRange *range in fmt.videoSupportedFrameRateRanges) {
+            if (range.minFrameRate <= targetFps + 0.5 && range.maxFrameRate >= targetFps - 0.5) {
+                coversFps = YES;
+                break;
+            }
+        }
+        if (!coversFps)
+            continue;
+        BOOL exactSub = (sub == preferredSub) ||
+                        (_profile.pixelFormat == SFPixelNV12 &&
+                         (sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                          sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange));
+        if (!bestFormat || (!bestMatchesSub && exactSub)) {
+            bestFormat = fmt;
+            bestMatchesSub = exactSub;
+        }
+    }
+    if (!bestFormat)
+        return SFFormat;
+
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
     BOOL inputRefused = NO;
     if (![self addDevice:cameraID
@@ -778,16 +886,59 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             *outHardwareRefusal = isStandby && inputRefused;
         return SFUnavailable;
     }
-    if (![session canSetSessionPreset:AVCaptureSessionPreset1280x720])
-        return SFFormat;
-    session.sessionPreset = AVCaptureSessionPreset1280x720;
     AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
     output.alwaysDiscardsLateVideoFrames = YES;
-    output.videoSettings =
-        @{(NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)};
+    NSArray<NSNumber *> *available = output.availableVideoCVPixelFormatTypes;
+    OSType chosenOutput = 0;
+    if (wantsP010) {
+        OSType candidates[2] = {
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        };
+        for (int i = 0; i < 2; ++i) {
+            if ([available containsObject:@(candidates[i])]) {
+                chosenOutput = candidates[i];
+                break;
+            }
+        }
+        if (!chosenOutput)
+            return SFFormat;
+    } else {
+        OSType candidates[5] = {
+            preferredSub,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_32BGRA,
+            kCVPixelFormatType_422YpCbCr8_yuvs,
+            kCVPixelFormatType_422YpCbCr8,
+        };
+        for (int i = 0; i < 5; ++i) {
+            if ([available containsObject:@(candidates[i])]) {
+                chosenOutput = candidates[i];
+                break;
+            }
+        }
+        if (!chosenOutput)
+            chosenOutput = kCVPixelFormatType_32BGRA;
+    }
+    output.videoSettings = @{(NSString *)kCVPixelBufferPixelFormatTypeKey : @(chosenOutput)};
     if (![session canAddOutput:output])
         return SFFormat;
     [session addOutput:output];
+    NSError *lockErr = nil;
+    if ([device lockForConfiguration:&lockErr]) {
+        device.activeFormat = bestFormat;
+        CMTime frameDur = CMTimeMake((int32_t)_profile.fpsDen, (int32_t)_profile.fpsNum);
+        for (AVFrameRateRange *range in bestFormat.videoSupportedFrameRateRanges) {
+            if (range.minFrameRate <= targetFps + 0.5 && range.maxFrameRate >= targetFps - 0.5) {
+                device.activeVideoMinFrameDuration = frameDur;
+                device.activeVideoMaxFrameDuration = frameDur;
+                break;
+            }
+        }
+        [device unlockForConfiguration];
+    } else {
+        return SFUnavailable;
+    }
     [output setSampleBufferDelegate:self queue:_queue];
     [watch attach:session];
     if ([self isActiveGeneration:generation forSwitch:isSwitch])
@@ -1731,8 +1882,12 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     _nextPatternTick = _lastAudio;
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
     BOOL patternAudio = !_camera && _state.audio;
+    uint64_t periodNs =
+        (uint64_t)llround(((double)NSEC_PER_SEC * (double)_profile.fpsDen) / (double)_profile.fpsNum);
+    if (!periodNs)
+        periodNs = NSEC_PER_SEC / 30;
     dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
-                              patternAudio ? DISPATCH_TIME_FOREVER : NSEC_PER_SEC / 30, NSEC_PER_MSEC);
+                              patternAudio ? DISPATCH_TIME_FOREVER : periodNs, NSEC_PER_MSEC);
     __weak SFCamera *owner = self;
     dispatch_source_set_event_handler(_timer, ^{
         SFCamera *camera = owner;
@@ -1761,10 +1916,11 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         (_switchStep == SFSwitchAwaitingStandbyFrame && [self currentTime] < _standbyCatchupUntil))
         return;
     if (!_holdPicture)
-        _holdPicture = SFHoldingPicture();
+        _holdPicture = SFHoldingPictureForProfile(_profile);
     if (!_holdPicture)
         return;
-    CMTime step = CMTimeMake(1600, 48000);
+    int64_t stepSamples = llround(48000.0 * (double)_profile.fpsDen / (double)_profile.fpsNum);
+    CMTime step = CMTimeMake(MAX((int64_t)1, stepSamples), 48000);
     if (!CMTIME_IS_VALID(_nextHoldPts)) {
         CMTime start = (_movie && !CMTIME_IS_VALID(_lastVideoPts)) ? _movie.origin : _audioClockPts;
         if (_movie && CMTimeCompare(start, _movie.origin) < 0)
@@ -1918,14 +2074,15 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             [self stop:SFInterrupted];
             return 0;
         }
-        _nextPatternTick += 1. / 30.;
+        double frameSpan = (double)_profile.fpsDen / (double)_profile.fpsNum;
+        _nextPatternTick += frameSpan;
         @autoreleasepool {
             [self tickLateBy:late];
         }
 #ifdef SF_AUDIT_ENCODER
         if (i)
             _catchups++;
-        else if (late >= 1. / 60.)
+        else if (late >= frameSpan * 0.5)
             _lateWakeups++;
         _worstArrival = MAX(_worstArrival, late);
         double elapsed = [self currentTime] - arrival;
@@ -1952,7 +2109,8 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         // omission from either the operator or the picture audit.
         BOOL pressure = _movie.frames > 0 && !_testCameraLoss && CMTIME_IS_NUMERIC(_lastVideoPts);
         BOOL skip = pressure && late >= 0.050;
-        BOOL reduce = pressure && _movie.relay.adaptive && late >= 1. / 60. &&
+        double frameSpan = (double)_profile.fpsDen / (double)_profile.fpsNum;
+        BOOL reduce = pressure && _movie.relay.adaptive && late >= frameSpan * 0.5 &&
                       _patternReduced < 4;
 #ifdef SF_AUDIT_ENCODER
         if (!skip && reduce)
@@ -1966,11 +2124,12 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         }
         _movie.relay.simulateBusy = reduce ||
                                      (_exerciseEncoders && _testFrame >= 102 && _testFrame < 108);
-        int64_t second = _testFrame / 30;
+        int64_t fpsCycle = MAX((int64_t)1, (int64_t)llround((double)_profile.fpsNum / (double)_profile.fpsDen));
+        int64_t second = _testFrame / fpsCycle;
         BOOL cameraBlackout = _testCameraLoss && _movie &&
                               (_testOpeningLoss ? second < 3 : second >= 2 && second <= 8);
         if (_state.audio) {
-            CMSampleBufferRef audio = SFPulse(_testFrame);
+            CMSampleBufferRef audio = SFPulseForProfile(_testFrame, _profile);
             if (!audio) {
                 [self stop:SFNoMedia];
                 return;
@@ -1983,12 +2142,14 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         if (skip) {
             _patternSkipped++;
         } else if (!cameraBlackout) {
-            CVPixelBufferRef pixel = SFPattern(_testFrame);
+            CVPixelBufferRef pixel = SFPatternForProfile(_testFrame, _profile);
             if (!pixel) {
                 [self stop:SFNoMedia];
                 return;
             }
-            [self video:pixel time:CMTimeMake(_testFrame, 30) duration:CMTimeMake(1, 30)];
+            CMTime pts = CMTimeMake(_testFrame * (int64_t)_profile.fpsDen, (int32_t)_profile.fpsNum);
+            CMTime dur = CMTimeMake((int32_t)_profile.fpsDen, (int32_t)_profile.fpsNum);
+            [self video:pixel time:pts duration:dur];
             CVPixelBufferRelease(pixel);
         }
         _testFrame++;
@@ -2012,7 +2173,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
         CMTime duration = CMSampleBufferGetDuration(sample);
         if (!CMTIME_IS_NUMERIC(duration) || duration.value <= 0)
-            duration = CMTimeMake(1, 30);
+            duration = CMTimeMake((int32_t)_profile.fpsDen, (int32_t)_profile.fpsNum);
         if (_audioCapture) {
             CMClockRef videoClock = sessionClock(sourceSession);
             CMClockRef audioClock = sessionClock(_audioCapture);
@@ -2205,19 +2366,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         return;
     }
     _lastPreview = timestamp;
-    if (CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) {
-        if (!_state.audio)
-            [self stop:SFFormat];
-        else if (commitOutcome)
-            [self publishWithSwitchOutcome:outcome problem:problem];
-        return;
-    }
-    vImage_Buffer source = {CVPixelBufferGetBaseAddress(pixel), SFHeight, SFWidth,
-                            CVPixelBufferGetBytesPerRow(pixel)};
-    vImage_Buffer small = {_small.mutableBytes, 360, 640, 640 * 4};
-    vImage_Error result = vImageScale_ARGB8888(&source, &small, NULL, kvImageNoFlags);
-    CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
-    if (result) {
+    BOOL scaledOk = SFScalePixelBufferToPreviewRGBA(&_previewScaler, &_previewBgra, pixel,
+                                                    _small.mutableBytes);
+    if (!scaledOk) {
         if (!_state.audio)
             [self stop:SFFormat];
         else if (commitOutcome)
@@ -2226,9 +2377,7 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
     }
     [self refreshStateFromMovie];
     @synchronized(self) {
-        vImage_Buffer dest = {_rgba.mutableBytes, 360, 640, 640 * 4};
-        const uint8_t order[4] = {2, 1, 0, 3};
-        result = vImagePermuteChannels_ARGB8888(&small, &dest, order, kvImageNoFlags);
+        memcpy(_rgba.mutableBytes, _small.bytes, SFPreviewBytes);
         _state.preview++;
         _published = _state;
         if (commitOutcome) {
@@ -2239,8 +2388,6 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
             _publishedSwitch.seq++;
         }
     }
-    if (result && !_state.audio)
-        [self stop:SFFormat];
 }
 
 - (void)updatePreview:(CVPixelBufferRef)pixel at:(double)timestamp {
@@ -2252,9 +2399,20 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 }
 
 - (BOOL)isValidVideoPixel:(CVPixelBufferRef)pixel {
-    return pixel && CVPixelBufferGetWidth(pixel) == SFWidth &&
-           CVPixelBufferGetHeight(pixel) == SFHeight &&
-           CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA;
+    if (!pixel)
+        return NO;
+    if (CVPixelBufferGetWidth(pixel) != _profile.width ||
+        CVPixelBufferGetHeight(pixel) != _profile.height)
+        return NO;
+    OSType fmt = CVPixelBufferGetPixelFormatType(pixel);
+    if (!SFIsSupportedCVPixelFormat(fmt))
+        return NO;
+    if (_camera &&
+        (_profile.pixelFormat == SFPixelP010 || _profile.colourSpace != SFColourRec709)) {
+        return fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+    }
+    return YES;
 }
 
 - (BOOL)resolveVideoPts:(CMTime)rawPts
@@ -2334,7 +2492,9 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
         }
 
         if (needsRebase) {
-            CMTime step = CMTimeMake(1600, 48000);
+            int64_t stepSamples =
+                llround(48000.0 * (double)_profile.fpsDen / (double)_profile.fpsNum);
+            CMTime step = CMTimeMake(MAX((int64_t)1, stepSamples), 48000);
             CMTime anchor = _audioClockPts;
             if (_movie && CMTIME_IS_VALID(_movie.origin) &&
                 CMTimeCompare(anchor, _movie.origin) < 0)
@@ -2597,52 +2757,116 @@ typedef SFProblem (^SFTestCreateAudioSessionBlock)(NSString *micID,
 
 // The Rust owner holds one retained object. Queued work retains its receiver
 // until stop and asynchronous file finalisation are complete.
-void *sf_open(const char *camera, const char *mic, bool tone, void *bus) {
+void *sf_open_profile(const char *camera, const char *mic, bool tone, void *bus,
+                      SFVideoProfile profile) {
     @autoreleasepool {
+        if (!SFProfileValid(profile)) {
+            studio_mix_end(bus);
+            return NULL;
+        }
         NSString *v = camera ? [NSString stringWithUTF8String:camera] : nil;
         NSString *a = mic ? [NSString stringWithUTF8String:mic] : nil;
-        SFCamera *owner = [[SFCamera alloc] initVideo:v audio:a tone:tone bus:bus];
+        SFCamera *owner = [[SFCamera alloc] initVideo:v audio:a tone:tone bus:bus profile:profile];
         if (!owner)
             studio_mix_end(bus);
         return (__bridge_retained void *)owner;
     }
 }
+void *sf_open(const char *camera, const char *mic, bool tone, void *bus) {
+    return sf_open_profile(camera, mic, tone, bus, SFDefaultProfile());
+}
+void sf_record_with_config(void *session, const char *dir, const char *mirror_dir, void *owner,
+                            void *master, bool adaptive, SFRecordConfig config) {
+    @autoreleasepool {
+        SFCamera *camera = (__bridge SFCamera *)session;
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir]];
+        NSURL *mirrorUrl = mirror_dir
+                               ? [NSURL fileURLWithPath:[NSString stringWithUTF8String:mirror_dir]]
+                               : nil;
+        SFVideoProfile streamProfile = SFProfileValid(config.streamProfile)
+                                           ? config.streamProfile
+                                           : [camera activeProfile];
+        SFRelay *relay = owner ? [[SFRelay alloc] initWithOwner:owner profile:streamProfile] : nil;
+        if (relay) {
+            relay.adaptive = adaptive;
+            relay.audioBitrate =
+                config.streamAudioBitrateBps ? config.streamAudioBitrateBps : SFMusicRate;
+            relay.preferHevc = (config.streamCodec == SFStreamHEVC);
+            if (adaptive) {
+                uint32_t presetMax = (config.streamPreset == SFStreamPub4G) ? 2000000u
+                                     : (config.streamPreset == SFStreamStadiumMaster) ? 25000000u
+                                                                                      : 10000000u;
+                uint32_t profileMax = SFDefaultBitrateForProfile(streamProfile);
+                relay.initialBitrate = MIN(presetMax, profileMax);
+            }
+        }
+        [camera record:url mirrorDir:mirrorUrl config:config relay:relay master:master];
+    }
+}
 void sf_record(void *session, const char *path, void *owner, void *master, bool adaptive) {
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
-        SFRelay *relay = owner ? [[SFRelay alloc] initWithOwner:owner] : nil;
-        relay.adaptive = adaptive;
-        [(__bridge SFCamera *)session record:url relay:relay master:master];
+        SFCamera *camera = (__bridge SFCamera *)session;
+        SFRecordConfig config = SFDefaultRecordConfig([camera activeProfile]);
+        sf_record_with_config(session, path, NULL, owner, master, adaptive, config);
     }
 }
 // Prepare the surface on the caller's thread. The capture queue only
 // swaps a strong reference, and never waits for text shaping or a copy.
-bool sf_cut_card(void *session, const uint8_t *bgra, size_t len) {
+bool sf_cut_card_sized(void *session, const uint8_t *bgra, size_t width, size_t height,
+                       size_t len) {
     @autoreleasepool {
         SFCamera *camera = (__bridge SFCamera *)session;
         if (!bgra)
             return len == 0 && [camera cutCard:nil];
-        if (len != SFWidth * SFHeight * 4)
+        if (width < 640 || width > 7680 || height < 360 || height > 4320 || (width & 1) ||
+            (height & 1) || len != width * height * 4)
             return false;
         CVPixelBufferRef image = NULL;
         NSDictionary *attrs = @{(NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
-        if (CVPixelBufferCreate(NULL, SFWidth, SFHeight, kCVPixelFormatType_32BGRA,
+        if (CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_32BGRA,
                                 (__bridge CFDictionaryRef)attrs, &image) != kCVReturnSuccess)
             return false;
-        id card = CFBridgingRelease(image);
-        if (CVPixelBufferLockBaseAddress(image, 0) != kCVReturnSuccess)
+        if (CVPixelBufferLockBaseAddress(image, 0) != kCVReturnSuccess) {
+            CVPixelBufferRelease(image);
             return false;
+        }
         uint8_t *base = CVPixelBufferGetBaseAddress(image);
         size_t stride = CVPixelBufferGetBytesPerRow(image);
-        BOOL valid = base && stride >= SFWidth * 4;
+        BOOL valid = base && stride >= width * 4;
         if (valid)
-            for (size_t y = 0; y < SFHeight; ++y)
-                memcpy(base + stride * y, bgra + SFWidth * 4 * y, SFWidth * 4);
+            for (size_t y = 0; y < height; ++y)
+                memcpy(base + stride * y, bgra + width * 4 * y, width * 4);
         CVPixelBufferUnlockBaseAddress(image, 0);
-        return valid && [camera cutCard:card];
+        if (!valid) {
+            CVPixelBufferRelease(image);
+            return false;
+        }
+        SFApplyColourAttachments(image, SFColourRec709);
+        SFVideoProfile target = [camera activeProfile];
+        OSType targetFmt = SFCVPixelFormat(target.pixelFormat);
+        CVPixelBufferRef ready = image;
+        if (width != target.width || height != target.height ||
+            targetFmt != kCVPixelFormatType_32BGRA || target.colourSpace != SFColourRec709) {
+            ready = SFConvertPixelBuffer(NULL, image, target.width, target.height, targetFmt,
+                                         target.colourSpace);
+            CVPixelBufferRelease(image);
+            if (!ready)
+                return false;
+        }
+        id card = CFBridgingRelease(ready);
+        return [camera cutCard:card];
     }
 }
+bool sf_cut_card(void *session, const uint8_t *bgra, size_t len) {
+    return sf_cut_card_sized(session, bgra, SFDefaultWidth, SFDefaultHeight, len);
+}
 void sf_reset_soundcheck(void *session) { [(__bridge SFCamera *)session resetSoundcheck]; }
+void sf_simulate_low_space(void *session) {
+    SFCamera *camera = (__bridge SFCamera *)session;
+    dispatch_async(camera->_queue, ^{
+        camera->_movie.simulateLowSpace = YES;
+    });
+}
 int64_t sf_switch_camera(void *session, const char *camera) {
     @autoreleasepool {
         if (!session || !camera)

@@ -44,6 +44,31 @@ fn only_renderable_text_is_prepared_and_both_lines_are_visible() {
 }
 
 #[test]
+fn cards_scale_proportionally_across_720p_1080p_and_4k() {
+    let long = Draft {
+        title: "Live at the Grand Concert Hall Tonight, Stage A!".into(),
+        detail: "Featuring the quartet live on stage with special guests all night long!!".into(),
+        theme: 0,
+    };
+    assert_eq!(long.title.chars().count(), 48);
+    assert_eq!(long.detail.chars().count(), 72);
+    for (w, h) in [(1280u32, 720u32), (1920, 1080), (3840, 2160)] {
+        for item in [&draft(0), &long] {
+            let rendered = item.render_sized(w, h).unwrap();
+            assert_eq!(rendered.image.dimensions(), (w, h));
+            assert_eq!(rendered.preview.size, [640, 360]);
+            let bright = rendered
+                .preview
+                .pixels
+                .iter()
+                .filter(|c| c.g() > 170)
+                .count();
+            assert!(bright > 150, "Missing glyph energy at {w}x{h}");
+        }
+    }
+}
+
+#[test]
 fn preview_requires_a_distinct_cut_and_fits_a_short_desk() {
     let ctx = Context::default();
     let mut desk = Camera::new(true);
@@ -117,25 +142,28 @@ fn a_late_render_cannot_replace_an_edited_draft_or_appear_on_air() {
     assert!(!bank.on_card());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn holding_frames_cannot_enable_cut_to_camera_during_loss_or_switch() {
-    assert_eq!(camera_return_block_state(true, false, false), None);
+    assert_eq!(camera_return_block_state(true, false, false, false), None);
     assert_eq!(
-        camera_return_block_state(true, true, false),
+        camera_return_block_state(true, true, false, false),
         Some("Wait for the camera picture before returning.")
     );
     assert_eq!(
-        camera_return_block_state(true, false, true),
+        camera_return_block_state(true, false, true, false),
         Some("Wait for the camera switch to finish.")
     );
     assert_eq!(
-        camera_return_block_state(true, true, true),
+        camera_return_block_state(true, true, true, false),
         Some("Wait for the camera switch to finish.")
     );
     assert_eq!(
-        camera_return_block_state(false, false, false),
+        camera_return_block_state(false, false, false, false),
         Some("Wait for a fresh camera picture.")
+    );
+    assert_eq!(
+        camera_return_block_state(true, false, false, true),
+        Some("The camera picture has stopped.")
     );
 }
 
@@ -216,9 +244,9 @@ fn failed_cut_to_camera_shows_inline_error_without_opening_modal() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn portable_video_error_clears_active_card_and_blocks_cuts() {
-    assert_eq!(camera_return_block_state(true, false), None);
+    assert_eq!(camera_return_block_state(true, false, false, false), None);
     assert_eq!(
-        camera_return_block_state(true, true),
+        camera_return_block_state(true, false, false, true),
         Some("The camera picture has stopped.")
     );
     let ctx = Context::default();
@@ -415,9 +443,9 @@ fn generated_cards_reach_movie_and_rehearsal_without_changing_the_audio_clock() 
         assert!(seconds.len() >= 3 && seconds.all(|second| second == first));
     }
     let movie = if cfg!(target_os = "macos") {
-        "Video.mp4"
+        "Video-001.mp4"
     } else {
-        "Video.mkv"
+        "Video-001.mkv"
     };
     for file in [movie, "Stream.mp4"] {
         verify_cuts(&dir.join(file), &images);

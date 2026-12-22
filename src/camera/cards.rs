@@ -34,6 +34,7 @@ type Job = std::thread::JoinHandle<Result<Rendered, &'static str>>;
 #[derive(Default)]
 pub(super) struct Cards {
     slots: [Slot; 3],
+    target: (u32, u32),
     selected: usize,
     active: Option<usize>,
     job: Option<(usize, Draft, Job)>,
@@ -43,6 +44,30 @@ pub(super) struct Cards {
 }
 
 impl Cards {
+    fn target_dims(&self) -> (u32, u32) {
+        if self.target == (0, 0) {
+            (1280, 720)
+        } else {
+            self.target
+        }
+    }
+
+    pub(super) fn set_target(&mut self, dims: (u32, u32)) {
+        if self.active.is_some() || self.target_dims() == dims {
+            return;
+        }
+        self.target = dims;
+        self.job = None;
+        for slot in &mut self.slots {
+            if slot
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.image.dimensions() != dims)
+            {
+                slot.prepared = None;
+            }
+        }
+    }
     pub(super) fn has_work(&self) -> bool {
         self.job.is_some()
             || self
@@ -72,6 +97,46 @@ impl Cards {
 
     pub(super) fn on_card(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(super) fn slot_prepared(&self, index: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(|slot| slot.prepared.is_some())
+    }
+
+    pub(super) fn export_drafts(&self) -> Vec<(usize, String, String, usize)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.draft.title.trim().is_empty())
+            .map(|(i, s)| {
+                (
+                    i,
+                    s.draft.title.clone(),
+                    s.draft.detail.clone(),
+                    s.draft.theme,
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn import_drafts(&mut self, items: &[(usize, String, String, usize)]) {
+        self.job = None;
+        self.note = None;
+        for slot in &mut self.slots {
+            slot.draft = Draft::default();
+            slot.prepared = None;
+        }
+        for (idx, title, detail, theme) in items {
+            if let Some(slot) = self.slots.get_mut(*idx) {
+                slot.draft = Draft {
+                    title: title.clone(),
+                    detail: detail.clone(),
+                    theme: (*theme).min(2),
+                };
+            }
+        }
     }
 
     #[cfg(test)]
@@ -116,10 +181,11 @@ impl Cards {
         }
         let draft = self.slots[index].draft.clone();
         let render = draft.clone();
+        let (tw, th) = self.target_dims();
         self.note = None;
         match std::thread::Builder::new()
             .name("Studio card".into())
-            .spawn(move || render.render())
+            .spawn(move || render.render_sized(tw, th))
         {
             Ok(job) => self.job = Some((index, draft, job)),
             Err(_) => self.note = Some("Could not start the picture preview."),
@@ -129,12 +195,16 @@ impl Cards {
     fn collect(&mut self, ctx: &Context) {
         if self.job.as_ref().is_some_and(|j| j.2.is_finished()) {
             let (index, draft, job) = self.job.take().unwrap();
+            let target = self.target_dims();
             let slot = &mut self.slots[index];
             if slot.draft != draft {
                 return;
             }
             match job.join().unwrap_or(Err("Could not render this card.")) {
                 Ok(card) => {
+                    if card.image.dimensions() != target {
+                        return;
+                    }
                     slot.prepared = Some(Prepared {
                         image: card.image,
                         preview: ctx.load_texture(
@@ -238,10 +308,8 @@ impl Cards {
                 "Choose another card or return to the camera before editing."
             } else if !live {
                 "Prepare now. Cuts are available during a take."
-            } else if cfg!(target_os = "macos") {
-                "A cut clears any lower-third title. Check the audience return."
             } else {
-                "The camera preview stays live. Check the audience return."
+                "A cut clears any lower-third title. Check the audience return."
             }
         });
         ui.colored_label(
@@ -265,13 +333,15 @@ impl Cards {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn camera_return_block_state(
     fresh: bool,
     camera_absent: bool,
     camera_switching: bool,
+    video_error: bool,
 ) -> Option<&'static str> {
-    if camera_switching {
+    if video_error {
+        Some("The camera picture has stopped.")
+    } else if camera_switching {
         Some("Wait for the camera switch to finish.")
     } else if camera_absent {
         Some("Wait for the camera picture before returning.")
@@ -282,22 +352,10 @@ fn camera_return_block_state(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn camera_return_block_state(fresh: bool, video_error: bool) -> Option<&'static str> {
-    if video_error {
-        Some("The camera picture has stopped.")
-    } else if !fresh {
-        Some("Wait for a fresh camera picture.")
-    } else {
-        None
-    }
-}
-
 impl Camera {
-    /// Keep programme-card state aligned with capture status. On portable
-    /// builds, `video_error` stops video output while WAV audio continues,
-    /// so no programme card remains on air.
-    #[allow(dead_code)]
+    /// Keep programme-card state aligned with capture status. When
+    /// `video_error` stops video output while WAV audio continues, no
+    /// programme card remains on air.
     pub(super) fn sync_cards(&mut self) {
         #[cfg(not(target_os = "macos"))]
         if self.status.video_error.is_some() {
@@ -324,17 +382,15 @@ impl Camera {
     fn camera_return_block(&self) -> Option<&'static str> {
         let fresh = self.last_image.elapsed() <= Duration::from_secs(1);
         #[cfg(target_os = "macos")]
-        {
-            camera_return_block_state(
-                fresh,
-                self.status.camera_absent(),
-                self.status.camera_switching(),
-            )
-        }
+        let video_error = false;
         #[cfg(not(target_os = "macos"))]
-        {
-            camera_return_block_state(fresh, self.status.video_error.is_some())
-        }
+        let video_error = self.status.video_error.is_some();
+        camera_return_block_state(
+            fresh,
+            self.status.camera_absent(),
+            self.status.camera_switching(),
+            video_error,
+        )
     }
 
     pub(super) fn cards_header(&mut self, ui: &mut Ui) {
@@ -370,7 +426,7 @@ impl Camera {
         }
     }
 
-    fn cut_picture(&mut self, index: Option<usize>) {
+    pub(super) fn cut_picture(&mut self, index: Option<usize>) {
         self.sync_cards();
         if !self.can_mark() {
             return;
@@ -397,10 +453,7 @@ impl Camera {
         let video_stopped =
             self.status.video_error.is_some() || session.status().video_error.is_some();
         if self.cards.apply_cut_result(index, result, video_stopped) {
-            #[cfg(target_os = "macos")]
-            {
-                self.titles.hide_for_card();
-            }
+            self.titles.hide_for_card();
         }
     }
 

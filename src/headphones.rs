@@ -15,12 +15,23 @@ pub(super) struct Panel {
     confirmed: bool,
     monitor: Option<Monitor>,
     percent: u8,
+    muted: bool,
     message: Option<&'static str>,
 }
 
 impl Panel {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn toggle_mute(&mut self) -> Option<bool> {
+        let monitor = self.monitor.as_ref()?;
+        apply_mute(&mut self.muted, self.percent, true, |v| monitor.volume(v))
     }
 
     /// A started monitor can remain on. Unused consent belongs only to
@@ -172,6 +183,7 @@ impl Panel {
             {
                 self.confirmed = false;
                 self.percent = headphones::START_PERCENT;
+                self.muted = false;
                 match start(device.clone()) {
                     Ok(monitor) => {
                         self.monitor = Some(monitor);
@@ -236,8 +248,18 @@ impl Panel {
                 self.reset();
                 return;
             }
-            if ready && live_volume(ui, name, &mut self.percent) {
-                monitor.volume(self.percent);
+            if ready {
+                if ui
+                    .selectable_label(self.muted, if self.muted { "Muted" } else { "Mute" })
+                    .on_hover_text("Mute or unmute headphones (H)")
+                    .clicked()
+                {
+                    let _ = apply_mute(&mut self.muted, self.percent, true, |v| monitor.volume(v));
+                }
+                if live_volume(ui, name, &mut self.percent) {
+                    self.muted = false;
+                    monitor.volume(self.percent);
+                }
             }
         } else {
             let mut stop = false;
@@ -245,12 +267,21 @@ impl Panel {
                 stop = ui.button(action).clicked();
                 if ready {
                     if ui
+                        .selectable_label(self.muted, if self.muted { "Muted" } else { "Mute" })
+                        .on_hover_text("Mute or unmute headphones (H)")
+                        .clicked()
+                    {
+                        let _ =
+                            apply_mute(&mut self.muted, self.percent, true, |v| monitor.volume(v));
+                    }
+                    if ui
                         .add(
                             egui::Slider::new(&mut self.percent, 1..=headphones::MAX_PERCENT)
                                 .suffix("%"),
                         )
                         .changed()
                     {
+                        self.muted = false;
                         monitor.volume(self.percent);
                     }
                 } else {
@@ -258,13 +289,34 @@ impl Panel {
                 }
             });
             if ready {
-                ui.colored_label(TEAL, format!("Monitoring live input on {name}"));
+                ui.colored_label(
+                    TEAL,
+                    if self.muted {
+                        format!("Headphones muted on {name}")
+                    } else {
+                        format!("Monitoring live input on {name}")
+                    },
+                );
             }
             if stop {
                 self.reset();
             }
         }
     }
+}
+
+fn apply_mute(
+    muted: &mut bool,
+    percent: u8,
+    active: bool,
+    set_volume: impl FnOnce(u8),
+) -> Option<bool> {
+    if !active {
+        return None;
+    }
+    *muted = !*muted;
+    set_volume(if *muted { 0 } else { percent });
+    Some(*muted)
 }
 
 fn live_volume(ui: &mut Ui, name: &str, percent: &mut u8) -> bool {
@@ -393,5 +445,30 @@ mod tests {
         session.stop().unwrap();
         assert!(!panel.confirmed);
         assert!(panel.scan.is_none() && panel.monitor.is_none());
+    }
+
+    #[test]
+    fn mute_toggle_requires_an_active_monitor_and_preserves_volume() {
+        let mut panel = Panel {
+            percent: 12,
+            ..Default::default()
+        };
+        assert_eq!(panel.toggle_mute(), None);
+        assert!(!panel.muted());
+
+        let mut muted = false;
+        assert_eq!(
+            apply_mute(&mut muted, 12, false, |_| panic!("inactive")),
+            None
+        );
+        assert!(!muted);
+
+        let mut vol = 12;
+        assert_eq!(apply_mute(&mut muted, 12, true, |v| vol = v), Some(true));
+        assert!(muted);
+        assert_eq!(vol, 0);
+        assert_eq!(apply_mute(&mut muted, 12, true, |v| vol = v), Some(false));
+        assert!(!muted);
+        assert_eq!(vol, 12);
     }
 }

@@ -56,45 +56,119 @@ void SFRetireEncoder(VTCompressionSessionRef encoder, BOOL drained) {
     });
 }
 
-VTCompressionSessionRef SFEncoder(void) {
-    if (atomic_load(&retiringEncoders) >= 4)
+VTCompressionSessionRef SFEncoderForArchive(SFVideoProfile profile, uint32_t codec,
+                                            uint32_t bitrate) {
+    if (atomic_load(&retiringEncoders) >= 4 || !SFProfileValid(profile))
         return NULL;
+    if (codec > SFArchiveProRes422)
+        codec = SFArchiveH264;
+    BOOL isHdr = profile.pixelFormat == SFPixelP010 || profile.colourSpace != SFColourRec709;
+    BOOL prores = (codec >= SFArchiveProRes422Proxy);
+    if (isHdr && (codec == SFArchiveH264 || codec == SFArchiveHEVC))
+        return NULL;
+
+    CMVideoCodecType codecType = kCMVideoCodecType_H264;
+    CFStringRef profileLevel = kVTProfileLevel_H264_High_AutoLevel;
+    switch (codec) {
+    case SFArchiveHEVC:
+        codecType = kCMVideoCodecType_HEVC;
+        profileLevel = kVTProfileLevel_HEVC_Main_AutoLevel;
+        break;
+    case SFArchiveHEVC10:
+        codecType = kCMVideoCodecType_HEVC;
+        profileLevel = kVTProfileLevel_HEVC_Main10_AutoLevel;
+        break;
+    case SFArchiveProRes422Proxy:
+        codecType = kCMVideoCodecType_AppleProRes422Proxy;
+        break;
+    case SFArchiveProRes422LT:
+        codecType = kCMVideoCodecType_AppleProRes422LT;
+        break;
+    case SFArchiveProRes422:
+        codecType = kCMVideoCodecType_AppleProRes422;
+        break;
+    case SFArchiveH264:
+    default:
+        break;
+    }
+
+    uint32_t targetRate = bitrate ? bitrate : SFDefaultBitrateForProfile(profile);
+    double fps = (double)profile.fpsNum / (double)profile.fpsDen;
+
     VTCompressionSessionRef encoder = NULL;
-    NSDictionary *spec = @{
-        (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES
-    };
+    NSDictionary *spec =
+        prores
+            ? @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES}
+            : @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES};
     NSDictionary *attributes =
-        @{(NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)};
-    if (VTCompressionSessionCreate(NULL, SFWidth, SFHeight, kCMVideoCodecType_H264,
-                                   (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attributes,
-                                   NULL, NULL, NULL, &encoder) != noErr)
+        (codec == SFArchiveHEVC10)
+            ? @{(NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)}
+            : nil;
+    if (VTCompressionSessionCreate(NULL, (int32_t)profile.width, (int32_t)profile.height,
+                                   codecType, (__bridge CFDictionaryRef)spec,
+                                   (__bridge CFDictionaryRef)attributes, NULL, NULL, NULL,
+                                   &encoder) != noErr)
         return NULL;
-    NSDictionary *settings = @{
+
+    CFStringRef primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
+    CFStringRef transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+    CFStringRef matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    if (profile.colourSpace == SFColourRec2020HLG) {
+        primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+        transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+    } else if (profile.colourSpace == SFColourRec2020PQ) {
+        primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+        transfer = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+    }
+
+    NSMutableDictionary *settings = [@{
         (__bridge NSString *)kVTCompressionPropertyKey_RealTime : @YES,
-        (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering : @NO,
-        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate : @(SFVideoRate),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration : @1,
-        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate : @30
-    };
+        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate : @(fps),
+        (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries : (__bridge id)primaries,
+        (__bridge NSString *)kVTCompressionPropertyKey_TransferFunction : (__bridge id)transfer,
+        (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix : (__bridge id)matrix,
+    } mutableCopy];
+    if (!prores) {
+        settings[(__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering] = @NO;
+        settings[(__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel] =
+            (__bridge id)profileLevel;
+        settings[(__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate] = @(targetRate);
+        settings[(__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration] = @1;
+    }
     if (VTSessionSetProperties(encoder, (__bridge CFDictionaryRef)settings) ||
         VTCompressionSessionPrepareToEncodeFrames(encoder)) {
         VTCompressionSessionInvalidate(encoder);
         CFRelease(encoder);
         return NULL;
     }
-    CFTypeRef hardware = NULL;
-    OSStatus result = VTSessionCopyProperty(
-        encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &hardware);
-    BOOL active = !result && hardware && CFEqual(hardware, kCFBooleanTrue);
-    if (hardware)
-        CFRelease(hardware);
-    if (!active) {
-        VTCompressionSessionInvalidate(encoder);
-        CFRelease(encoder);
-        return NULL;
+    if (!prores) {
+        CFTypeRef hardware = NULL;
+        OSStatus result = VTSessionCopyProperty(
+            encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL,
+            &hardware);
+        BOOL active = !result && hardware && CFEqual(hardware, kCFBooleanTrue);
+        if (hardware)
+            CFRelease(hardware);
+        if (!active) {
+            VTCompressionSessionInvalidate(encoder);
+            CFRelease(encoder);
+            return NULL;
+        }
     }
-
     return encoder;
+}
+
+VTCompressionSessionRef SFEncoderForProfile(SFVideoProfile profile, uint32_t bitrate,
+                                            BOOL allowHevc) {
+    BOOL isHdr = profile.pixelFormat == SFPixelP010 || profile.colourSpace != SFColourRec709;
+    uint32_t codec = (allowHevc && isHdr) ? SFArchiveHEVC10 : SFArchiveH264;
+    return SFEncoderForArchive(profile, codec, bitrate);
+}
+
+VTCompressionSessionRef SFEncoder(void) {
+    return SFEncoderForProfile(SFDefaultBGRAProfile(), SFVideoRate, NO);
 }
 
 // Both paths settle on the movie queue. A synchronous error can arrive
@@ -139,13 +213,14 @@ bool sf_movie_flight_selftest(void) {
 @implementation SFMovie {
     VTCompressionSessionRef _encoder;
     dispatch_queue_t _queue;
-    NSURL *_url;
-    SFMovieFile *_file;
+    NSURL *_url, *_mirrorDir;
+    SFMovieFile *_file, *_mirrorFile;
     SFRelay *_retiringRehearsal;
     dispatch_block_t _stopAfterPictures;
     NSUInteger _fileAudio, _fileSamples, _fileVideo, _fileBytes;
+    NSUInteger _mirrorAudio, _mirrorSamples, _mirrorVideo, _mirrorBytes;
     double _fileDeadline;
-    BOOL _watchingFile;
+    BOOL _watchingFile, _mirrorFailed;
     void (^_fileDone)(void);
     SFLowerThird *_lowerThird;
     SFTitleTally *_titleTally;
@@ -156,6 +231,11 @@ bool sf_movie_flight_selftest(void) {
     uint64_t _progress;
     int64_t _rehearsalSlot;
     SFMovieOpening *_opening;
+    SFVideoProfile _profile;
+    SFRecordConfig _config;
+    NSString *_extension;
+    uint64_t _partMaxBytes;
+    BOOL _decoupledRelay, _shareMovieSamples;
     id _openingImages[SFOpeningPictures];
     CMTime _openingTimes[SFOpeningPictures], _openingDurations[SFOpeningPictures];
     NSUInteger _openingCount;
@@ -168,6 +248,11 @@ bool sf_movie_flight_selftest(void) {
         return nil;
     _queue = queue;
     _relay = relay;
+    _profile = SFDefaultBGRAProfile();
+    _config = SFDefaultRecordConfig(_profile);
+    _extension = @"mp4";
+    _partMaxBytes = _config.partMaxBytes;
+    _shareMovieSamples = relay && !relay.adaptive;
     _withAudio = audio;
     _pendingAudio = [NSMutableArray array];
     _origin = _sourceOrigin = _lastVideo = _lastAudio = kCMTimeInvalid;
@@ -177,8 +262,54 @@ bool sf_movie_flight_selftest(void) {
 
 - (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue
          openingFault:(SFProblem)fault relay:(SFRelay *)relay {
+    return [self initAt:url audio:audio queue:queue openingFault:fault relay:relay
+                profile:SFDefaultBGRAProfile()];
+}
+
+- (instancetype)initAt:(NSURL *)url audio:(BOOL)audio queue:(dispatch_queue_t)queue
+         openingFault:(SFProblem)fault relay:(SFRelay *)relay profile:(SFVideoProfile)profile {
+    SFVideoProfile valid = SFProfileValid(profile) ? profile : SFDefaultBGRAProfile();
+    return [self initAt:url audio:audio queue:queue openingFault:fault relay:relay
+                profile:valid config:SFDefaultRecordConfig(valid) mirrorDir:nil];
+}
+
+- (instancetype)initAt:(NSURL *)url
+                 audio:(BOOL)audio
+                 queue:(dispatch_queue_t)queue
+          openingFault:(SFProblem)fault
+                 relay:(SFRelay *)relay
+               profile:(SFVideoProfile)profile
+                config:(SFRecordConfig)config
+             mirrorDir:(NSURL *)mirrorDir {
     if (!(self = [self initAudio:audio queue:queue relay:relay]))
         return nil;
+    _profile = SFProfileValid(profile) ? profile : SFDefaultBGRAProfile();
+    if (config.codec > SFArchiveProRes422)
+        config = SFDefaultRecordConfig(_profile);
+    _config = config;
+    _extension = (config.codec >= SFArchiveProRes422Proxy) ? @"mov" : @"mp4";
+    _partMaxBytes =
+        config.partMaxBytes ? config.partMaxBytes : (uint64_t)3500 * 1024 * 1024;
+    _mirrorDir = mirrorDir;
+    SFVideoProfile feedProfile =
+        SFProfileValid(config.streamProfile) ? config.streamProfile : _profile;
+    BOOL feedHdr = (feedProfile.pixelFormat == SFPixelP010 ||
+                    feedProfile.colourSpace != SFColourRec709);
+    if (feedHdr) {
+        feedProfile.pixelFormat = SFPixelNV12;
+        feedProfile.colourSpace = SFColourRec709;
+    }
+    BOOL captureHdr = (_profile.pixelFormat == SFPixelP010 ||
+                       _profile.colourSpace != SFColourRec709);
+    BOOL exactH264Match =
+        (config.codec == SFArchiveH264 && config.streamCodec == SFStreamH264 && !captureHdr &&
+         feedProfile.width == _profile.width && feedProfile.height == _profile.height &&
+         feedProfile.fpsNum == _profile.fpsNum && feedProfile.fpsDen == _profile.fpsDen);
+    _decoupledRelay = !exactH264Match;
+    if (relay)
+        relay.profile = feedProfile;
+    BOOL adaptive = relay.adaptive;
+    _shareMovieSamples = relay != nil && !adaptive && !_decoupledRelay;
     if (fault == SFHardware && !relay) {
         [self encoderFailed:SFHardware];
         return self;
@@ -186,12 +317,19 @@ bool sf_movie_flight_selftest(void) {
     _url = url;
     if (fault == SFWrite)
         [self movieFailed:SFWrite];
-    BOOL stream = relay != nil, adaptive = relay.adaptive;
+    BOOL stream = relay != nil;
+    SFVideoProfile localProfile = _profile;
+    uint32_t localCodec = config.codec;
+    uint32_t localRate = config.bitrateBps;
+    uint32_t streamRate =
+        relay.initialBitrate ? relay.initialBitrate : SFDefaultBitrateForProfile(feedProfile);
+    BOOL streamHevc = relay.preferHevc;
     [self prepare:^(SFMovieOpening *job) {
         if (fault != SFHardware)
-            job->local = SFEncoder();
-        if (stream && (adaptive || !job->local) && !atomic_load(&job->cancelled))
-            job->feed = SFEncoder();
+            job->local = SFEncoderForArchive(localProfile, localCodec, localRate);
+        if (stream && (adaptive || !job->local || self->_decoupledRelay) &&
+            !atomic_load(&job->cancelled))
+            job->feed = SFEncoderForProfile(feedProfile, streamRate, streamHevc);
     }];
     return self;
 }
@@ -222,7 +360,7 @@ bool sf_movie_flight_selftest(void) {
     _hardware = _encoder != NULL;
     if (!_encoder)
         [self encoderFailed:SFHardware];
-    if ((_relay.adaptive || !_encoder) && [_relay adoptOpeningEncoder:job->feed])
+    if ((_relay.adaptive || !_encoder || _decoupledRelay) && [_relay adoptOpeningEncoder:job->feed])
         job->feed = NULL;
     for (NSUInteger i = 0; i < _openingCount; ++i) {
         if (!_problem)
@@ -324,25 +462,90 @@ bool sf_movie_flight_selftest(void) {
 - (void)fileProgress {
     if (_fileDone)
         return; // Acknowledgements cannot extend the finalisation deadline.
-    _fileDeadline = (_fileAudio || _fileVideo) ? NSProcessInfo.processInfo.systemUptime + 2. : 0;
+    _fileDeadline = (_fileAudio || _fileVideo) ? NSProcessInfo.processInfo.systemUptime + 4. : 0;
     [self watchFile];
+}
+
+- (void)writeMirrorSample:(CMSampleBufferRef)sample audio:(BOOL)audio {
+    if (!_mirrorDir || _mirrorFailed)
+        return;
+    if (!_mirrorFile) {
+        _mirrorFile = [[SFMovieFile alloc] initInDir:_mirrorDir
+                                           extension:_extension
+                                        partMaxBytes:_partMaxBytes
+                                               audio:_withAudio
+                                               stall:SFWriterNormal];
+        if (!_mirrorFile) {
+            _mirrorFailed = YES;
+            return;
+        }
+        _mirrorFile.fpsNum = _profile.fpsNum ? _profile.fpsNum : 30;
+        _mirrorFile.fpsDen = _profile.fpsDen ? _profile.fpsDen : 1;
+    }
+    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
+    size_t bytes = data ? CMBlockBufferGetDataLength(data) : 0;
+    NSUInteger frames = audio ? CMSampleBufferGetNumSamples(sample) : 0;
+    if (!bytes || bytes > 64 * 1024 * 1024 - _mirrorBytes || (audio && _mirrorAudio >= 512) ||
+        frames > 48000 - _mirrorSamples || (!audio && _mirrorVideo >= 90)) {
+        _mirrorFailed = YES;
+        [_mirrorFile abandon];
+        _mirrorFile = nil;
+        return;
+    }
+    _mirrorBytes += bytes;
+    _mirrorSamples += frames;
+    if (audio)
+        _mirrorAudio++;
+    else
+        _mirrorVideo++;
+    CMTime origin = _origin;
+    dispatch_queue_t queue = _queue;
+    __weak SFMovie *movie = self;
+    [_mirrorFile append:sample audio:audio origin:origin completion:^(SFProblem result) {
+        dispatch_async(queue, ^{
+            SFMovie *owner = movie;
+            if (!owner || !owner->_mirrorFile)
+                return;
+            owner->_mirrorBytes -= bytes;
+            owner->_mirrorSamples -= frames;
+            if (audio)
+                owner->_mirrorAudio--;
+            else
+                owner->_mirrorVideo--;
+            if (result != SFOK) {
+                owner->_mirrorFailed = YES;
+                [owner->_mirrorFile abandon];
+                owner->_mirrorFile = nil;
+            }
+        });
+    }];
 }
 
 - (void)writeSample:(CMSampleBufferRef)sample audio:(BOOL)audio {
     if (!_file) {
-        _file = [[SFMovieFile alloc] initAt:_url audio:_withAudio stall:_simulateWriterStall];
+        _file = [[SFMovieFile alloc] initInDir:_url
+                                     extension:_extension
+                                  partMaxBytes:_partMaxBytes
+                                         audio:_withAudio
+                                         stall:_simulateWriterStall];
         if (!_file) {
             [self movieFailed:SFOverrun];
             return;
         }
+        _file.fpsNum = _profile.fpsNum ? _profile.fpsNum : 30;
+        _file.fpsDen = _profile.fpsDen ? _profile.fpsDen : 1;
     }
-    // The opening audio allowance covers 2 s at 48 kHz, including very
-    // small mixer callbacks. Count H.264 bytes as well as picture slots.
+    // WAV-first protection: shed local video if disk stalls accumulate.
+    if (_withAudio && !audio && _fileVideo >= 150) {
+        [self movieFailed:SFOverrun];
+        return;
+    }
+    // Bounded RAM buffer absorbs SD card wear-levelling pauses up to 128 MiB / 180 frames.
     CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
     size_t bytes = data ? CMBlockBufferGetDataLength(data) : 0;
     NSUInteger frames = audio ? CMSampleBufferGetNumSamples(sample) : 0;
-    if (!bytes || bytes > 8 * 1024 * 1024 - _fileBytes || (audio && _fileAudio >= 1024) ||
-        frames > 96000 - _fileSamples || (!audio && _fileVideo >= 16)) {
+    if (!bytes || bytes > 128 * 1024 * 1024 - _fileBytes || (audio && _fileAudio >= 1024) ||
+        frames > 96000 - _fileSamples || (!audio && _fileVideo >= 180)) {
         [self movieFailed:SFOverrun];
         return;
     }
@@ -386,6 +589,13 @@ bool sf_movie_flight_selftest(void) {
 }
 
 - (void)finishFile:(void (^)(void))done {
+    if (_mirrorFile) {
+        SFMovieFile *mirror = _mirrorFile;
+        _mirrorFile = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [mirror finish:^(BOOL _unused) { (void)_unused; }];
+        });
+    }
     if (!_file) {
         done();
         return;
@@ -440,6 +650,7 @@ bool sf_movie_flight_selftest(void) {
 
 - (void)dealloc {
     [_file abandon];
+    [_mirrorFile abandon];
     if (_opening)
         atomic_store(&_opening->cancelled, true);
     SFRetireEncoder(_encoder, NO);
@@ -484,6 +695,7 @@ bool sf_movie_flight_selftest(void) {
     if (_problem || _movieIssue)
         return;
     [self writeSample:sample audio:YES];
+    [self writeMirrorSample:sample audio:YES];
 }
 
 - (void)drainPendingAudio {
@@ -587,13 +799,15 @@ bool sf_movie_flight_selftest(void) {
     _encoded = YES;
     if (_problem)
         return;
-    if (!_relay.adaptive)
+    if (_shareMovieSamples)
         [(_relay ?: _retiringRehearsal) offer:sample audio:NO origin:_origin];
     if (!_movieIssue) {
         if (_simulateMovieFailure && _milliseconds >= 2000)
             [self movieFailed:SFWrite];
-        else
+        else {
             [self writeSample:sample audio:NO];
+            [self writeMirrorSample:sample audio:NO];
+        }
     }
     [self drainPendingAudio];
 }
@@ -620,6 +834,11 @@ bool sf_movie_flight_selftest(void) {
             _origin = pts;
     }
     _lastVideo = pts;
+    if (_config.avSyncOffsetMs != 0) {
+        pts = CMTimeAdd(pts, CMTimeMake(_config.avSyncOffsetMs, 1000));
+        if (_withAudio && CMTimeCompare(pts, _origin) < 0)
+            return;
+    }
     // A rehearsal normally uses these same encoded pictures. Skip
     // collisions on its millisecond clock before creating a reference
     // picture. Throwing away a compressed sample would corrupt the GOP.
@@ -639,9 +858,9 @@ bool sf_movie_flight_selftest(void) {
         ((_simulateEncoderFailure && _milliseconds >= 1000) ||
          movieEncoderStalled(_inFlight, _progress, now)))
         [self encoderFailed:SFHardware];
-    BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive));
+    BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive || _decoupledRelay));
     BOOL localEncode = !localPaused && _inFlight < 16 && !_simulateBusy;
-    BOOL relayEncode = _relay && (_relay.adaptive || _encoderFailed);
+    BOOL relayEncode = _relay && (_relay.adaptive || _encoderFailed || _decoupledRelay);
     CVPixelBufferRef composited =
         !_programmeCard && (localEncode || relayEncode) ? [_lowerThird composite:pixel at:pts] : NULL;
     if (_titleTally && (localEncode || relayEncode)) {
@@ -681,9 +900,9 @@ bool sf_movie_flight_selftest(void) {
 }
 
 - (void)submitPicture:(CVPixelBufferRef)programme time:(CMTime)pts duration:(CMTime)duration {
-    BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive));
+    BOOL localPaused = _encoderFailed || (_movieIssue && (!_relay || _relay.adaptive || _decoupledRelay));
     BOOL localEncode = !localPaused && _inFlight < 16 && !_simulateBusy;
-    BOOL relayEncode = _relay && (_relay.adaptive || _encoderFailed);
+    BOOL relayEncode = _relay && (_relay.adaptive || _encoderFailed || _decoupledRelay);
     if (relayEncode)
         [_relay video:programme time:pts duration:duration origin:_origin];
     if (localPaused) {

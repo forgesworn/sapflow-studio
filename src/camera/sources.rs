@@ -1,24 +1,19 @@
-//! Deliberate live camera switching on macOS while keeping the selected sound input active.
+//! Deliberate live camera switching across platforms while keeping the selected sound input active.
 use super::*;
-#[cfg(any(target_os = "macos", test))]
 use std::sync::{Arc, Mutex, mpsc};
-#[cfg(target_os = "macos")]
 use studio_video::CameraSwitch;
 
-#[cfg(any(target_os = "macos", test))]
 const SWITCH_EXPLANATION: &str = "Keeps the current camera live until the next is ready, using the holding picture only if needed. Live sound continues.";
 
 // One outstanding discovery per UI context, including across a change of
 // preview. The worker only enumerates devices. It owns no camera session
 // and never takes the receiver lock or changes which device is live.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone)]
 struct Refresh {
     session: u64,
     result: Arc<Mutex<mpsc::Receiver<Vec<Device>>>>,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl Refresh {
     fn start(
         session: u64,
@@ -42,7 +37,6 @@ impl Refresh {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PickerState {
     session_id: u64,
@@ -51,7 +45,6 @@ struct PickerState {
     local_error: Option<&'static str>,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl PickerState {
     fn sync_session(&mut self, session_id: u64) {
         if self.session_id != session_id {
@@ -104,7 +97,6 @@ impl PickerState {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn sync_active_index<T>(
     cameras: &[T],
     active_index: &mut Option<usize>,
@@ -119,7 +111,6 @@ fn sync_active_index<T>(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn reconcile_camera_list<T>(
     current: &mut Vec<T>,
     active_index: &mut Option<usize>,
@@ -149,7 +140,6 @@ fn reconcile_camera_list<T>(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn switch_invalidates_rehearsal(state: &CameraSwitch) -> bool {
     matches!(
         state,
@@ -159,7 +149,6 @@ fn switch_invalidates_rehearsal(state: &CameraSwitch) -> bool {
     )
 }
 
-#[cfg(target_os = "macos")]
 fn switch_notice(state: &CameraSwitch, holding_picture: bool) -> Option<(Color32, String)> {
     match state {
         CameraSwitch::Idle => None,
@@ -230,11 +219,6 @@ fn switch_notice(state: &CameraSwitch, holding_picture: bool) -> Option<(Color32
 }
 
 impl Camera {
-    #[cfg(not(target_os = "macos"))]
-    #[allow(dead_code)]
-    pub(super) fn switcher(&mut self, _ui: &mut Ui) {}
-
-    #[cfg(target_os = "macos")]
     pub(super) fn switcher(&mut self, ui: &mut Ui) {
         if self.video.is_none()
             || self.status.finished()
@@ -559,7 +543,6 @@ mod tests {
         assert!(!sync_active_index(&list, &mut active, "missing", |e| e.id));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn switch_notice_explains_holding_and_rollback_states() {
         assert!(SWITCH_EXPLANATION.contains("current camera live"));
@@ -612,25 +595,33 @@ mod tests {
         let stayed_format = switch_notice(
             &CameraSwitch::Stayed {
                 target: Some("Stage iPhone".into()),
-                reason: "cannot supply 720p video",
+                reason: "cannot supply the selected video format",
             },
             false,
         )
         .unwrap();
         assert_eq!(stayed_format.0, GOLD);
-        assert!(stayed_format.1.contains("cannot supply 720p video"));
+        assert!(
+            stayed_format
+                .1
+                .contains("cannot supply the selected video format")
+        );
         assert!(stayed_format.1.contains("Staying on the current camera"));
 
         let rolled_back = switch_notice(
             &CameraSwitch::RolledBack {
                 target: Some("Stage iPhone".into()),
-                reason: "cannot supply 720p video",
+                reason: "cannot supply the selected video format",
             },
             false,
         )
         .unwrap();
         assert_eq!(rolled_back.0, GOLD);
-        assert!(rolled_back.1.contains("cannot supply 720p video"));
+        assert!(
+            rolled_back
+                .1
+                .contains("cannot supply the selected video format")
+        );
         assert!(rolled_back.1.contains("Returned to the previous camera"));
 
         let failed = switch_notice(
@@ -664,7 +655,6 @@ mod tests {
         assert!(picker.observe_active("cam-1"));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn switch_outcome_invalidates_rehearsal_only_when_camera_changed_or_interrupted() {
         assert!(!switch_invalidates_rehearsal(&CameraSwitch::Idle));
@@ -680,7 +670,7 @@ mod tests {
         }));
         assert!(switch_invalidates_rehearsal(&CameraSwitch::RolledBack {
             target: Some("Stage iPhone".into()),
-            reason: "cannot supply 720p video",
+            reason: "cannot supply the selected video format",
         }));
         assert!(switch_invalidates_rehearsal(
             &CameraSwitch::RollbackFailed {

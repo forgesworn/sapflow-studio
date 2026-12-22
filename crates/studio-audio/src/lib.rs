@@ -7,7 +7,11 @@ mod drive;
 pub use alerts::{Alerts, Quiet, Report, Warning};
 use buffer::DISK;
 pub use buffer::{BackupStatus, WavProgress, WavQueue};
-pub use drive::{Drive, FolderCheck, check_folder, check_movie_space};
+pub use drive::{
+    Drive, DriveQualification, FolderCheck, SpeedClass, check_combined_space, check_folder,
+    check_movie_space, combined_bytes_per_sec, qualify_drive, qualify_drive_sized,
+    recording_seconds,
+};
 pub mod headphones;
 mod input;
 mod measurement;
@@ -32,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 pub use take::{Format, WavWriter, pcm24, recover};
-pub use tracks::{Audience, STEMS, TrackStatus, Tracks};
+pub use tracks::{Audience, STEMS, StemName, TrackStatus, Tracks};
 
 #[derive(Clone, PartialEq)]
 pub enum Source {

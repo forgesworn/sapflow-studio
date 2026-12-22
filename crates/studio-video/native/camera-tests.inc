@@ -217,6 +217,7 @@
 // Native selftests live in plain static C functions (not SFCamera ObjC methods)
 // so release binaries can dead-strip them when sf_*_selftest symbols are unused.
 SFSwitchSnapshot sf_switch_snapshot(void *session, uint64_t known_seq, char **active_camera);
+bool sf_cut_card_sized(void *session, const uint8_t *bgra, size_t width, size_t height, size_t len);
 
 static CMSampleBufferRef makeTestVideoSample(size_t width, size_t height, uint8_t b, uint8_t g,
                                              uint8_t r, CMTime pts) CF_RETURNS_RETAINED {
@@ -368,6 +369,7 @@ static SFTestSwitchCamera *sfTestSwitchFixture(NSString *cameraID, SFTestCapture
     fixture->_observers = [NSMutableArray array];
     fixture->_camera = [cameraID copy];
     fixture->_publishedCamera = [cameraID copy];
+    fixture->_profile = SFDefaultBGRAProfile();
     fixture->_mic = @"mic-1";
     fixture->_inputChannels = 2;
     fixture->_useFakeTime = YES;
@@ -1315,6 +1317,7 @@ static SFCamera *sfTestConnectFixture(NSString *cameraID, NSString *micID) {
     fixture->_observers = [NSMutableArray array];
     fixture->_camera = [cameraID copy];
     fixture->_publishedCamera = [cameraID copy];
+    fixture->_profile = SFDefaultBGRAProfile();
     fixture->_mic = [micID copy];
     fixture->_state.audio = micID != nil;
     fixture->_published = fixture->_state;
@@ -2569,5 +2572,125 @@ bool sf_switch_recording_timing_and_skew_selftest(void) {
 bool sf_switch_stall_starvation_refusal_and_adoption_selftest(void) {
     @autoreleasepool {
         return sfTestSwitchStallStarvationRefusalAndAdoption();
+    }
+}
+
+int sf_dynamic_video_selftest(void) {
+    @autoreleasepool {
+        const SFVideoProfile profiles[] = {
+            {1280, 720, 30, 1, SFPixelNV12, SFColourRec709},
+            {1920, 1080, 60, 1, SFPixelNV12, SFColourRec709},
+            {3840, 2160, 60, 1, SFPixelNV12, SFColourRec709},
+            {3840, 2160, 60, 1, SFPixelP010, SFColourRec2020HLG},
+        };
+        for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+            SFVideoProfile profile = profiles[i];
+            if (!SFProfileValid(profile))
+                return (int)(10 + i);
+            SFTestCaptureSession *sessA = nil;
+            SFTestVideoOutput *outA = nil;
+            SFTestCaptureSession *audSess = nil;
+            SFTestSwitchCamera *cam = sfTestSwitchFixture(@"test-cam", &sessA, &outA, &audSess);
+            if (!cam)
+                return (int)(20 + i);
+            cam->_profile = profile;
+            SFTestMovie *movie = [[SFTestMovie alloc] initWithQueue:cam->_queue];
+            dispatch_sync(cam->_queue, ^{
+                cam->_movie = (SFMovie *)(id)movie;
+                [cam publish];
+            });
+
+            CVPixelBufferRef frame = SFPatternForProfile((int64_t)i, profile);
+            if (!frame) {
+                [cam close];
+                sfTestClosed(cam);
+                return (int)(30 + i);
+            }
+            if (![cam isValidVideoPixel:frame]) {
+                CVPixelBufferRelease(frame);
+                [cam close];
+                sfTestClosed(cam);
+                return (int)(40 + i);
+            }
+            __block SFStatus st = {0};
+            dispatch_sync(cam->_queue, ^{
+                [cam emitLiveVideo:frame
+                              time:kCMTimeZero
+                          duration:CMTimeMake((int32_t)profile.fpsDen, (int32_t)profile.fpsNum)
+                                at:100.1
+                     commitOutcome:NO
+                           outcome:SFSwitchOutcomeIdle
+                           problem:SFOK];
+                st = [cam read:NULL after:0];
+            });
+            CVPixelBufferRelease(frame);
+            if (st.preview < 2) {
+                [cam close];
+                sfTestClosed(cam);
+                return (int)(50 + i);
+            }
+
+            // Verify mismatched dimensions fail isValidVideoPixel.
+            CVPixelBufferRef wrongSize = SFPatternForProfile(0, (SFVideoProfile){
+                profile.width == 1280 ? 1920 : 1280,
+                profile.height == 720 ? 1080 : 720,
+                30, 1, profile.pixelFormat, profile.colourSpace
+            });
+            if (!wrongSize || [cam isValidVideoPixel:wrongSize]) {
+                if (wrongSize) CVPixelBufferRelease(wrongSize);
+                [cam close];
+                sfTestClosed(cam);
+                return (int)(60 + i);
+            }
+            CVPixelBufferRelease(wrongSize);
+
+            // Verify HDR refuses 8-bit frames.
+            if (profile.pixelFormat == SFPixelP010) {
+                CVPixelBufferRef eightBit = SFPatternForProfile(0, (SFVideoProfile){
+                    profile.width, profile.height, 60, 1, SFPixelNV12, SFColourRec709
+                });
+                if (!eightBit || [cam isValidVideoPixel:eightBit]) {
+                    if (eightBit) CVPixelBufferRelease(eightBit);
+                    [cam close];
+                    sfTestClosed(cam);
+                    return (int)(70 + i);
+                }
+                CVPixelBufferRelease(eightBit);
+            }
+
+            // Verify holding picture matches profile geometry and format.
+            CVPixelBufferRef hold = SFHoldingPictureForProfile(profile);
+            if (!hold || CVPixelBufferGetWidth(hold) != profile.width ||
+                CVPixelBufferGetHeight(hold) != profile.height ||
+                ![cam isValidVideoPixel:hold]) {
+                if (hold) CVPixelBufferRelease(hold);
+                [cam close];
+                sfTestClosed(cam);
+                return (int)(80 + i);
+            }
+            CVPixelBufferRelease(hold);
+
+            // Verify sized card cut succeeds cleanly without blocking.
+            size_t cardBytes = (size_t)profile.width * profile.height * 4;
+            uint8_t *bgra = malloc(cardBytes);
+            if (!bgra) {
+                [cam close];
+                sfTestClosed(cam);
+                return (int)(90 + i);
+            }
+            memset(bgra, 128, cardBytes);
+            bool cutOk = sf_cut_card_sized((__bridge void *)cam, bgra, profile.width,
+                                           profile.height, cardBytes);
+            free(bgra);
+            if (!cutOk) {
+                [cam close];
+                sfTestClosed(cam);
+                return (int)(100 + i);
+            }
+            [cam close];
+            if (!sfTestClosed(cam))
+                return (int)(110 + i);
+        }
+        return 0;
     }
 }

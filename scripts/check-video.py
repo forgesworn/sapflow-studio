@@ -20,7 +20,8 @@ def decode(*args):
 
 def check(root, interrupted=False, silent=False, skipped=()):
     [directory] = root.glob("Video test *")
-    path = str(root / "Recovered.mp4" if interrupted else directory / "Video.mp4")
+    default_movie = directory / ("Video-001.mp4" if (directory / "Video-001.mp4").exists() else "Video.mp4")
+    path = str(root / "Recovered.mp4" if interrupted else default_movie)
     [cue] = [json.loads(line) for line in (directory / "Cues.jsonl").read_text().splitlines()]
     assert cue["title"]=="Test cue" and 1200<=cue["movie_ms"]<=2000, cue
     # This fixture delivers one 1600-sample audio block and one picture
@@ -119,8 +120,11 @@ def stereo(path):
 
 def measure(path, label, minimum, silent=False, cue=None, stream=False, skipped=()):
     streams = json.loads(decode("ffprobe","-v","error","-show_streams","-of","json",path))["streams"]
-    assert len(streams)==(1 if silent else 2)
-    video = next(s for s in streams if s["codec_name"]=="h264")
+    av = [s for s in streams if s.get("codec_tag_string") != "tmcd"]
+    assert len(av)==(1 if silent else 2)
+    if label == "Finished MP4":
+        assert any(s.get("codec_tag_string") == "tmcd" for s in streams), streams
+    video = next(s for s in av if s.get("codec_name")=="h264")
     assert (video["width"],video["height"])==(1280,720)
     times = [float(f["best_effort_timestamp_time"]) for f in json.loads(decode(
         "ffprobe","-v","error","-select_streams","v:0","-show_frames",
@@ -147,7 +151,7 @@ def measure(path, label, minimum, silent=False, cue=None, stream=False, skipped=
     if silent:
         print(f"{label}: {len(times)} video frames and no sound track")
         return count
-    audio = next(s for s in streams if s["codec_name"]=="aac")
+    audio = next(s for s in av if s.get("codec_name")=="aac")
     assert (audio["sample_rate"],audio["channels"])==("48000",2)
     stereo(path)
     packets = json.loads(decode("ffprobe","-v","error","-select_streams","a:0",
@@ -194,10 +198,11 @@ def run(executable):
                 proc.kill()
                 proc.wait(timeout=4)
         root = Path(tmp)
-        [source] = root.glob("Video test */Video.mp4")
+        files = list(root.glob("Video test */Video-001.mp4")) or list(root.glob("Video test */Video.mp4"))
+        [source] = files
         original = source.read_bytes()
         streams = json.loads(decode("ffprobe","-v","error","-show_streams","-of","json",str(source)))["streams"]
-        print("Interrupted durations", [(s["codec_name"],s["duration"]) for s in streams])
+        print("Interrupted durations", [(s.get("codec_name", s.get("codec_tag_string")), s.get("duration")) for s in streams])
         subprocess.run([executable,"--recover",str(source),str(root/"Recovered.mp4")],timeout=25,check=True)
         assert source.read_bytes()==original
         check(root,interrupted=True)

@@ -120,9 +120,11 @@ impl Camera {
         }
         let session = self.session.as_mut().unwrap();
         #[cfg(target_os = "macos")]
-        let missing = (!self.status.camera_switching()).then_some(self.status.camera_absent());
+        let video_stopped = false;
         #[cfg(not(target_os = "macos"))]
-        let missing = Some(self.status.video_error.is_some());
+        let video_stopped = self.status.video_error.is_some();
+        let missing = (!self.status.camera_switching())
+            .then_some(self.status.camera_absent() || video_stopped);
         let stream = session.stream_status();
         let master = session.master_status();
         let drive = session.drive();

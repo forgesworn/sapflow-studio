@@ -581,6 +581,7 @@ mod tests {
         route: ChannelRoute::Pair { left: 4, right: 3 },
         tracks: Tracks {
             dry: [1, 3, 5, 6],
+            dry_names: [crate::StemName::EMPTY; crate::STEMS],
             audience: Some(Audience {
                 channel: 6,
                 db: -12,

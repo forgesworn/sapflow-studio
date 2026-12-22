@@ -2,19 +2,17 @@
 //! cards, the independent WAV recorder and the OBS control connection.
 use super::*;
 use studio_video::{Device, Input, MasterStatus, PREVIEW_BYTES, PREVIEW_SIZE, Session, Status};
+mod bundle;
 mod cards;
 mod connections;
 mod continuity;
 mod gig;
 mod mix;
 mod output;
-#[cfg(target_os = "macos")]
 #[path = "remote.rs"]
 mod remote;
 mod soundcheck;
-#[cfg(target_os = "macos")]
 mod sources;
-#[cfg(target_os = "macos")]
 mod titles;
 mod venue;
 use output::ServerForm;
@@ -41,9 +39,7 @@ fn custom_programme(status: studio_audio::programme::Status) -> bool {
 }
 
 pub struct Camera {
-    #[cfg(target_os = "macos")]
     remote: remote::Remote,
-    #[cfg(target_os = "macos")]
     titles: titles::Titles,
     mode: Mode,
     cards: cards::Cards,
@@ -54,6 +50,8 @@ pub struct Camera {
     mics: Vec<Device>,
     video: Option<usize>,
     sound: Option<usize>,
+    profile: studio_video::VideoProfile,
+    record_config: studio_video::RecordConfig,
     session: Option<Session>,
     backup: backup::Backup,
     status: Status,
@@ -65,6 +63,11 @@ pub struct Camera {
     marks: Vec<(u64, String)>,
     recovery: Option<std::thread::JoinHandle<Result<u64, &'static str>>>,
     recovered_ms: Option<u64>,
+    chapter_note: Option<(String, Color32)>,
+    calibrator: Option<studio_video::sync_cal::SyncCalibrator>,
+    calibrator_started: Instant,
+    bundle_note: Option<(&'static str, Color32)>,
+    pending_bundle_mix: Option<(u16, u32, studio_audio::programme::Mix)>,
     message: Option<&'static str>,
     confirm: bool,
     discard: Option<Discard>,
@@ -98,9 +101,7 @@ impl Camera {
             studio_video::devices().into_iter().partition(|d| d.audio)
         };
         let mut desk = Self {
-            #[cfg(target_os = "macos")]
             remote: Default::default(),
-            #[cfg(target_os = "macos")]
             titles: Default::default(),
             mode: Mode::Camera,
             cards: Default::default(),
@@ -111,6 +112,8 @@ impl Camera {
             cameras,
             mics,
             sound: None,
+            profile: studio_video::VideoProfile::default(),
+            record_config: studio_video::RecordConfig::default(),
             session: None,
             backup: Default::default(),
             status: Status::default(),
@@ -122,6 +125,11 @@ impl Camera {
             marks: vec![],
             recovery: None,
             recovered_ms: None,
+            chapter_note: None,
+            calibrator: None,
+            calibrator_started: Instant::now(),
+            bundle_note: None,
+            pending_bundle_mix: None,
             message: None,
             confirm: false,
             discard: None,
@@ -165,7 +173,10 @@ impl Camera {
         };
         self.message = None;
         self.recovered_ms = None;
-        match Session::open(source) {
+        self.chapter_note = None;
+        self.bundle_note = None;
+        self.cards.set_target(self.profile.dimensions());
+        match Session::open_with_profile(source, self.profile) {
             Ok(s) => {
                 self.session = Some(s);
                 self.offer_check = self.mode != Mode::Camera;
@@ -200,10 +211,10 @@ impl Camera {
         self.cue.clear();
         self.marks.clear();
         self.incidents = Default::default();
+        self.remote = Default::default();
+        self.titles = Default::default();
         #[cfg(target_os = "macos")]
         {
-            self.remote = Default::default();
-            self.titles = Default::default();
             self.playback = None;
             self.playback_note = None;
         }
@@ -214,22 +225,34 @@ impl Camera {
         self.viewer = None;
         self.listener = None;
         self.confirm = false;
+        self.chapter_note = None;
+        self.calibrator = None;
+        self.bundle_note = None;
+        self.pending_bundle_mix = None;
         self.message = None;
     }
 
-    #[cfg(target_os = "macos")]
     fn recover(&mut self) {
         let Some(source) = rfd::FileDialog::new()
             .set_title("Choose an interrupted Studio recording")
-            .add_filter("Studio video", &["mp4"])
+            .add_filter("Studio video", &["mp4", "mov", "mkv"])
             .pick_file()
         else {
             return;
         };
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let (default_name, filter_label, filter_ext) = match ext.as_deref() {
+            Some("mkv") => ("Recovered.mkv", "MKV", "mkv"),
+            Some("mov") => ("Recovered.mov", "MOV", "mov"),
+            _ => ("Recovered.mp4", "MP4", "mp4"),
+        };
         let Some(destination) = rfd::FileDialog::new()
-            .set_title("Save recovered video as a new MP4")
-            .set_file_name("Recovered.mp4")
-            .add_filter("MP4", &["mp4"])
+            .set_title("Save recovered video as a new file")
+            .set_file_name(default_name)
+            .add_filter(filter_label, &[filter_ext])
             .save_file()
         else {
             return;
@@ -326,6 +349,17 @@ impl Camera {
             }
         } else if self.status.preview > old {
             self.last_image = Instant::now();
+            if !self.has_take()
+                && !self.status.finished()
+                && let Some(cal) = &mut self.calibrator
+            {
+                let audio_peak = self.status.peak.max(self.status.peak_right);
+                cal.observe(
+                    self.calibrator_started.elapsed().as_millis() as u64,
+                    &self.pixels,
+                    audio_peak,
+                );
+            }
             let image = ColorImage::from_rgba_unmultiplied(PREVIEW_SIZE, &self.pixels);
             if let Some(t) = &mut self.frame {
                 t.set(image, TextureOptions::LINEAR);
@@ -334,6 +368,7 @@ impl Camera {
                     Some(ctx.load_texture("Camera preview", image, TextureOptions::LINEAR));
             }
         }
+        self.try_stage_pending_bundle_mix();
     }
 
     pub fn demo_ready(&self) -> bool {
@@ -348,6 +383,17 @@ impl Camera {
     fn has_take(&self) -> bool {
         self.session.as_ref().and_then(Session::folder).is_some()
     }
+    pub(super) fn begin_graceful_shutdown(&mut self, ctx: &Context) -> bool {
+        if let Some(session) = self.session.as_mut()
+            && !session.stopping()
+            && !self.status.finished()
+        {
+            session.stop();
+        }
+        self.refresh(ctx);
+        self.busy()
+    }
+
     pub fn busy(&self) -> bool {
         self.recovery.is_some() || (self.has_take() && !self.status.finished())
     }
@@ -363,7 +409,6 @@ impl Camera {
     // The native switch can be preparing before the holding picture is
     // visible. Check both stages, including after returning from a picker.
     fn camera_ready(&mut self) -> bool {
-        #[cfg(target_os = "macos")]
         if let Some(session) = self.session.as_mut() {
             let state = session.camera_switch();
             let changed = !matches!(
@@ -379,7 +424,6 @@ impl Camera {
         true
     }
 
-    #[cfg(any(test, target_os = "macos"))]
     fn switch_ready(&mut self, holding_switch: bool, pending: bool, changed: bool) -> bool {
         if holding_switch || pending || changed {
             self.health.rehearsal = None;
@@ -388,7 +432,6 @@ impl Camera {
     }
 
     fn source_name(&self) -> &str {
-        #[cfg(target_os = "macos")]
         if !self.status.finished() {
             if self.status.camera_switching() {
                 return "Holding picture · switching camera";
@@ -440,9 +483,28 @@ impl Camera {
             ui.label("Keep Studio open while it saves the new MP4.");
             return;
         }
-        let before = (self.video, self.sound);
+        let before = (self.video, self.sound, self.profile, self.record_config);
+        ScrollArea::vertical()
+            .id_salt("camera-setup")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                self.setup_controls(ui, before);
+            });
+    }
+
+    fn setup_controls(
+        &mut self,
+        ui: &mut Ui,
+        before: (
+            Option<usize>,
+            Option<usize>,
+            studio_video::VideoProfile,
+            studio_video::RecordConfig,
+        ),
+    ) {
         ui.heading(format!("{} setup", self.mode.name()));
         self.venue_controls(ui);
+        self.bundle_setup_controls(ui);
         ui.add_space(12.);
         ui.strong("Picture");
         ComboBox::from_id_salt("video")
@@ -484,9 +546,168 @@ impl Camera {
                 .color(DIM),
             );
         }
+        ui.add_space(7.);
+        ui.strong("Video format");
+        let prev_profile = self.profile;
+        let format_label = self.profile.label();
+        ComboBox::from_id_salt("video-profile")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(&format_label)
+            .show_ui(ui, |ui| {
+                for (name, preset) in studio_video::VideoProfile::PRESETS {
+                    ui.selectable_value(&mut self.profile, *preset, *name);
+                }
+            })
+            .response
+            .spoken("Video format")
+            .on_hover_text(format_label);
+        if self.profile != prev_profile {
+            if self.profile.is_hdr() && !self.record_config.codec.is_10bit() {
+                self.record_config.codec = studio_video::ArchiveCodec::Hevc10;
+            }
+            let prev_default = studio_video::RecordConfig::for_profile(prev_profile);
+            if self.record_config.preset() != studio_video::StreamPreset::VenueFibre {
+                self.record_config
+                    .set_preset(self.record_config.preset(), self.profile);
+            } else if self.record_config.stream_profile == prev_default.stream_profile {
+                self.record_config.stream_profile =
+                    studio_video::RecordConfig::for_profile(self.profile).stream_profile;
+            }
+        }
+        ui.add_space(5.);
+        ui.strong("Archive codec");
+        let codec_name = self.record_config.codec.name();
+        ComboBox::from_id_salt("archive-codec")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(codec_name)
+            .show_ui(ui, |ui| {
+                for &codec in studio_video::ArchiveCodec::ALL {
+                    let allowed = if cfg!(target_os = "macos") {
+                        !self.profile.is_hdr() || codec.is_10bit()
+                    } else {
+                        !codec.is_prores() && (!self.profile.is_hdr() || codec.is_10bit())
+                    };
+                    if allowed {
+                        ui.selectable_value(&mut self.record_config.codec, codec, codec.name());
+                    }
+                }
+            })
+            .response
+            .spoken("Archive codec")
+            .on_hover_text(codec_name);
+        ui.add_space(5.);
+        ui.strong("Stream preset");
+        let mut preset = self.record_config.preset();
+        let prev_preset = preset;
+        ComboBox::from_id_salt("stream-preset")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(preset.name())
+            .show_ui(ui, |ui| {
+                for &choice in studio_video::StreamPreset::ALL {
+                    ui.selectable_value(&mut preset, choice, choice.name());
+                }
+            })
+            .response
+            .spoken("Stream preset")
+            .on_hover_text(preset.summary());
+        if preset != prev_preset {
+            self.record_config.set_preset(preset, self.profile);
+        }
+        ui.colored_label(DIM, preset.summary());
+        ui.add_space(5.);
+        ui.strong("Stream output");
+        let stream_label = if self.record_config.stream_profile == self.profile {
+            "Match capture".to_owned()
+        } else {
+            self.record_config.stream_profile.label()
+        };
+        ComboBox::from_id_salt("stream-profile")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(&stream_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.record_config.stream_profile,
+                    self.profile,
+                    "Match capture",
+                );
+                ui.selectable_value(
+                    &mut self.record_config.stream_profile,
+                    studio_video::VideoProfile::UHD4K60,
+                    "4K UHD · 60 fps (NV12 SDR)",
+                );
+                ui.selectable_value(
+                    &mut self.record_config.stream_profile,
+                    studio_video::VideoProfile::FHD1080P60,
+                    "1080p · 60 fps (NV12 SDR)",
+                );
+                ui.selectable_value(
+                    &mut self.record_config.stream_profile,
+                    studio_video::VideoProfile::FHD1080P30,
+                    "1080p · 30 fps (NV12 SDR)",
+                );
+                ui.selectable_value(
+                    &mut self.record_config.stream_profile,
+                    studio_video::VideoProfile::HD720P30,
+                    "720p · 30 fps (NV12 SDR)",
+                );
+            })
+            .response
+            .spoken("Stream output")
+            .on_hover_text(stream_label);
+        ui.add_space(5.);
+        ui.strong("Stream audio");
+        let mut aac_bps = self.record_config.audio_bitrate_pref();
+        ComboBox::from_id_salt("stream-audio")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(aac_bps.name())
+            .show_ui(ui, |ui| {
+                for &choice in studio_video::AacBitrate::ALL {
+                    ui.selectable_value(&mut aac_bps, choice, choice.name());
+                }
+            })
+            .response
+            .spoken("Stream audio")
+            .on_hover_text(aac_bps.name());
+        self.record_config.stream_audio_bitrate_bps = aac_bps.bps();
+        ui.add_space(5.);
+        ui.strong("Stream codec");
+        let mut stream_codec = self.record_config.stream_codec_pref();
+        ComboBox::from_id_salt("stream-codec")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(stream_codec.name())
+            .show_ui(ui, |ui| {
+                for &choice in studio_video::StreamCodec::ALL {
+                    ui.selectable_value(&mut stream_codec, choice, choice.name());
+                }
+            })
+            .response
+            .spoken("Stream codec")
+            .on_hover_text(stream_codec.name());
+        self.record_config.stream_codec = stream_codec as u32;
+        ui.add_space(5.);
+        ui.horizontal(|ui| {
+            ui.strong("A/V sync offset");
+            ui.add(
+                DragValue::new(&mut self.record_config.av_sync_offset_ms)
+                    .range(-500..=500)
+                    .suffix(" ms"),
+            )
+            .spoken("A/V sync offset");
+        });
+        ui.colored_label(
+            DIM,
+            "Locked once recording starts. Calibrate in preview with flash + pulse.",
+        );
         ui.add_space(8.);
-        if before != (self.video, self.sound) {
+        if before != (self.video, self.sound, self.profile, self.record_config) {
             self.health.rehearsal = None;
+            self.cards.set_target(self.profile.dimensions());
         }
         let needs_mixer = self.mode == Mode::Gig && self.video.is_some() && self.sound.is_none();
         if needs_mixer {
@@ -500,25 +721,16 @@ impl Camera {
         }
         ui.add_space(8.);
         ui.separator();
-        #[cfg(target_os = "macos")]
-        {
-            if ui.button("Recover MP4…").clicked() {
-                self.recover();
-            }
-            ui.colored_label(
-                DIM,
-                "Save a playable copy of an interrupted Studio take. The original stays intact.",
-            );
+        if ui.button("Recover video…").clicked() {
+            self.recover();
         }
+        ui.colored_label(
+            DIM,
+            "Save a playable copy of an interrupted Studio take. The original stays intact.",
+        );
         #[cfg(not(target_os = "macos"))]
-        {
-            if self.cameras.is_empty() {
-                ui.colored_label(GOLD, "No camera found. Connect one and refresh inputs.");
-            }
-            ui.colored_label(
-                DIM,
-                "Use a 720p MJPEG camera and a drive with plenty of space.",
-            );
+        if self.cameras.is_empty() {
+            ui.colored_label(GOLD, "No camera found. Connect one and refresh inputs.");
         }
     }
 
@@ -543,9 +755,17 @@ impl Camera {
             .session
             .as_mut()
             .unwrap()
-            .record_take(parent, stream, self.backup.folder.as_ref())
+            .record_take_with_config(
+                parent,
+                stream,
+                self.backup.folder.as_ref(),
+                self.record_config,
+                self.backup.mirror_video,
+            )
             .err();
         if self.message.is_none() {
+            self.calibrator = None;
+            self.pending_bundle_mix = None;
             self.audio_mix.lock_for_take();
         }
     }
@@ -713,8 +933,9 @@ impl Camera {
                 )
                 .on_hover_text(host);
                 self.viewer_sound(ui);
+                let aac_kbps = self.record_config.audio_bitrate_pref().bps() / 1000;
                 if status == StreamStatus::AudioOnly {
-                    ui.colored_label(GOLD, "Audio only · 320 kb/s target");
+                    ui.colored_label(GOLD, format!("Audio only · {aac_kbps} kb/s target"));
                     let wait = session.restore_wait();
                     if !wait.is_zero() {
                         ui.label(format!(
@@ -730,14 +951,14 @@ impl Camera {
                         session.restore_video();
                     }
                 } else if let Some(rate) = session.video_target()
-                    && rate < 4_000_000
+                    && rate < self.record_config.initial_stream_bitrate_bps()
                 {
                     ui.colored_label(
                         GOLD,
                         format!("Video reduced · {:.2} Mb/s target", rate as f32 / 1e6),
                     );
                     if self.status.has_audio() {
-                        ui.label("Audio target unchanged · 320 kb/s");
+                        ui.label(format!("Audio target unchanged · {aac_kbps} kb/s"));
                     }
                 }
                 if !self.stopping() && ui.button("Stop sending only").clicked() {
@@ -825,7 +1046,6 @@ impl Camera {
         let finished = status.finished();
         let take = self.has_take();
         let stale = self.last_image.elapsed() > Duration::from_secs(1);
-        #[cfg(target_os = "macos")]
         if let Some(warning) = status.camera_notice() {
             ui.colored_label(GOLD, warning);
         }
@@ -903,7 +1123,6 @@ impl Camera {
         .on_hover_text(self.audio_name());
         if !finished && status.has_audio() && status.preview > 0 {
             self.meters(ui);
-            #[cfg(target_os = "macos")]
             self.switcher(ui);
         }
         if finished && status.has_audio() {
@@ -1036,6 +1255,28 @@ impl Camera {
                 if ui.button("Copy folder path").clicked() {
                     ui.ctx().copy_text(dir.display().to_string());
                 }
+                if dir.join("Cues.jsonl").is_file()
+                    && ui.button("Export chapters…").clicked()
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Choose a new folder name for chapter exports")
+                        .set_file_name("Chapters")
+                        .save_file()
+                {
+                    match studio_video::chapters::export_take_chapters(dir, &dest) {
+                        Ok(summary) => {
+                            self.chapter_note = Some((
+                                format!("Exported {} cues and chapters.", summary.cues),
+                                TEAL,
+                            ));
+                        }
+                        Err(err) => {
+                            self.chapter_note = Some((err.to_owned(), GOLD));
+                        }
+                    }
+                }
+                if let Some((note, colour)) = &self.chapter_note {
+                    ui.colored_label(*colour, note);
+                }
             }
             if ui.button("New take").clicked() {
                 self.reset();
@@ -1057,7 +1298,7 @@ impl Camera {
                 self.choose_folder(false);
             }
             #[cfg(not(target_os = "macos"))]
-            ui.colored_label(DIM, "Motion JPEG files can be large.");
+            ui.colored_label(DIM, "MKV · uses hardware H.264/HEVC when available.");
             if let Some(reason) = issue {
                 ui.colored_label(GOLD, reason);
             }
@@ -1073,8 +1314,57 @@ impl Camera {
                 .add_enabled(can_stream, Button::new("Stream to server…"))
                 .clicked()
             {
-                self.server = Some(ServerForm::default());
+                self.server = Some(ServerForm::for_record_config(self.record_config));
             }
+            ui.add_space(4.);
+            if self.record_config.av_sync_offset_ms != 0 {
+                ui.colored_label(
+                    TEAL,
+                    format!(
+                        "A/V sync offset · {:+} ms",
+                        self.record_config.av_sync_offset_ms
+                    ),
+                );
+            }
+            let calibrating = self.calibrator.is_some();
+            if ui
+                .button(if calibrating {
+                    "Stop calibration"
+                } else {
+                    "Calibrate A/V sync"
+                })
+                .clicked()
+            {
+                if calibrating {
+                    self.calibrator = None;
+                } else {
+                    self.calibrator = Some(studio_video::sync_cal::SyncCalibrator::new());
+                    self.calibrator_started = Instant::now();
+                }
+            }
+            if let Some(cal) = &self.calibrator {
+                if let Some(ms) = cal.measured_offset_ms() {
+                    ui.colored_label(
+                        TEAL,
+                        format!("Measured {:+} ms ({} pairs)", ms, cal.sample_count()),
+                    );
+                    if ui.button(format!("Apply {:+} ms", ms)).clicked() {
+                        self.record_config.av_sync_offset_ms = ms;
+                        self.calibrator = None;
+                    }
+                } else {
+                    ui.colored_label(
+                        DIM,
+                        format!(
+                            "Listening for flash + pulse… ({}/{})",
+                            cal.sample_count(),
+                            studio_video::sync_cal::SyncCalibrator::REQUIRED_SAMPLES
+                        ),
+                    );
+                }
+            }
+            ui.add_space(4.);
+            self.bundle_export_button(ui);
             ui.separator();
             if ui.button("Change inputs").clicked() {
                 if self.protected_mix() {
@@ -1085,7 +1375,6 @@ impl Camera {
                 return;
             }
         }
-        #[cfg(target_os = "macos")]
         if status.movie_skipped > 0 {
             ui.colored_label(
                 GOLD,
@@ -1105,15 +1394,17 @@ impl Camera {
             ui.separator();
             ui.strong("Take cues");
             if self.can_mark() {
-                #[cfg(target_os = "macos")]
-                {
-                    if !self.cards.on_card() {
-                        self.titles.controls(ui, self.session.as_ref().unwrap());
-                    }
-                    self.remote.controls(ui);
+                if !self.cards.on_card() {
+                    self.titles.controls(ui, self.session.as_ref().unwrap());
                 }
+                self.remote.controls(ui);
                 if self.marks.is_empty() {
-                    ui.label(RichText::new("Press M to mark the current take time.").color(DIM));
+                    ui.label(
+                        RichText::new(
+                            "Shortcuts: M mark · H phones mute · 1–3 cards A–C · 0 camera",
+                        )
+                        .color(DIM),
+                    );
                 }
             }
             ScrollArea::vertical().id_salt("movie-cues").show(ui, |ui| {
@@ -1191,29 +1482,31 @@ impl Camera {
         if busy_close {
             self.confirm = self.busy() && self.has_take() && !self.stopping();
         }
-        #[cfg(target_os = "macos")]
         self.poll_remote();
         let blocked = covered || close || self.confirm || self.discard.is_some();
-        if !blocked
+        let shortcuts_ready = !blocked
             && !self.cards.open
-            && !ctx.wants_keyboard_input()
-            && ctx.input(|i| {
-                i.key_pressed(Key::M)
-                    && i.modifiers.is_none()
-                    && i.num_presses(Key::M) == 1
-                    && !i.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            Event::Key {
-                                key: Key::M,
-                                repeat: true,
-                                ..
-                            }
-                        )
-                    })
-            })
-        {
-            self.mark();
+            && !self.audio_mix.open()
+            && self.gig.is_none()
+            && self.server.is_none()
+            && !ctx.wants_keyboard_input();
+        if shortcuts_ready {
+            if single_key_press(ctx, Key::M) {
+                self.mark();
+            }
+            if single_key_press(ctx, Key::H) {
+                let _ = self.audio_mix.toggle_headphone_mute();
+            }
+            if self.can_mark() {
+                for (idx, key) in [(0usize, Key::Num1), (1, Key::Num2), (2, Key::Num3)] {
+                    if single_key_press(ctx, key) && self.cards.slot_prepared(idx) {
+                        self.cut_picture(Some(idx));
+                    }
+                }
+                if single_key_press(ctx, Key::Num0) && self.cards.on_card() {
+                    self.cut_picture(None);
+                }
+            }
         }
         let mut leave = false;
         let band = Frame::NONE
@@ -1264,7 +1557,7 @@ impl Camera {
                         ui.colored_label(
                             TEAL,
                             format!(
-                                "Saved {:.2} seconds to a new MP4. Check the end before using it.",
+                                "Saved {:.2} seconds to a new copy. Check the end before using it.",
                                 ms as f64 / 1000.
                             ),
                         );
@@ -1303,9 +1596,41 @@ impl Camera {
                         }
                         #[cfg(target_os = "macos")]
                         {
-                            ui.colored_label(DIM, "Local MP4   ·   1280 × 720");
-                            if self.status.hardware() {
-                                ui.colored_label(TEAL, "Hardware H.264");
+                            let (w, h) = self.profile.dimensions();
+                            let fps = if self.profile.fps_den == 1 {
+                                format!("{}", self.profile.fps_num)
+                            } else {
+                                format!("{:.2}", self.profile.fps())
+                            };
+                            let container = if self.record_config.codec.is_prores() {
+                                "MOV"
+                            } else {
+                                "MP4"
+                            };
+                            ui.colored_label(
+                                DIM,
+                                format!(
+                                    "Local {container} · {} · {w} × {h} · {fps} fps",
+                                    self.record_config.codec.name()
+                                ),
+                            );
+                            if self.record_config.stream_profile.dimensions() != (w, h) {
+                                let (sw, sh) = self.record_config.stream_profile.dimensions();
+                                ui.colored_label(DIM, format!("Stream scaled · {sw} × {sh}"));
+                            }
+                            if self.status.hardware() && !self.record_config.codec.is_prores() {
+                                ui.colored_label(
+                                    TEAL,
+                                    if matches!(
+                                        self.record_config.codec,
+                                        studio_video::ArchiveCodec::Hevc
+                                            | studio_video::ArchiveCodec::Hevc10
+                                    ) {
+                                        "Hardware HEVC"
+                                    } else {
+                                        "Hardware H.264"
+                                    },
+                                );
                             }
                             if self.status.has_audio() {
                                 ui.colored_label(DIM, "Stereo · 48 kHz · AAC 320 kb/s target");
@@ -1313,12 +1638,42 @@ impl Camera {
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
-                            ui.colored_label(DIM, "Local MKV   ·   1280 × 720   ·   MJPEG");
+                            let (w, h) = self.profile.dimensions();
+                            let fps = if self.profile.fps_den == 1 {
+                                format!("{}", self.profile.fps_num)
+                            } else {
+                                format!("{:.2}", self.profile.fps())
+                            };
+                            ui.colored_label(
+                                DIM,
+                                format!(
+                                    "Local MKV · {} · {w} × {h} · {fps} fps",
+                                    self.record_config.codec.name()
+                                ),
+                            );
+                            if self.record_config.stream_profile.dimensions() != (w, h) {
+                                let (sw, sh) = self.record_config.stream_profile.dimensions();
+                                ui.colored_label(DIM, format!("Stream scaled · {sw} × {sh}"));
+                            }
+                            if self.status.hardware() {
+                                ui.colored_label(
+                                    TEAL,
+                                    if matches!(
+                                        self.record_config.codec,
+                                        studio_video::ArchiveCodec::Hevc
+                                            | studio_video::ArchiveCodec::Hevc10
+                                    ) {
+                                        "Hardware HEVC"
+                                    } else {
+                                        "Hardware H.264"
+                                    },
+                                );
+                            }
                             if let Some(f) = self.status.format {
                                 let channels = if f.channels == 1 { "Mono" } else { "Stereo" };
                                 ui.colored_label(
                                     DIM,
-                                    format!("{channels}   ·   {} Hz   ·   24-bit PCM", f.rate),
+                                    format!("{channels} · {} Hz · 24-bit PCM", f.rate),
                                 );
                                 if self.status.stream_issue().is_none() {
                                     ui.colored_label(
@@ -1484,7 +1839,9 @@ impl Camera {
             self.offer_check = false;
             match self.mode {
                 Mode::Gig => self.gig = Some(gig::Gig::default()),
-                Mode::Broadcast => self.server = Some(ServerForm::default()),
+                Mode::Broadcast => {
+                    self.server = Some(ServerForm::for_record_config(self.record_config))
+                }
                 Mode::Camera => (),
             }
         }
@@ -1529,6 +1886,24 @@ impl Camera {
         }
         leave && !self.busy()
     }
+}
+
+pub(crate) fn single_key_press(ctx: &Context, key: Key) -> bool {
+    ctx.input(|i| {
+        i.key_pressed(key)
+            && i.modifiers.is_none()
+            && i.num_presses(key) == 1
+            && !i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: ev_key,
+                        repeat: true,
+                        ..
+                    } if *ev_key == key
+                )
+            })
+    })
 }
 
 #[cfg(test)]
@@ -1781,9 +2156,9 @@ mod tests {
         let dir = desk.session.as_ref().unwrap().folder().unwrap().to_owned();
         let cues = std::fs::read_to_string(dir.join("Cues.jsonl")).unwrap();
         let bytes = std::fs::metadata(dir.join(if cfg!(target_os = "macos") {
-            "Video.mp4"
+            "Video-001.mp4"
         } else {
-            "Video.mkv"
+            "Video-001.mkv"
         }))
         .unwrap()
         .len();
@@ -2045,5 +2420,155 @@ mod tests {
         }
         let setup = app.camera.unwrap();
         assert!(setup.sound.is_none() && setup.session.is_none() && !setup.busy());
+    }
+
+    #[test]
+    fn accesskit_setup_stream_presets_and_codecs_default_safely() {
+        let mut desk = Camera::for_mode(Mode::Gig);
+        let tree = crate::accesskit_tests::render(|ctx| {
+            CentralPanel::default().show(ctx, |ui| desk.setup(ui));
+        });
+        let dump = format!("{tree:?}");
+        for label in [
+            "Stream preset",
+            "Stream output",
+            "Stream audio",
+            "Stream codec",
+            "A/V sync offset",
+        ] {
+            assert!(
+                dump.contains(label),
+                "Missing AccessKit control label {label}"
+            );
+        }
+        assert_eq!(desk.record_config.av_sync_offset_ms, 0);
+        assert_eq!(
+            desk.record_config.preset(),
+            studio_video::StreamPreset::VenueFibre
+        );
+        assert_eq!(
+            desk.record_config.stream_codec_pref(),
+            studio_video::StreamCodec::H264
+        );
+        assert_eq!(
+            desk.record_config.audio_bitrate_pref(),
+            studio_video::AacBitrate::Kbps320
+        );
+    }
+
+    #[test]
+    fn shortcuts_for_cards_camera_and_text_input_guard_work_safely() {
+        let ctx = Context::default();
+        let mut desk = Camera::new(true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(930., 580.));
+        let press = |desk: &mut Camera, key: Key| {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            let _ = frame(
+                &ctx,
+                desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+            );
+        };
+        let root = std::env::temp_dir().join(format!("studio-shortcuts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while desk.frame.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(12));
+            let _ = frame(
+                &ctx,
+                &mut desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+            );
+        }
+        desk.demo_cards();
+        while !desk.has_prepared_cards() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(12));
+            let _ = frame(
+                &ctx,
+                &mut desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+            );
+        }
+        desk.close_cards();
+        desk.start_take(&root, None);
+        assert!(desk.has_take());
+        while !desk.can_mark() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(12));
+            let _ = frame(
+                &ctx,
+                &mut desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+            );
+        }
+        press(&mut desk, Key::Num1);
+        assert!(desk.cards.on_card());
+        let cut_frames = desk.status.frames;
+        while desk.status.frames <= cut_frames + 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(12));
+            let _ = frame(
+                &ctx,
+                &mut desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+            );
+        }
+        press(&mut desk, Key::Num0);
+        assert!(!desk.cards.on_card());
+        // H without active monitor stays safe and never triggers unconsented monitoring.
+        press(&mut desk, Key::H);
+        assert!(!desk.audio_mix.headphones_muted());
+
+        desk.session.as_mut().unwrap().stop();
+        while !desk.status.finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(12));
+            let _ = frame(
+                &ctx,
+                &mut desk,
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+            );
+        }
+        let dir = desk.session.as_ref().unwrap().folder().unwrap().to_owned();
+        drop(desk);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

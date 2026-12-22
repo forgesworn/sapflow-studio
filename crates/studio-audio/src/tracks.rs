@@ -15,6 +15,87 @@ use std::{
 pub const STEMS: usize = 4;
 pub(crate) type Extra = [f32; STEMS + 1];
 
+/// Copy-safe, bounded operator label for a dry stem channel (up to 32 UTF-8 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StemName {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+impl Default for StemName {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl StemName {
+    pub const EMPTY: Self = Self {
+        bytes: [0; 32],
+        len: 0,
+    };
+
+    pub fn new(raw: &str) -> Result<Self, &'static str> {
+        if raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err("Keep stem names single-line without control characters.");
+        }
+        let trimmed = raw.trim();
+        if trimmed.len() > 32 {
+            return Err("Keep stem names to 32 bytes or fewer.");
+        }
+        let mut bytes = [0u8; 32];
+        bytes[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
+        Ok(Self {
+            bytes,
+            len: trimmed.len() as u8,
+        })
+    }
+
+    /// Truncates/sanitises live typed UI input cleanly at a valid UTF-8 boundary.
+    pub fn from_lossy(raw: &str) -> Self {
+        let cleaned: String = raw
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+            .collect();
+        let trimmed = cleaned.trim();
+        let mut end = trimmed.len().min(32);
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut bytes = [0u8; 32];
+        bytes[..end].copy_from_slice(&trimmed.as_bytes()[..end]);
+        Self {
+            bytes,
+            len: end as u8,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn folder_slug(&self) -> String {
+        let mut out = String::new();
+        let mut prev_space = false;
+        for ch in self.as_str().chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                out.push(ch);
+                prev_space = false;
+            } else if ch.is_whitespace() && !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        }
+        out.trim().to_owned()
+    }
+}
+
 /// One-based input number and level relative to each side of the main mix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Audience {
@@ -26,6 +107,7 @@ pub struct Audience {
 pub struct Tracks {
     /// One-based channels. Zero leaves the corresponding slot empty.
     pub dry: [u16; STEMS],
+    pub dry_names: [StemName; STEMS],
     pub audience: Option<Audience>,
 }
 
@@ -91,6 +173,8 @@ pub struct TrackStatus {
 struct Stem {
     channel: u16,
     slot: usize,
+    label: StemName,
+    folder: String,
     accepted: u64,
     written: Arc<AtomicU64>,
     tx: Option<SyncSender<Vec<f32>>>,
@@ -99,8 +183,18 @@ struct Stem {
 }
 
 impl Stem {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn name(channel: u16) -> String {
         format!("Dry channel {channel:02}")
+    }
+
+    fn folder_name(channel: u16, label: StemName) -> String {
+        let slug = label.folder_slug();
+        if slug.is_empty() {
+            Self::name(channel)
+        } else {
+            format!("Dry {channel:02} - {slug}")
+        }
     }
 
     fn start_when(
@@ -108,10 +202,12 @@ impl Stem {
         rate: u32,
         slot: usize,
         channel: u16,
+        label: StemName,
         opening_slots: usize,
         before_open: impl FnOnce() + Send + 'static,
     ) -> Self {
-        let dir = parent.join(Self::name(channel));
+        let folder = Self::folder_name(channel, label);
+        let dir = parent.join(&folder);
         // Reserve the recorder's bounded opening items separately. Splitting
         // them at cue boundaries must not spend live callback capacity.
         let slots = (rate as usize * 2).div_ceil(32) + opening_slots;
@@ -137,6 +233,8 @@ impl Stem {
         Self {
             channel,
             slot,
+            label,
+            folder,
             accepted: 0,
             written,
             tx: worker.as_ref().map(|_| tx),
@@ -198,7 +296,17 @@ impl Writers {
             .iter()
             .enumerate()
             .filter(|(_, ch)| **ch != 0)
-            .map(|(slot, &ch)| Stem::start_when(dir, rate, slot, ch, opening_slots, || {}))
+            .map(|(slot, &ch)| {
+                Stem::start_when(
+                    dir,
+                    rate,
+                    slot,
+                    ch,
+                    tracks.dry_names[slot],
+                    opening_slots,
+                    || {},
+                )
+            })
             .collect();
         Self {
             dir: dir.to_owned(),
@@ -293,9 +401,12 @@ impl Writers {
                 .or_else(|| (frames != stem.accepted).then_some("dry_short_write"))
                 .or_else(|| (frames == 0).then_some("no_audio"));
             let mut file = serde_json::json!({
-                "input": stem.channel, "folder": Stem::name(stem.channel),
+                "input": stem.channel, "folder": stem.folder,
                 "frames": frames, "complete": reason.is_none()
             });
+            if !stem.label.is_empty() {
+                file["label"] = stem.label.as_str().into();
+            }
             if let Some(reason) = reason {
                 status.failed += 1;
                 file["stop_reason"] = reason.into();
@@ -342,6 +453,7 @@ mod tests {
     const ROUTE: ChannelRoute = ChannelRoute::Pair { left: 1, right: 2 };
     const MIX: Tracks = Tracks {
         dry: [1, 4, 5, 6],
+        dry_names: [StemName::EMPTY; STEMS],
         audience: Some(Audience {
             channel: 4,
             db: -20,
@@ -550,7 +662,7 @@ mod tests {
         for (block, overflow) in [(32, false), (64, true), (128, false)] {
             let dir = Scratch::new();
             let (release, hold) = mpsc::channel();
-            let mut stem = Stem::start_when(&dir.0, 48000, 0, 1, 0, move || {
+            let mut stem = Stem::start_when(&dir.0, 48000, 0, 1, StemName::EMPTY, 0, move || {
                 hold.recv_timeout(Duration::from_secs(5)).unwrap()
             });
             let input = vec![[0.25; 5]; block];
@@ -584,7 +696,7 @@ mod tests {
         for (opening, credit) in [(15_600, 15_600), (16_000, u64::MAX)] {
             let dir = Scratch::new();
             let (release, hold) = mpsc::channel();
-            let mut stem = Stem::start_when(&dir.0, 8000, 0, 1, 40, move || {
+            let mut stem = Stem::start_when(&dir.0, 8000, 0, 1, StemName::EMPTY, 40, move || {
                 hold.recv_timeout(Duration::from_secs(5)).unwrap()
             });
             let prefix = vec![[0.25; 5]; opening];
@@ -649,5 +761,43 @@ mod tests {
                 assert_eq!(fs::metadata(path).unwrap().len(), 60 + 8 * 3);
             }
         }
+    }
+
+    #[test]
+    fn named_dry_stems_create_named_folders_and_record_labels_in_channels_json() {
+        let dir = Scratch::new();
+        let tracks = Tracks {
+            dry: [1, 2, 0, 0],
+            dry_names: [
+                StemName::new("  Vocals  ").unwrap(),
+                StemName::new("Room / Ambience").unwrap(),
+                StemName::EMPTY,
+                StemName::EMPTY,
+            ],
+            audience: None,
+        };
+        let mut writers = Writers::start(&dir.0, ROUTE, tracks, 8000);
+        writers.push(&[[0.25; 5]; 8], None, 0);
+        writers.close(true);
+        let status = writers.finish(false);
+        assert_eq!(status.saved, 2);
+        assert!(
+            dir.0
+                .join("Dry 01 - Vocals")
+                .join("Audio-001.wav")
+                .is_file()
+        );
+        assert!(
+            dir.0
+                .join("Dry 02 - Room Ambience")
+                .join("Audio-001.wav")
+                .is_file()
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join("Channels.json")).unwrap()).unwrap();
+        assert_eq!(report["dry_tracks"][0]["folder"], "Dry 01 - Vocals");
+        assert_eq!(report["dry_tracks"][0]["label"], "Vocals");
+        assert_eq!(report["dry_tracks"][1]["folder"], "Dry 02 - Room Ambience");
+        assert_eq!(report["dry_tracks"][1]["label"], "Room / Ambience");
     }
 }

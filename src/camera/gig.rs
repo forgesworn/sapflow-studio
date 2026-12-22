@@ -6,12 +6,13 @@ use std::{
     thread::JoinHandle,
 };
 use studio_audio::{
-    BackupFolder, ChannelRoute, FolderCheck, Format,
+    BackupFolder, ChannelRoute, DriveQualification, FolderCheck, Format,
     programme::{Mix, Status as MixStatus},
 };
 const DRIVE_FRESH: Duration = Duration::from_secs(60);
 
 type Probe = Result<FolderCheck, &'static str>;
+type SpeedProbe = Result<DriveQualification, &'static str>;
 
 /// The programme master is stereo, even for intentional dual mono.
 /// Dry inputs add one channel each. Private pre-roll is a single stereo
@@ -43,6 +44,10 @@ impl MainWavs {
 
     fn hourly_gb(self, rate: u32) -> f64 {
         f64::from(rate) * (2 + self.dry) as f64 * 3. * 3600. / 1e9
+    }
+
+    fn combined_hourly_gb(self, rate: u32, video_bps: u32) -> f64 {
+        (f64::from(video_bps) / 8. + f64::from(rate) * (2 + self.dry) as f64 * 3.) * 3600. / 1e9
     }
 }
 
@@ -80,6 +85,8 @@ pub(super) struct Gig {
     pub folder: Option<PathBuf>,
     pending: Option<JoinHandle<Report>>,
     report: Option<Report>,
+    speed_pending: Option<JoinHandle<SpeedProbe>>,
+    speed_report: Option<SpeedProbe>,
     checked_format: Option<Format>,
     checked_backup: Option<BackupFolder>,
     main_wavs: MainWavs,
@@ -113,9 +120,23 @@ impl Gig {
             .ok();
     }
 
+    fn run_speed_test(&mut self, total_bytes_per_sec: u64) {
+        let Some(path) = self.folder.clone() else {
+            return;
+        };
+        self.speed_report = None;
+        self.speed_pending = std::thread::Builder::new()
+            .name("Studio speed check".into())
+            .spawn(move || studio_audio::qualify_drive(&path, total_bytes_per_sec))
+            .ok();
+    }
+
     fn poll(&mut self) {
         if self.pending.as_ref().is_some_and(|j| j.is_finished()) {
             self.report = self.pending.take().unwrap().join().ok();
+        }
+        if self.speed_pending.as_ref().is_some_and(|j| j.is_finished()) {
+            self.speed_report = self.speed_pending.take().unwrap().join().ok();
         }
     }
 
@@ -158,14 +179,31 @@ impl Gig {
         ok
     }
 
-    fn drives(&mut self, ui: &mut Ui, backup: &mut backup::Backup, format: Option<Format>) {
+    fn drives(
+        &mut self,
+        ui: &mut Ui,
+        backup: &mut backup::Backup,
+        format: Option<Format>,
+        video_bps: u32,
+    ) {
         self.poll();
         let mut again = false;
+        let combined_bps =
+            studio_audio::combined_bytes_per_sec(video_bps, format, self.main_wavs.dry as u32);
         ui.horizontal(|ui| {
             ui.strong("Recording drives");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.folder.is_some() && self.pending.is_none() {
                     again = ui.small_button("Recheck drives").clicked();
+                }
+                if self.folder.is_some()
+                    && self.speed_pending.is_none()
+                    && ui
+                        .small_button("Test card speed")
+                        .on_hover_text("Write and remove a 64 MB probe to check sustained speed.")
+                        .clicked()
+                {
+                    self.run_speed_test(combined_bps);
                 }
                 let label = if self.folder.is_some() {
                     "Change folder…"
@@ -178,6 +216,8 @@ impl Gig {
                         .pick_folder()
                 {
                     self.folder = Some(dir);
+                    self.speed_pending = None;
+                    self.speed_report = None;
                     again = true;
                 }
             });
@@ -191,9 +231,43 @@ impl Gig {
         if let Some(path) = &self.folder {
             let stale = self.needs_refresh();
             let status = |result| drive_status(result, self.pending.is_some(), stale);
-            let (colour, text) = status(self.report.as_ref().map(|r| self.main_wavs.check(r.main)));
+            let (colour, mut text) =
+                status(self.report.as_ref().map(|r| self.main_wavs.check(r.main)));
+            if let Some(Ok(c)) = self.report.as_ref().map(|r| r.main)
+                && !stale
+                && let Some(mins) = c
+                    .combined_seconds(video_bps, format, self.main_wavs.dry as u32)
+                    .map(|s| s / 60)
+            {
+                text.push_str(&format!("   ·   ~{mins} min video+WAV"));
+            }
             line(ui, "Main", colour, &text);
             path_label(ui, path);
+            if self.speed_pending.is_some() {
+                line(ui, "Card speed", DIM, "Testing card speed (64 MB)…");
+            } else if let Some(speed) = self.speed_report {
+                let (scol, stext) = match speed {
+                    Ok(q) if q.meets_target => (
+                        TEAL,
+                        format!(
+                            "{:.1} MB/s · {} · Ready",
+                            q.sustained_mb_per_sec,
+                            q.speed_class.name()
+                        ),
+                    ),
+                    Ok(q) => (
+                        GOLD,
+                        format!(
+                            "{:.1} MB/s · {} · Too slow (needs {:.1} MB/s)",
+                            q.sustained_mb_per_sec,
+                            q.speed_class.name(),
+                            q.required_mb_per_sec
+                        ),
+                    ),
+                    Err(e) => (GOLD, e.into()),
+                };
+                line(ui, "Card speed", scol, &stext);
+            }
             if backup.folder.is_some() {
                 let (colour, text) = status(self.report.as_ref().and_then(|r| r.backup));
                 line(ui, "Backup", colour, &text);
@@ -260,11 +334,8 @@ fn match_unique<T>(list: &[T], matches: impl Fn(&T) -> bool) -> Option<usize> {
 }
 
 fn same_device(a: &Device, b: &Device) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if !a.id().is_empty() || !b.id().is_empty() {
-            return a.id() == b.id();
-        }
+    if !a.id().is_empty() || !b.id().is_empty() {
+        return a.id() == b.id();
     }
     a.name == b.name
 }
@@ -409,8 +480,21 @@ impl Camera {
                     } else {
                         form.address.clone()
                     };
-                    ui.add(Label::new(RichText::new(&destination).strong()).truncate())
-                        .on_hover_text(destination);
+                    let preset = self.record_config.preset();
+                    let (sw, sh) = self.record_config.stream_profile.dimensions();
+                    let sfps = self.record_config.stream_profile.fps().round() as u32;
+                    let codec = if form.prefer_hevc { "HEVC" } else { "H.264" };
+                    let aac_kbps = if form.low_bitrate_audio { 192 } else { 320 };
+                    let profile = format!(
+                        "{} · {sw}×{sh}@{sfps} · {codec} · {aac_kbps} kb/s",
+                        preset.name()
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(RichText::new(&destination).strong()).truncate())
+                            .on_hover_text(&destination);
+                        ui.add(Label::new(RichText::new(&profile).color(DIM)).truncate())
+                            .on_hover_text(profile);
+                    });
                 }
                 ui.separator();
                 ScrollArea::vertical()
@@ -421,9 +505,10 @@ impl Camera {
                     .max_height(370.)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        self.gig_sound(ui, stale, programme, gig.main_wavs);
+                        let video_bps = self.record_config.effective_bitrate_bps(self.profile);
+                        self.gig_sound(ui, stale, programme, gig.main_wavs, video_bps);
                         ui.separator();
-                        gig.drives(ui, &mut self.backup, self.status.audio_format());
+                        gig.drives(ui, &mut self.backup, self.status.audio_format(), video_bps);
                         ui.separator();
                         self.gig_stream(ui);
                     });
@@ -496,7 +581,7 @@ impl Camera {
             Action::Setup => {
                 self.server = Some(ServerForm {
                     preferred: gig.folder,
-                    ..Default::default()
+                    ..ServerForm::for_record_config(self.record_config)
                 })
             }
             Action::Back => self.server.as_mut().unwrap().preferred = gig.folder,
@@ -507,7 +592,14 @@ impl Camera {
         }
     }
 
-    fn gig_sound(&mut self, ui: &mut Ui, stale: bool, programme: MixStatus, wavs: MainWavs) {
+    fn gig_sound(
+        &mut self,
+        ui: &mut Ui,
+        stale: bool,
+        programme: MixStatus,
+        wavs: MainWavs,
+        video_bps: u32,
+    ) {
         let advice = self.mix();
         ui.horizontal(|ui| {
             ui.strong("Sound");
@@ -531,10 +623,11 @@ impl Camera {
                     ChannelRoute::Pair { left, right } => format!("L {left} · R {right}"),
                 };
                 let gb = wavs.hourly_gb(format.rate);
+                let total_gb = wavs.combined_hourly_gb(format.rate, video_bps);
                 ui.colored_label(
                     DIM,
                     format!(
-                        "{route} · {} Hz · 24-bit WAVs · {gb:.2} GB/h main, plus video",
+                        "{route} · {} Hz · 24-bit WAVs · {gb:.2} GB/h main ({total_gb:.2} GB/h video+WAV)",
                         format.rate
                     ),
                 );
@@ -594,7 +687,6 @@ impl Camera {
         if stale {
             ui.colored_label(GOLD, "Waiting for a fresh picture.");
         }
-        #[cfg(target_os = "macos")]
         if self.status.camera_switching() {
             ui.colored_label(GOLD, "Wait for the camera switch to finish.");
         }
@@ -675,6 +767,7 @@ mod tests {
             route: ChannelRoute::Mono(1),
             tracks: studio_audio::Tracks {
                 dry: [1, 2, 0, 0],
+                dry_names: [studio_audio::StemName::EMPTY; studio_audio::STEMS],
                 audience: Some(studio_audio::Audience {
                     channel: 2,
                     db: -12,

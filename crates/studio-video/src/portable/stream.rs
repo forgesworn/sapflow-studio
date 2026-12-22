@@ -4,7 +4,9 @@ use super::{
     Frame,
     codecs::{Music, Picture},
 };
-use crate::{Stream, StreamStatus, relay};
+#[cfg(test)]
+use crate::VideoProfile;
+use crate::{RecordConfig, Stream, StreamStatus, relay};
 use std::{
     path::Path,
     sync::{
@@ -18,7 +20,7 @@ use std::{
     thread,
 };
 use studio_audio::Format;
-use studio_stream::{Packet, Progress, Result, VideoBudget};
+use studio_stream::{Packet, Progress, Result, StreamCodec, VideoBudget};
 
 const SLOW: &str = "Stream encoder fell behind. Close other apps and try again.";
 const INTERRUPTED: &str = "Stream interrupted. Check the inputs.";
@@ -79,17 +81,22 @@ pub(super) struct Monitor {
     queued: Arc<Load>,
     pub progress: Progress,
     pub rate: Option<Arc<AtomicU32>>,
+    hardware: Arc<AtomicBool>,
 }
 
 impl Monitor {
     pub fn skipped(&self) -> u64 {
         self.queued.skipped.load(Relaxed) as u64
     }
+
+    pub fn hardware(&self) -> bool {
+        self.hardware.load(Acquire)
+    }
 }
 
 struct Block {
     ms: u64,
-    jpeg: Option<Arc<[u8]>>,
+    frame: Option<Frame>,
     pcm: Vec<f32>,
 }
 
@@ -123,17 +130,42 @@ impl Feed {
         )
     }
 
-    pub fn start(stream: Stream, dir: &Path, format: Option<Format>) -> (Monitor, Option<Self>) {
+    #[cfg(test)]
+    pub fn start(
+        stream: Stream,
+        dir: &Path,
+        format: Option<Format>,
+        profile: VideoProfile,
+    ) -> (Monitor, Option<Self>) {
+        let mut cfg = RecordConfig::for_profile(profile);
+        cfg.stream_profile = profile;
+        Self::start_with_meta(stream, dir, format, cfg, None)
+    }
+
+    pub(crate) fn start_with_meta(
+        stream: Stream,
+        dir: &Path,
+        format: Option<Format>,
+        config: RecordConfig,
+        meta: Option<relay::StreamMeta>,
+    ) -> (Monitor, Option<Self>) {
         let external = !matches!(stream, Stream::Rehearsal);
         let audio = format.map(|f| {
             studio_stream::AacRate::from_hz(f.rate).expect("validated before opening take")
         });
-        let (progress, rate, owner) = relay::publisher(stream.destination(dir), dir, audio);
+        let (progress, rate, owner) = relay::publisher_with_meta(
+            stream.destination_with_config(dir, &config),
+            dir,
+            audio,
+            meta,
+        );
         let (feed, rx) = Self::channel(progress.clone(), format);
+        let hardware = Arc::new(AtomicBool::new(false));
         let monitor = Monitor {
             queued: feed.queued.clone(),
             progress: progress.clone(),
             rate: external.then_some(rate),
+            hardware: hardware.clone(),
         };
         let Some(owner) = owner else {
             return (monitor, None);
@@ -144,7 +176,11 @@ impl Feed {
             .name("Studio stream encoder".into())
             .stack_size(8 << 20)
             .spawn(move || {
-                let run = || encode(rx, pending, &indicator, format, external, owner);
+                let run = || {
+                    encode(
+                        rx, pending, &indicator, &hardware, format, config, external, owner,
+                    )
+                };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
                     Ok(Ok(())) => (),
                     Ok(Err(e)) => indicator.fail(e),
@@ -202,15 +238,15 @@ impl Feed {
             self.overflow();
             return;
         }
-        let jpeg = frame.filter(|_| take_jpeg).map(|f| f.jpeg.clone());
-        if jpeg.is_some() {
+        let queued_frame = frame.filter(|_| take_jpeg).cloned();
+        if queued_frame.is_some() {
             self.queued.pictures.fetch_add(1, Relaxed);
         }
         self.queued.samples.fetch_add(pcm.len(), Relaxed);
         self.queued.blocks.fetch_add(1, Relaxed);
         let sent = self.tx.as_ref().unwrap().try_send(Some(Block {
             ms,
-            jpeg,
+            frame: queued_frame,
             pcm: pcm.to_vec(),
         }));
         match sent {
@@ -278,19 +314,41 @@ fn offer_sound(
     sender.offer(ms, data).map(drop)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode(
     rx: mpsc::Receiver<Option<Block>>,
     pending: Arc<Load>,
     progress: &Progress,
+    hardware: &AtomicBool,
     format: Option<Format>,
+    config: RecordConfig,
     external: bool,
     mut sender: relay::Owner,
 ) -> Result<()> {
-    let mut rate = VideoBudget::default().target();
-    let mut sound = format.map(Music::new).transpose()?;
-    let mut picture = primary_active(progress)
-        .then(|| Picture::new(rate))
+    let profile = config.stream_profile;
+    let preset = config.preset();
+    let audio_bps = config.audio_bitrate_pref().bps();
+    let stream_codec = config.stream_codec_pref();
+    let mut rate = if external {
+        VideoBudget::for_preset(
+            preset,
+            profile.width,
+            profile.height,
+            profile.fps().round().max(1.0) as u32,
+        )
+        .target()
+    } else {
+        profile
+            .default_bitrate_bps()
+            .min(VideoBudget::default().target())
+    };
+    let mut sound = format
+        .map(|f| Music::new_with_bitrate(f, audio_bps))
         .transpose()?;
+    let mut picture = primary_active(progress)
+        .then(|| Picture::new_with_codec(rate, profile, stream_codec))
+        .transpose()?;
+    hardware.store(picture.as_ref().is_some_and(Picture::is_hardware), Release);
     let lead = sound.as_ref().map_or(0, Music::lead_ms);
     let mut last_refresh = None;
     while let Ok(block) = rx.recv() {
@@ -321,22 +379,30 @@ fn encode(
         };
         pending.blocks.fetch_sub(1, Relaxed);
         pending.samples.fetch_sub(block.pcm.len(), Relaxed);
-        if let Some(video_encoder) = picture.as_mut()
-            && sender.take_keyframe_request()
-        {
-            video_encoder.request_keyframe();
+        if let Some(video_encoder) = picture.as_mut() {
+            if sender.wants_h264() && video_encoder.codec() == StreamCodec::Hevc {
+                video_encoder.switch_to_h264(rate)?;
+                hardware.store(video_encoder.is_hardware(), Release);
+            }
+            if sender.take_keyframe_request() {
+                video_encoder.request_keyframe();
+            }
         }
         // A delayed input callback can supply more than a second of sound.
         // Offer the picture at the start of that block before advancing AAC.
-        if let Some(jpeg) = block.jpeg {
+        if let Some(frame) = block.frame {
             if let Some(video_encoder) = picture.as_mut() {
                 if pending.take_picture(last_refresh, block.ms) {
-                    // The first JPEG has the same presentation clock as all
+                    // The first picture has the same presentation clock as all
                     // later pictures. The RTMP publisher handles early decoding.
-                    let ms = block.ms + lead;
-                    if let Some(data) = video_encoder.encode(&jpeg, ms, rate)? {
+                    let raw_ms = block.ms + lead;
+                    let shifted = i64::try_from(raw_ms).unwrap_or(i64::MAX)
+                        + i64::from(config.av_sync_offset_ms);
+                    if shifted < 0 {
+                        pending.skipped.fetch_add(1, Relaxed);
+                    } else if let Some(data) = video_encoder.encode(&frame, shifted as u64, rate)? {
                         last_refresh = Some(block.ms);
-                        let target = sender.offer(ms, data)?;
+                        let target = sender.offer(shifted as u64, data)?;
                         if external {
                             rate = target;
                         }
@@ -376,6 +442,31 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PixelFormat;
+
+    fn test_profile() -> VideoProfile {
+        VideoProfile {
+            pixel_format: PixelFormat::Mjpeg,
+            ..VideoProfile::HD720P30
+        }
+    }
+
+    fn test_config() -> RecordConfig {
+        RecordConfig {
+            stream_profile: test_profile(),
+            ..RecordConfig::for_profile(test_profile())
+        }
+    }
+
+    fn jpeg_frame(bytes: &[u8], missed: u32) -> Frame {
+        Frame {
+            data: Arc::from(bytes),
+            width: 1280,
+            height: 720,
+            pixel_format: PixelFormat::Mjpeg,
+            missed,
+        }
+    }
 
     #[test]
     fn a_late_camera_and_batched_audio_keep_the_rehearsal_running() {
@@ -389,6 +480,7 @@ mod tests {
                 rate: 48000,
                 channels: 2,
             }),
+            test_profile(),
         );
         let mut feed = feed.unwrap();
         for start in [0, 72000] {
@@ -426,10 +518,7 @@ mod tests {
                 channels: 2,
             }),
         );
-        let frame = Frame {
-            jpeg: Arc::from([123]),
-            missed: 0,
-        };
+        let frame = jpeg_frame(&[123], 0);
         for n in 0..DEPTH {
             feed.push(n as u64 * 33000, Some(&frame), &[n as f32, -(n as f32)]);
         }
@@ -441,7 +530,7 @@ mod tests {
         let mut count = 0;
         for n in 0..DEPTH {
             let block = rx.recv().unwrap().unwrap();
-            count += usize::from(block.jpeg.is_some());
+            count += usize::from(block.frame.is_some());
             assert_eq!(block.pcm, [n as f32, -(n as f32)]);
         }
         assert_eq!(count, PICTURES);
@@ -477,7 +566,12 @@ mod tests {
             rx,
             pending.clone(),
             &status,
+            &AtomicBool::new(false),
             Some(format),
+            RecordConfig {
+                stream_profile: test_profile(),
+                ..RecordConfig::for_profile(test_profile())
+            },
             false,
             sender.unwrap(),
         )
@@ -584,10 +678,7 @@ mod tests {
                 channels: 2,
             }),
         );
-        let frame = Frame {
-            jpeg: Arc::from([123]),
-            missed: 0,
-        };
+        let frame = jpeg_frame(&[123], 0);
         let one_second = vec![0.; 96_000];
         feed.push(0, Some(&frame), &one_second);
         feed.push(1_000_000, Some(&frame), &one_second);
@@ -608,7 +699,7 @@ mod tests {
             let block = rx.recv().unwrap().unwrap();
             feed.queued.blocks.fetch_sub(1, Relaxed);
             feed.queued.samples.fetch_sub(block.pcm.len(), Relaxed);
-            if block.jpeg.is_some() {
+            if block.frame.is_some() {
                 feed.queued.pictures.fetch_sub(1, Relaxed);
             }
         }
@@ -660,10 +751,7 @@ mod tests {
         };
         let (mut feed, rx) = Feed::channel(progress.clone(), Some(format));
         let pending = feed.queued.clone();
-        let invalid = Frame {
-            jpeg: Arc::from([1, 2, 3]),
-            missed: 0,
-        };
+        let invalid = jpeg_frame(&[1, 2, 3], 0);
         let one_second = vec![0.; 96_000];
         feed.push(0, Some(&invalid), &one_second);
         feed.push(1_000_000, None, &one_second);
@@ -672,7 +760,16 @@ mod tests {
         assert_eq!(progress.read(), StreamStatus::Failed(SLOW));
         assert_eq!(pending.pictures.load(Relaxed), 1);
         feed.finish();
-        let outcome = encode(rx, pending, &progress, Some(format), true, owner.unwrap());
+        let outcome = encode(
+            rx,
+            pending,
+            &progress,
+            &AtomicBool::new(false),
+            Some(format),
+            test_config(),
+            true,
+            owner.unwrap(),
+        );
         assert_eq!(outcome, Err(SLOW));
         let start = Instant::now();
         while progress.secondary_active() {
@@ -721,6 +818,7 @@ mod tests {
                 rate: 48000,
                 channels: 2,
             }),
+            test_profile(),
         );
         let mut feed = feed.unwrap();
         let mut pattern = crate::portable::picture::Pattern::new();
@@ -801,10 +899,7 @@ mod tests {
         let (mut feed, rx) = Feed::channel(progress.clone(), Some(format));
         let pending = feed.queued.clone();
         // Corrupt JPEG bytes would fail OpenH264 decode if video were ever encoded.
-        let invalid = Frame {
-            jpeg: Arc::from([1, 2, 3]),
-            missed: 0,
-        };
+        let invalid = jpeg_frame(&[1, 2, 3], 0);
         feed.push(0, Some(&invalid), &pilots(0, 4800));
         assert_eq!(pending.pictures.load(Relaxed), 1);
         progress.fail("primary unavailable");
@@ -824,7 +919,9 @@ mod tests {
                 rx,
                 worker_pending,
                 &worker_progress,
+                &AtomicBool::new(false),
                 Some(format),
+                test_config(),
                 true,
                 owner,
             )
@@ -904,7 +1001,9 @@ mod tests {
                 rx,
                 worker_pending,
                 &worker_progress,
+                &AtomicBool::new(false),
                 Some(format),
+                test_config(),
                 true,
                 owner,
             )
@@ -921,10 +1020,7 @@ mod tests {
         }
         progress.fail("primary unavailable");
         assert!(progress.secondary_active());
-        let invalid = Frame {
-            jpeg: Arc::from([1, 2, 3]),
-            missed: 0,
-        };
+        let invalid = jpeg_frame(&[1, 2, 3], 0);
         for step in 1..7u64 {
             feed.push(step * 100_000, Some(&invalid), &pilots(step * 4800, 4800));
         }

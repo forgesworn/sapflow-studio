@@ -12,7 +12,10 @@
 // before returning and never waits for the socket.
 extern uint32_t studio_offer(void *owner, bool audio, int64_t ms, const void *data, size_t size,
                              const void *config, size_t configSize);
+extern uint32_t studio_offer_ex(void *owner, bool audio, bool isHevc, int64_t ms, const void *data,
+                                size_t size, const void *config, size_t configSize);
 extern bool studio_request_keyframe(const void *owner);
+extern bool studio_stream_wants_h264(const void *owner);
 extern void studio_end(void *owner, bool complete, bool audioOverflow);
 extern void studio_encoded_audio(void *owner, const uint8_t *digest, uint64_t packets,
                                  int64_t first, int64_t frames, int64_t leading, int64_t trailing);
@@ -182,6 +185,7 @@ enum {
                          sink:(const SFRelaySink *)sink
                      videoOps:(const SFVideoOps *)videoOps
                      videoCtx:(void *)videoCtx;
+- (SFVideoProfile)effectiveEncoderProfile;
 - (void)offer:(CMSampleBufferRef)sample
         audio:(BOOL)audio
        origin:(CMTime)origin
@@ -230,6 +234,8 @@ enum {
     uint32_t _applied;
     NSMutableData *_scratch;
     CVPixelBufferPoolRef _pool;
+    size_t _poolWidth, _poolHeight;
+    VTPixelTransferSessionRef _scaler;
     SFFlightGroup *_flights;
     BOOL _hasSubmittedVideo;
     CMTime _lastVideoInputPts;
@@ -276,6 +282,7 @@ enum {
         _testDrain = dispatch_group_create();
     atomic_init(&_requested, SFVideoRate);
     atomic_init(&_keyframe, false);
+    _profile = SFDefaultBGRAProfile();
     _retryVideo = kCMTimeInvalid;
     _lastVideoInputPts = kCMTimeInvalid;
     _queue = dispatch_queue_create("studio.stream", DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL);
@@ -291,8 +298,36 @@ enum {
     return [self initWithOwner:owner sink:NULL videoOps:NULL videoCtx:NULL];
 }
 
+- (instancetype)initWithOwner:(void *)owner profile:(SFVideoProfile)profile {
+    if ((self = [self initWithOwner:owner])) {
+        if (SFProfileValid(profile))
+            _profile = profile;
+    }
+    return self;
+}
+
+- (void)setInitialBitrate:(uint32_t)initialBitrate {
+    _initialBitrate = initialBitrate;
+    if (initialBitrate > 0)
+        atomic_store(&_requested, initialBitrate);
+}
+
+- (SFVideoProfile)effectiveEncoderProfile {
+    SFVideoProfile p = SFProfileValid(_profile) ? _profile : SFDefaultBGRAProfile();
+    if (p.pixelFormat == SFPixelP010 || p.colourSpace != SFColourRec709) {
+        p.pixelFormat = SFPixelNV12;
+        p.colourSpace = SFColourRec709;
+    }
+    return p;
+}
+
 - (void)dealloc {
     [self endVideo:NO];
+    if (_scaler) {
+        VTPixelTransferSessionInvalidate(_scaler);
+        CFRelease(_scaler);
+        _scaler = NULL;
+    }
     if (_pool)
         CVPixelBufferPoolRelease(_pool);
     [self close:NO];
@@ -314,7 +349,8 @@ enum {
                                        .mFormatID = kAudioFormatMPEG4AAC,
                                        .mFramesPerPacket = 1024,
                                        .mChannelsPerFrame = 2};
-    UInt32 rate = _testAudioBitrate ? _testAudioBitrate : SFMusicRate;
+    UInt32 expectedRate = (_audioBitrate == 192000) ? 192000 : SFMusicRate;
+    UInt32 rate = _testAudioBitrate ? _testAudioBitrate : expectedRate;
     UInt32 quality = kAudioConverterQuality_Max;
     AudioConverterPrimeInfo prime = {0};
     UInt32 size = sizeof(rate);
@@ -324,7 +360,7 @@ enum {
         AudioConverterSetProperty(converter, kAudioConverterCodecQuality, sizeof(quality),
                                   &quality) ||
         AudioConverterGetProperty(converter, kAudioConverterEncodeBitRate, &size, &rate) ||
-        rate != SFMusicRate) {
+        rate != expectedRate) {
         if (converter)
             AudioConverterDispose(converter);
         return NO;
@@ -447,17 +483,19 @@ enum {
     // Some CMBlockBuffers are fragmented. Reject unusable keyframes before
     // mapping or copying any of the compressed picture.
     NSData *config = nil;
+    BOOL isHevc = NO;
     if (!audio) {
+        CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+        isHevc = format && CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC;
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
         if (![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue]) {
-            CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
             if (!format)
                 return NO;
             NSDictionary *atoms = (__bridge NSDictionary *)CMFormatDescriptionGetExtension(
                 format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
             if (![atoms isKindOfClass:NSDictionary.class])
                 return NO;
-            config = atoms[@"avcC"];
+            config = atoms[isHevc ? @"hvcC" : @"avcC"];
             if (![config isKindOfClass:NSData.class] || !config.length)
                 return NO;
             if (config.length > SFMaxConfigBytes) {
@@ -465,12 +503,18 @@ enum {
                 _sink->offer(_owner, false, 0, NULL, length, NULL, config.length);
                 return NO;
             }
-            // Ask CoreMedia for the encoder's parameter sets only after
-            // bounding the avcC. An IDR without its SPS and PPS cannot open.
             size_t count = 0;
-            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL,
-                                                                    &count, NULL) || count < 2)
-                return NO;
+            if (isHevc) {
+                if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL,
+                                                                         &count, NULL) || count < 3)
+                    return NO;
+            } else {
+                // Ask CoreMedia for the encoder's parameter sets only after
+                // bounding the avcC. An IDR without its SPS and PPS cannot open.
+                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL,
+                                                                        &count, NULL) || count < 2)
+                    return NO;
+            }
         }
         if (!_sentVideo && !config)
             return NO;
@@ -518,8 +562,11 @@ enum {
     int64_t ms = SFRelayPictureSlot(scaled.value, _hasAudio, newer, _lastVideoMs);
     if ((_sentVideo && (!newer || ms <= _lastVideoMs)) || ms > INT64_MAX - _pictureLeadMs)
         return NO;
-    uint32_t target = _sink->offer(_owner, false, ms + _pictureLeadMs, bytes, length,
-                                   config.bytes, config.length);
+    uint32_t target = (isHevc && _sink == &SFDefaultSink)
+                          ? studio_offer_ex(_owner, false, true, ms + _pictureLeadMs, bytes, length,
+                                            config.bytes, config.length)
+                          : _sink->offer(_owner, false, ms + _pictureLeadMs, bytes, length,
+                                         config.bytes, config.length);
     if (target) {
         _sentVideo = YES;
         _lastVideoMs = ms;
@@ -598,65 +645,132 @@ enum {
     _skipped += count;
 }
 
+static void SFRungForBitrate(uint32_t bps, size_t *outW, size_t *outH, uint32_t *outFps) {
+    if (bps >= 25000000) {
+        *outW = 3840; *outH = 2160; *outFps = 60;
+    } else if (bps >= 16000000) {
+        *outW = 3840; *outH = 2160; *outFps = 30;
+    } else if (bps >= 10000000) {
+        *outW = 1920; *outH = 1080; *outFps = 60;
+    } else if (bps >= 6000000) {
+        *outW = 1920; *outH = 1080; *outFps = 30;
+    } else if (bps >= 4000000) {
+        *outW = 1280; *outH = 720; *outFps = 30;
+    } else if (bps >= 3000000) {
+        *outW = 960; *outH = 540; *outFps = 30;
+    } else if (bps >= 2000000) {
+        *outW = 800; *outH = 450; *outFps = 30;
+    } else if (bps >= 1250000) {
+        *outW = 854; *outH = 480; *outFps = 30;
+    } else if (bps >= 800000) {
+        *outW = 640; *outH = 360; *outFps = 30;
+    } else {
+        *outW = 640; *outH = 360; *outFps = 15;
+    }
+}
+
 // Noisy footage can overshoot even the hardware rate limits. Reduce the
 // spatial detail of only the uplink picture. Preserve the coded dimensions,
 // cadence, SPS/PPS and timestamps throughout the same live connection.
 - (CVPixelBufferRef)streamPicture:(CVPixelBufferRef)pixel CF_RETURNS_RETAINED {
-    if (_applied >= SFVideoRate)
+    if (!pixel)
+        return NULL;
+    SFVideoProfile target = [self effectiveEncoderProfile];
+    size_t dstW = target.width;
+    size_t dstH = target.height;
+    size_t srcW = CVPixelBufferGetWidth(pixel);
+    size_t srcH = CVPixelBufferGetHeight(pixel);
+    OSType srcFmt = CVPixelBufferGetPixelFormatType(pixel);
+    uint32_t srcColour = SFDetectColourSpace(pixel);
+
+    size_t rungW = dstW, rungH = dstH;
+    uint32_t rungFps = 30;
+    SFRungForBitrate(_applied, &rungW, &rungH, &rungFps);
+    BOOL fullRes = (_applied >= SFDefaultBitrateForProfile(target) && rungW >= dstW &&
+                    rungH >= dstH);
+
+    if (fullRes && srcW == dstW && srcH == dstH && srcColour == SFColourRec709 &&
+        (srcFmt == kCVPixelFormatType_32BGRA ||
+         srcFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+         srcFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange))
         return CVPixelBufferRetain(pixel);
-    if (CVPixelBufferIsPlanar(pixel) || CVPixelBufferGetWidth(pixel) != SFWidth ||
-        CVPixelBufferGetHeight(pixel) != SFHeight ||
-        CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
-        return NULL;
-    size_t width = _applied >= 3000000   ? 960
-                   : _applied >= 2000000 ? 800
-                   : _applied >= 1250000 ? 640
-                                         : 480;
-    size_t height = width * 9 / 16;
-    if (!_pool) {
-        NSDictionary *attributes = @{
-            (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
-            (NSString *)kCVPixelBufferWidthKey : @(SFWidth),
-            (NSString *)kCVPixelBufferHeightKey : @(SFHeight),
-            (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
-        };
-        if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &_pool))
-            return NULL;
-        _scratch = [NSMutableData dataWithLength:960 * 540 * 4];
-        if (!_scratch) {
-            CVPixelBufferPoolRelease(_pool);
-            _pool = NULL;
-            return NULL;
-        }
-    }
-    CVPixelBufferRef out = NULL;
-    if (CVPixelBufferPoolCreatePixelBuffer(NULL, _pool, &out))
-        return NULL;
-    BOOL ok = NO;
-    if (!CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) {
-        if (!CVPixelBufferLockBaseAddress(out, 0)) {
-            void *srcBase = CVPixelBufferGetBaseAddress(pixel);
-            void *dstBase = CVPixelBufferGetBaseAddress(out);
-            size_t srcStride = CVPixelBufferGetBytesPerRow(pixel);
-            size_t dstStride = CVPixelBufferGetBytesPerRow(out);
-            const size_t rowBytes = (size_t)SFWidth * 4;
-            if (srcBase && dstBase && srcStride >= rowBytes && dstStride >= rowBytes &&
-                _scratch.mutableBytes) {
-                vImage_Buffer src = {srcBase, SFHeight, SFWidth, srcStride};
-                vImage_Buffer small = {_scratch.mutableBytes, height, width, width * 4};
-                vImage_Buffer dst = {dstBase, SFHeight, SFWidth, dstStride};
-                ok = !vImageScale_ARGB8888(&src, &small, NULL, kvImageNoFlags) &&
-                     !vImageScale_ARGB8888(&small, &dst, NULL, kvImageNoFlags);
+
+    if (fullRes)
+        return SFConvertPixelBuffer(&_scaler, pixel, dstW, dstH,
+                                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                    SFColourRec709);
+
+    size_t ratioW = _applied >= 3000000   ? ((dstW * 3 / 4) & ~(size_t)1)
+                    : _applied >= 2000000 ? ((dstW * 5 / 8) & ~(size_t)1)
+                    : _applied >= 1250000 ? ((dstW / 2) & ~(size_t)1)
+                                          : ((dstW * 3 / 8) & ~(size_t)1);
+    size_t smallW = MAX((size_t)240, MIN(ratioW, rungW));
+    size_t smallH = MAX((size_t)136, MIN((smallW * dstH / dstW) & ~(size_t)1, rungH));
+
+    if (!CVPixelBufferIsPlanar(pixel) && srcW == dstW && srcH == dstH &&
+        srcFmt == kCVPixelFormatType_32BGRA && srcColour == SFColourRec709) {
+        size_t needScratch = dstW * dstH * 4;
+        if (!_pool || _poolWidth != dstW || _poolHeight != dstH) {
+            if (_pool) {
+                CVPixelBufferPoolRelease(_pool);
+                _pool = NULL;
             }
-            CVPixelBufferUnlockBaseAddress(out, 0);
+            NSDictionary *attributes = @{
+                (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+                (NSString *)kCVPixelBufferWidthKey : @(dstW),
+                (NSString *)kCVPixelBufferHeightKey : @(dstH),
+                (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
+            };
+            if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &_pool))
+                return NULL;
+            _poolWidth = dstW;
+            _poolHeight = dstH;
         }
-        CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+        if (!_scratch || _scratch.length < needScratch)
+            _scratch = [NSMutableData dataWithLength:needScratch];
+        CVPixelBufferRef out = NULL;
+        if (!_scratch || CVPixelBufferPoolCreatePixelBuffer(NULL, _pool, &out))
+            return NULL;
+        BOOL ok = NO;
+        if (!CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) {
+            if (!CVPixelBufferLockBaseAddress(out, 0)) {
+                void *srcBase = CVPixelBufferGetBaseAddress(pixel);
+                void *dstBase = CVPixelBufferGetBaseAddress(out);
+                size_t srcStride = CVPixelBufferGetBytesPerRow(pixel);
+                size_t dstStride = CVPixelBufferGetBytesPerRow(out);
+                const size_t rowBytes = dstW * 4;
+                if (srcBase && dstBase && srcStride >= rowBytes && dstStride >= rowBytes &&
+                    _scratch.mutableBytes) {
+                    vImage_Buffer src = {srcBase, (vImagePixelCount)dstH, (vImagePixelCount)dstW,
+                                         srcStride};
+                    vImage_Buffer small = {_scratch.mutableBytes, (vImagePixelCount)smallH,
+                                           (vImagePixelCount)smallW, smallW * 4};
+                    vImage_Buffer dst = {dstBase, (vImagePixelCount)dstH, (vImagePixelCount)dstW,
+                                         dstStride};
+                    ok = !vImageScale_ARGB8888(&src, &small, NULL, kvImageNoFlags) &&
+                         !vImageScale_ARGB8888(&small, &dst, NULL, kvImageNoFlags);
+                }
+                CVPixelBufferUnlockBaseAddress(out, 0);
+            }
+            CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+        }
+        if (!ok) {
+            CVPixelBufferRelease(out);
+            return NULL;
+        }
+        return out;
     }
-    if (!ok) {
-        CVPixelBufferRelease(out);
+
+    CVPixelBufferRef smallBuf = SFConvertPixelBuffer(&_scaler, pixel, smallW, smallH,
+                                                     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                                     SFColourRec709);
+    if (!smallBuf)
         return NULL;
-    }
-    return out;
+    CVPixelBufferRef outBuf = SFConvertPixelBuffer(&_scaler, smallBuf, dstW, dstH,
+                                                   kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                                   SFColourRec709);
+    CVPixelBufferRelease(smallBuf);
+    return outBuf;
 }
 
 // Only the capture queue adopts a generation. It never waits for creation.
@@ -673,9 +787,15 @@ enum {
         job->ops = _videoOps;
         job->context = (__bridge id)_videoCtx;
         job->work = dispatch_group_create();
+        SFVideoProfile retryProfile = [self effectiveEncoderProfile];
+        uint32_t retryRate = _initialBitrate ? _initialBitrate : SFVideoRate;
+        BOOL hevcPref = _preferHevc;
+        BOOL useDefault = (_videoOps == &SFDefaultVideoOps);
         dispatch_group_async(job->work, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
-                job->encoder = job->ops->create((__bridge void *)job->context);
+                job->encoder = useDefault
+                                   ? SFEncoderForProfile(retryProfile, retryRate, hevcPref)
+                                   : job->ops->create((__bridge void *)job->context);
                 dispatch_semaphore_signal(slots);
             }
         });
@@ -731,8 +851,31 @@ enum {
         // Only the owning queue resumes from the interrupted (odd) state.
         state = atomic_fetch_add(&_videoState, 1) + 1;
     }
+    if (_sink == &SFDefaultSink && _preferHevc && _owner && studio_stream_wants_h264(_owner)) {
+        _preferHevc = NO;
+        [self endVideo:NO];
+        atomic_store(&_keyframe, true);
+    }
     int64_t expectedMs = SFRelayPictureSlot(scaled.value, _hasAudio, _hasSubmittedVideo,
                                             _lastVideoInputMs);
+    SFVideoProfile targetProfile = [self effectiveEncoderProfile];
+    uint32_t requested = atomic_load(&_requested);
+    uint32_t effFps = targetProfile.fpsNum / MAX((uint32_t)1, targetProfile.fpsDen);
+    if (_adaptive && requested > 0) {
+        size_t dummyW = 0, dummyH = 0;
+        uint32_t rungFps = effFps;
+        SFRungForBitrate(requested, &dummyW, &dummyH, &rungFps);
+        if (rungFps < effFps)
+            effFps = rungFps;
+    }
+    int64_t minStepMs = (int64_t)llround(1000.0 / (double)MAX((uint32_t)1, effFps));
+    double inDurMs = CMTIME_IS_NUMERIC(duration) ? CMTimeGetSeconds(duration) * 1000.0 : 0.0;
+    // Decoupled fps down-conversion (e.g. 60 fps -> 30 fps or 30 fps -> 15 fps)
+    // omits intermediate frames cleanly without reporting skips.
+    if (_hasSubmittedVideo && minStepMs >= 30 && inDurMs > 0.0 &&
+        inDurMs < (double)minStepMs * 0.8 && scaled.value >= _lastVideoInputMs &&
+        (scaled.value - _lastVideoInputMs) < (minStepMs - 5))
+        return;
     // Only skip raw pictures. Discarding an encoded reference frame
     // could leave viewers unable to decode the pictures that follow it.
     if ((_hasSubmittedVideo &&
@@ -752,14 +895,17 @@ enum {
     }
     if (!_video) {
         _flights = [SFFlightGroup new];
-        if (_flights)
-            _video = _videoOps->create(_videoCtx);
+        if (_flights) {
+            uint32_t initRate = _initialBitrate ? _initialBitrate : SFVideoRate;
+            _video = (_videoOps == &SFDefaultVideoOps)
+                         ? SFEncoderForProfile([self effectiveEncoderProfile], initRate, _preferHevc)
+                         : _videoOps->create(_videoCtx);
+        }
     }
     if (!_video) {
         [self failVideoForState:state];
         return;
     }
-    uint32_t requested = atomic_load(&_requested);
     // A rehearsal taking over a failed movie encoder must keep the same
     // SFEncoder settings and picture, even if a lower budget was requested.
     if (_adaptive && _applied != requested) {
@@ -1286,6 +1432,8 @@ typedef NS_ENUM(NSInteger, SFFakeEncodeMode) {
 @property(nonatomic) uint32_t lastBitrate;
 @property(nonatomic) BOOL lastForcedKeyframe;
 @property(nonatomic) BOOL nextFrameSync;
+@property(nonatomic) size_t expectedWidth;
+@property(nonatomic) size_t expectedHeight;
 @property(nonatomic) OSStatus nextCompleteStatus;
 @property(nonatomic) SFFakeEncodeMode mode;
 @property(nonatomic, strong) NSMutableArray<VTCompressionOutputHandler> *heldHandlers;
@@ -1330,8 +1478,10 @@ static OSStatus fakeVideoEncode(void *ctx, VTCompressionSessionRef session, CVPi
                                 VTCompressionOutputHandler handler) {
     (void)duration;
     SFFakeVideoState *state = (__bridge SFFakeVideoState *)ctx;
-    if (!session || !image || !handler || CVPixelBufferGetWidth(image) != SFWidth ||
-        CVPixelBufferGetHeight(image) != SFHeight)
+    size_t wantW = state.expectedWidth ? state.expectedWidth : SFWidth;
+    size_t wantH = state.expectedHeight ? state.expectedHeight : SFHeight;
+    if (!session || !image || !handler || CVPixelBufferGetWidth(image) != wantW ||
+        CVPixelBufferGetHeight(image) != wantH)
         return paramErr;
     state.encodeCount++;
     NSDictionary *opts = (__bridge NSDictionary *)options;
@@ -2533,6 +2683,71 @@ int sf_relay_video_timestamps_and_scaling_selftest(void) {
             if (sink.videoCount != rateCount + 1 || video.lastBitrate != SFVideoRate ||
                 !sink.videoMonotonic || !sink.endComplete)
                 return 17;
+        }
+
+        // Subtest G: 4K60 profile stepping down to 400 kb/s decimates 60 -> 15 fps cleanly.
+        {
+            SFVideoProfile uhd4k60 = {
+                .width = 3840,
+                .height = 2160,
+                .fpsNum = 60,
+                .fpsDen = 1,
+                .pixelFormat = SFPixelNV12,
+                .colourSpace = SFColourRec709,
+            };
+            CVPixelBufferRef pixel = SFPatternForProfile(0, uhd4k60);
+            if (!pixel)
+                return 28;
+            SFTestSinkState *sink = [[SFTestSinkState alloc] init];
+            SFFakeVideoState *video = [[SFFakeVideoState alloc] init];
+            video.expectedWidth = 3840;
+            video.expectedHeight = 2160;
+            SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                                       sink:&SFTestSink
+                                                   videoOps:&SFFakeVideoOps
+                                                   videoCtx:(__bridge void *)video];
+            relay.adaptive = YES;
+            relay.hasAudio = YES;
+            relay.profile = uhd4k60;
+            relay.initialBitrate = 400000;
+            sink.nextTarget = 400000;
+            for (int i = 0; i < 8; ++i) {
+                video.nextFrameSync = (i == 0);
+                [relay video:pixel
+                        time:CMTimeMake(i, 60)
+                    duration:CMTimeMake(1, 60)
+                      origin:kCMTimeZero];
+                [relay drainQueueForTest];
+            }
+            CVPixelBufferRelease(pixel);
+            [relay finish:YES];
+            [relay drainQueueForTest];
+            if (!sink.endComplete || sink.videoCount != 2 || relay.skipped != 0 ||
+                video.lastBitrate != 400000)
+                return 29;
+        }
+
+        // Subtest H: Opt-in 192 kb/s AAC opens AudioConverter cleanly.
+        {
+            SFTestSinkState *sink = [[SFTestSinkState alloc] init];
+            SFRelay *relay = [[SFRelay alloc] initWithOwner:(__bridge_retained void *)sink
+                                                       sink:&SFTestSink
+                                                   videoOps:&SFFakeVideoOps
+                                                   videoCtx:NULL];
+            relay.adaptive = YES;
+            relay.hasAudio = YES;
+            relay.audioBitrate = 192000;
+            for (int i = 0; i < 4; ++i) {
+                CMSampleBufferRef a = SFPulse(i);
+                if (!a)
+                    return 30;
+                [relay offer:a audio:YES origin:kCMTimeZero];
+                CFRelease(a);
+            }
+            [relay finish:YES];
+            [relay drainQueueForTest];
+            if (!sink.endComplete || !sink.audioCount || relay.videoInterruptedForTest)
+                return 31;
         }
 
         return 0;

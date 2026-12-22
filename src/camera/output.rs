@@ -12,6 +12,8 @@ pub(super) struct ServerForm {
     pub(super) port: String,
     pub(super) key: String,
     pub(super) audio_fallback: bool,
+    pub(super) low_bitrate_audio: bool,
+    pub(super) prefer_hevc: bool,
     pub(super) viewer: String,
     pub(super) address: String,
     pub(super) checking: Option<JoinHandle<Check>>,
@@ -29,6 +31,8 @@ impl Default for ServerForm {
             port: "1935".into(),
             key: String::new(),
             audio_fallback: false,
+            low_bitrate_audio: false,
+            prefer_hevc: false,
             viewer: String::new(),
             address: String::new(),
             checking: None,
@@ -40,16 +44,38 @@ impl Default for ServerForm {
 }
 
 impl ServerForm {
+    pub(super) fn for_record_config(config: studio_video::RecordConfig) -> Self {
+        Self {
+            low_bitrate_audio: config.audio_bitrate_pref() == studio_video::AacBitrate::Kbps192,
+            prefer_hevc: config.stream_codec_pref() == studio_video::StreamCodec::Hevc,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn target(&self) -> Result<Stream, &'static str> {
+        let video_codec = if self.prefer_hevc {
+            studio_video::StreamCodec::Hevc
+        } else {
+            studio_video::StreamCodec::H264
+        };
+        let audio_bitrate = if self.low_bitrate_audio {
+            studio_video::AacBitrate::Kbps192
+        } else {
+            studio_video::AacBitrate::Kbps320
+        };
         if self.local {
             let port = self.port.parse().map_err(|_| "Enter a valid port.")?;
             let mut server = LocalServer::new(port, &self.key)?;
             server.audio_fallback = self.audio_fallback;
+            server.video_codec = video_codec;
+            server.audio_bitrate = audio_bitrate;
             server.secondary = self.extra.destination(&self.key)?;
             Ok(Stream::Server(server))
         } else {
             let mut server = Endpoint::parse(&self.address)?.with_key(&self.key)?;
             server.audio_fallback = self.audio_fallback;
+            server.video_codec = video_codec;
+            server.audio_bitrate = audio_bitrate;
             server.secondary = self.extra.destination(&self.key)?;
             Ok(Stream::Remote(server))
         }
@@ -88,6 +114,8 @@ impl ServerForm {
         self.extra.clear(ctx);
         self.import_message = None;
         self.audio_fallback = false;
+        self.low_bitrate_audio = false;
+        self.prefer_hevc = false;
         self.viewer.clear();
         ctx.data_mut(|data| {
             data.remove::<text_edit::TextEditState>(Id::new("studio-output-viewer"))
@@ -274,6 +302,20 @@ impl ServerForm {
                         ),
                     };
                     self.extra.edit(ui);
+                    ui.checkbox(
+                        &mut self.low_bitrate_audio,
+                        "Use 192 kb/s AAC for severe 4G links",
+                    )
+                    .on_hover_text(
+                        "Keep 320 kb/s by default; opt in to 192 kb/s on constrained 4G uplinks.",
+                    );
+                    ui.checkbox(
+                        &mut self.prefer_hevc,
+                        "Prefer HEVC stream (Enhanced RTMP, H.264 fallback)",
+                    )
+                    .on_hover_text(
+                        "Negotiates Enhanced RTMP hvc1 if supported by the server; falls back to H.264 without downgrading TLS.",
+                    );
                 }
             });
         let target = self.target();
@@ -356,6 +398,16 @@ impl Camera {
 
     pub(super) fn send_confirmed(&mut self, ctx: &Context, parent: &std::path::Path) {
         let form = self.server.as_ref().unwrap();
+        self.record_config.stream_codec = if form.prefer_hevc {
+            studio_video::StreamCodec::Hevc as u32
+        } else {
+            studio_video::StreamCodec::H264 as u32
+        };
+        self.record_config.stream_audio_bitrate_bps = if form.low_bitrate_audio {
+            studio_video::AacBitrate::Kbps192.bps()
+        } else {
+            studio_video::AacBitrate::Kbps320.bps()
+        };
         let target = form
             .target()
             .and_then(|stream| Ok((stream, form.listener()?)));
@@ -505,6 +557,12 @@ mod tests {
             field(&tree, "Public SRT stream path", "live/backup");
             password(&tree, "Stream key");
             password_secret(&tree, "SRT passphrase", SECOND_SECRET);
+            checkbox(&tree, "Use 192 kb/s AAC for severe 4G links", false);
+            checkbox(
+                &tree,
+                "Prefer HEVC stream (Enhanced RTMP, H.264 fallback)",
+                false,
+            );
             button(&tree, "Choose folder…", false);
             button(&tree, "Cancel", true);
             assert!(form.checking.is_none());

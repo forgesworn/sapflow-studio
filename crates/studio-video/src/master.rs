@@ -1,9 +1,11 @@
 //! Serial handoff from the native camera queue. The disk worker owns the
 //! files and the capture queue owns timestamp alignment and gap detection.
-mod clock;
-
-use crate::MasterStatus;
-use clock::{ClockObserver, ClockTracker};
+#[cfg(test)]
+use crate::clock;
+use crate::{
+    MasterStatus,
+    clock::{ClockObserver, ClockTracker},
+};
 use std::{ffi::c_void, path::Path, time::Duration};
 use studio_audio::{
     WavProgress, WavQueue,

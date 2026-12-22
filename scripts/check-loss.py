@@ -30,9 +30,10 @@ def verify(root):
         count = wav.getnframes()
         assert count >= 12 * 48000
         pcm = wav.readframes(count)
-    portable = (folder / "Video.mkv").exists()
+    mkv_name = "Video-001.mkv" if (folder / "Video-001.mkv").exists() else "Video.mkv"
+    portable = (folder / mkv_name).exists()
     if portable:
-        assert decode(folder / "Video.mkv", "-map", "0:a", "-f", "s24le") == pcm
+        assert decode(folder / mkv_name, "-map", "0:a", "-f", "s24le") == pcm
 
     received = folder / "Stream.mp4"
     audio, = probe(received, "-select_streams", "a", "-show_streams")["streams"]
